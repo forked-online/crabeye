@@ -59,18 +59,33 @@ fn cpu_times_from_proc_stat() {
 
 #[test]
 fn cpu_percent_two_samples() {
-    let a = CpuTimes { total: 1000, idle: 800 };
-    let b = CpuTimes { total: 1200, idle: 900 };
+    let a = CpuTimes {
+        total: 1000,
+        idle: 800,
+    };
+    let b = CpuTimes {
+        total: 1200,
+        idle: 900,
+    };
     assert!((cpu_percent(a, b) - 50.0).abs() < 0.001);
 }
 
 #[test]
 fn cpu_percent_zero_delta_is_zero_not_nan() {
-    let a = CpuTimes { total: 1000, idle: 800 };
+    let a = CpuTimes {
+        total: 1000,
+        idle: 800,
+    };
     let p = cpu_percent(a, a);
     assert_eq!(p, 0.0);
     // Counter going backwards (e.g. hotplug) must not underflow or exceed 100.
-    let back = cpu_percent(CpuTimes { total: 2000, idle: 100 }, a);
+    let back = cpu_percent(
+        CpuTimes {
+            total: 2000,
+            idle: 100,
+        },
+        a,
+    );
     assert!(back.is_finite() && (0.0..=100.0).contains(&back));
 }
 
@@ -101,7 +116,10 @@ fn meminfo_without_memavailable_falls_back() {
 fn loadavg_and_uptime() {
     let (a, b, c) = parse_loadavg(&fixture("proc/loadavg")).expect("loadavg");
     assert!((a - 0.42).abs() < 1e-6 && (b - 0.38).abs() < 1e-6 && (c - 0.31).abs() < 1e-6);
-    assert_eq!(parse_uptime(&fixture("proc/uptime")).expect("uptime"), 781_234);
+    assert_eq!(
+        parse_uptime(&fixture("proc/uptime")).expect("uptime"),
+        781_234
+    );
     assert!(parse_loadavg("nope").is_err());
     assert!(parse_uptime("").is_err());
 }
@@ -122,7 +140,12 @@ fn os_release_omarchy_and_ubuntu() {
 
 #[test]
 fn tailscale_ip_detection() {
-    let addrs = [ip("127.0.0.1"), ip("192.168.1.5"), ip("100.85.184.35"), ip("100.64.0.9")];
+    let addrs = [
+        ip("127.0.0.1"),
+        ip("192.168.1.5"),
+        ip("100.85.184.35"),
+        ip("100.64.0.9"),
+    ];
     assert_eq!(first_tailscale_ip(addrs), Some(ip("100.85.184.35")));
     assert_eq!(first_tailscale_ip([ip("10.0.0.1")]), None);
 }
@@ -201,7 +224,8 @@ fn status_fields() {
 
 #[test]
 fn status_missing_seccomp_is_unknown() {
-    let s = parse_status("Uid:\t1\t2\t3\t4\nGid:\t5\t6\t7\t8\nCapEff:\t0\nCapPrm:\t0\n").expect("status");
+    let s = parse_status("Uid:\t1\t2\t3\t4\nGid:\t5\t6\t7\t8\nCapEff:\t0\nCapPrm:\t0\n")
+        .expect("status");
     assert_eq!((s.ruid, s.euid, s.rgid, s.egid), (1, 2, 5, 6));
     assert_eq!(s.seccomp, SeccompMode::Unknown);
     assert!(!s.has_vm_size);
@@ -223,7 +247,10 @@ fn kernel_thread_detection() {
 
 #[test]
 fn cmdline_splitting() {
-    assert_eq!(parse_cmdline(b"/usr/bin/caddy\0run\0--config\0x\0"), vec!["/usr/bin/caddy", "run", "--config", "x"]);
+    assert_eq!(
+        parse_cmdline(b"/usr/bin/caddy\0run\0--config\0x\0"),
+        vec!["/usr/bin/caddy", "run", "--config", "x"]
+    );
     assert_eq!(parse_cmdline(b""), Vec::<String>::new());
     assert_eq!(parse_cmdline(b"single-no-nul"), vec!["single-no-nul"]);
 }
@@ -234,10 +261,15 @@ fn cgroup_owners() {
         parse_cgroup("0::/system.slice/sshd.service\n"),
         CgroupOwner::Systemd("sshd.service".into())
     );
-    assert_eq!(parse_cgroup("0::/init.scope\n"), CgroupOwner::Systemd("init.scope".into()));
+    assert_eq!(
+        parse_cgroup("0::/init.scope\n"),
+        CgroupOwner::Systemd("init.scope".into())
+    );
     assert_eq!(
         parse_cgroup(&fixture("proc/4102/cgroup")),
-        CgroupOwner::Docker("c4a91f8b2d3e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4".into())
+        CgroupOwner::Docker(
+            "c4a91f8b2d3e5f60718293a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4".into()
+        )
     );
     assert_eq!(
         parse_cgroup("12:pids:/docker/abc123\n0::/docker/abc123\n"),
@@ -282,10 +314,22 @@ fn user_and_group_resolution() {
 fn hex_address_decoding() {
     assert_eq!(decode_ipv4_hex("0100007F").expect("v4"), ip("127.0.0.1"));
     assert_eq!(decode_ipv4_hex("00000000").expect("v4"), ip("0.0.0.0"));
-    assert_eq!(decode_ipv4_hex("23B85564").expect("v4"), ip("100.85.184.35"));
-    assert_eq!(decode_ipv6_hex("00000000000000000000000001000000").expect("v6"), ip("::1"));
-    assert_eq!(decode_ipv6_hex("00000000000000000000000000000000").expect("v6"), ip("::"));
-    assert_eq!(decode_ipv6_hex("0000000000000000FFFF00000100007F").expect("v6"), ip("::ffff:127.0.0.1"));
+    assert_eq!(
+        decode_ipv4_hex("23B85564").expect("v4"),
+        ip("100.85.184.35")
+    );
+    assert_eq!(
+        decode_ipv6_hex("00000000000000000000000001000000").expect("v6"),
+        ip("::1")
+    );
+    assert_eq!(
+        decode_ipv6_hex("00000000000000000000000000000000").expect("v6"),
+        ip("::")
+    );
+    assert_eq!(
+        decode_ipv6_hex("0000000000000000FFFF00000100007F").expect("v6"),
+        ip("::ffff:127.0.0.1")
+    );
     assert!(decode_ipv4_hex("XYZ").is_err());
     assert!(decode_ipv6_hex("0011").is_err());
 }
@@ -293,7 +337,10 @@ fn hex_address_decoding() {
 #[test]
 fn tcp_tables_keep_only_listeners() {
     let v4 = parse_net_table(&fixture("proc/net/tcp"), Proto::Tcp, false);
-    let mut got: Vec<(u64, String, u16)> = v4.iter().map(|e| (e.inode, e.ip.to_string(), e.port)).collect();
+    let mut got: Vec<(u64, String, u16)> = v4
+        .iter()
+        .map(|e| (e.inode, e.ip.to_string(), e.port))
+        .collect();
     got.sort();
     assert_eq!(
         got,
@@ -305,11 +352,18 @@ fn tcp_tables_keep_only_listeners() {
         ]
     );
     let v6 = parse_net_table(&fixture("proc/net/tcp6"), Proto::Tcp, true);
-    assert!(v6.iter().any(|e| e.inode == 11112 && e.ip == ip("::") && e.port == 22));
-    assert!(v6.iter().any(|e| e.inode == 55555 && e.ip == ip("::1") && e.port == 631));
+    assert!(v6
+        .iter()
+        .any(|e| e.inode == 11112 && e.ip == ip("::") && e.port == 22));
+    assert!(v6
+        .iter()
+        .any(|e| e.inode == 55555 && e.ip == ip("::1") && e.port == 631));
     let udp = parse_net_table(&fixture("proc/net/udp"), Proto::Udp, false);
     assert_eq!(udp.len(), 1);
-    assert_eq!((udp[0].ip, udp[0].port, udp[0].proto), (ip("100.85.184.35"), 41641, Proto::Udp));
+    assert_eq!(
+        (udp[0].ip, udp[0].port, udp[0].proto),
+        (ip("100.85.184.35"), 41641, Proto::Udp)
+    );
     // Garbage rows are skipped, never panic.
     assert!(parse_net_table("header\n  0: zz:zz 00:00 0A\n", Proto::Tcp, false).is_empty());
 }
@@ -334,8 +388,14 @@ fn fd_inode_join() {
     }
     let ports = fs.listening_sockets();
     assert_eq!(ports.get(&11111).map(|p| p.port), Some(22));
-    assert_eq!(ports.get(&11111).map(|p| p.exposure), Some(Exposure::Public));
-    assert_eq!(ports.get(&44441).map(|p| p.exposure), Some(Exposure::Tailscale));
+    assert_eq!(
+        ports.get(&11111).map(|p| p.exposure),
+        Some(Exposure::Public)
+    );
+    assert_eq!(
+        ports.get(&44441).map(|p| p.exposure),
+        Some(Exposure::Tailscale)
+    );
 }
 
 // ---- collector ----------------------------------------------------------
@@ -359,8 +419,15 @@ fn snapshot_from_fixture() {
     assert_eq!(sshd.user, "root");
     assert_eq!(sshd.risk_tier, RiskTier::PublicRoot);
     assert!(sshd.protected);
-    assert_eq!(sshd.cgroup_owner, CgroupOwner::Systemd("sshd.service".into()));
-    let mut sshd_ports: Vec<String> = sshd.listening_ports.iter().map(|p| format!("{}:{}", p.bind_addr, p.port)).collect();
+    assert_eq!(
+        sshd.cgroup_owner,
+        CgroupOwner::Systemd("sshd.service".into())
+    );
+    let mut sshd_ports: Vec<String> = sshd
+        .listening_ports
+        .iter()
+        .map(|p| format!("{}:{}", p.bind_addr, p.port))
+        .collect();
     sshd_ports.sort();
     assert_eq!(sshd_ports, vec!["0.0.0.0:22", ":::22"]);
     assert_eq!(sshd.cap_eff.len(), 41);
@@ -370,17 +437,26 @@ fn snapshot_from_fixture() {
     assert_eq!(caddy.risk_tier, RiskTier::PublicNonRoot);
     assert_eq!(caddy.cap_eff, vec!["CAP_NET_BIND_SERVICE"]);
     assert!(!caddy.protected);
-    assert_eq!(caddy.cmdline.first().map(String::as_str), Some("/usr/bin/caddy"));
+    assert_eq!(
+        caddy.cmdline.first().map(String::as_str),
+        Some("/usr/bin/caddy")
+    );
 
     let pg = by_pid(4102);
     assert_eq!(pg.risk_tier, RiskTier::Sandboxed);
     assert!(matches!(pg.cgroup_owner, CgroupOwner::Docker(_)));
-    assert_eq!(pg.listening_ports.first().map(|p| p.exposure), Some(Exposure::Loopback));
+    assert_eq!(
+        pg.listening_ports.first().map(|p| p.exposure),
+        Some(Exposure::Loopback)
+    );
 
     let ts = by_pid(7001);
     assert_eq!(ts.risk_tier, RiskTier::Root);
     assert!(ts.protected);
-    assert_eq!(ts.listening_ports.first().map(|p| (p.proto, p.exposure)), Some((Proto::Udp, Exposure::Tailscale)));
+    assert_eq!(
+        ts.listening_ports.first().map(|p| (p.proto, p.exposure)),
+        Some((Proto::Udp, Exposure::Tailscale))
+    );
 
     assert!(by_pid(1).protected, "pid 1 is always protected");
     assert_eq!(by_pid(5555).name, "Web Content");
@@ -392,10 +468,17 @@ fn snapshot_from_fixture() {
 
 #[test]
 fn snapshot_marks_agent_and_parent_protected() {
-    let me = SelfIdentity { pid: 6001, ppid: 5555 };
+    let me = SelfIdentity {
+        pid: 6001,
+        ppid: 5555,
+    };
     let snap = ProcessCollector::new(fixture_fs(), me).snapshot();
     for pid in [6001, 5555] {
-        let p = snap.processes.iter().find(|p| p.pid == pid).expect("present");
+        let p = snap
+            .processes
+            .iter()
+            .find(|p| p.pid == pid)
+            .expect("present");
         assert!(p.protected, "pid {pid} should be protected");
     }
 }
@@ -427,21 +510,35 @@ fn eacces_on_fd_dir_degrades_to_restricted() {
     let tmp = tempfile::tempdir().expect("tempdir");
     copy_tree(&fixture_root(), tmp.path());
     let fd_dir = tmp.path().join("proc/812/fd");
-    std::fs::set_permissions(&fd_dir, std::os::unix::fs::PermissionsExt::from_mode(0o000)).expect("chmod");
+    std::fs::set_permissions(&fd_dir, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+        .expect("chmod");
 
     let fs = ProcFs::new(tmp.path().join("proc"), tmp.path().join("etc"));
     assert_eq!(fs.socket_inodes(812), FdScan::Restricted);
     let snap = ProcessCollector::new(fs, outsider()).snapshot();
     assert_eq!(snap.socket_visibility, SocketVisibility::Restricted);
-    let sshd = snap.processes.iter().find(|p| p.pid == 812).expect("sshd still listed");
+    let sshd = snap
+        .processes
+        .iter()
+        .find(|p| p.pid == 812)
+        .expect("sshd still listed");
     assert_eq!(sshd.socket_visibility, SocketVisibility::Restricted);
     assert!(sshd.listening_ports.is_empty());
-    assert_eq!(sshd.risk_tier, RiskTier::Root, "caps/uid still classify without ports");
+    assert_eq!(
+        sshd.risk_tier,
+        RiskTier::Root,
+        "caps/uid still classify without ports"
+    );
     // Other processes keep full visibility.
-    let caddy = snap.processes.iter().find(|p| p.pid == 2310).expect("caddy");
+    let caddy = snap
+        .processes
+        .iter()
+        .find(|p| p.pid == 2310)
+        .expect("caddy");
     assert_eq!(caddy.socket_visibility, SocketVisibility::Full);
 
-    std::fs::set_permissions(&fd_dir, std::os::unix::fs::PermissionsExt::from_mode(0o755)).expect("restore");
+    std::fs::set_permissions(&fd_dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("restore");
 }
 
 #[test]
@@ -469,7 +566,11 @@ fn live_host_reads_own_process_unprivileged() {
     assert_eq!(status.euid, nix::unistd::geteuid().as_raw());
 
     let snap = ProcessCollector::new(fs.clone(), SelfIdentity::current()).snapshot();
-    let mine = snap.processes.iter().find(|p| p.pid == me).expect("own pid in snapshot");
+    let mine = snap
+        .processes
+        .iter()
+        .find(|p| p.pid == me)
+        .expect("own pid in snapshot");
     assert!(mine.protected, "the agent never offers itself as a target");
     assert_eq!(mine.start_time_ticks, stat.start_time_ticks);
 

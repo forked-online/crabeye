@@ -5,9 +5,7 @@ use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crabeye_agent::actions::{
-    ActionRunner, NixSignalSender, SignalGuard, SignalSender, Verdict,
-};
+use crabeye_agent::actions::{ActionRunner, NixSignalSender, SignalGuard, SignalSender, Verdict};
 use crabeye_agent::procfs::{ProcFs, SelfIdentity};
 use crabeye_proto::{ActionRequest, ActionStatus, Signal};
 use nix::errno::Errno;
@@ -45,7 +43,12 @@ fn fixture_root() -> PathBuf {
 fn extended_fixture() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().expect("tempdir");
     copy_tree(&fixture_root(), tmp.path());
-    for (pid, comm) in [(3000, "systemd"), (3100, "crabeye-agent"), (3200, "crabeye-hub"), (3300, "init")] {
+    for (pid, comm) in [
+        (3000, "systemd"),
+        (3100, "crabeye-agent"),
+        (3200, "crabeye-hub"),
+        (3300, "init"),
+    ] {
         let dir = tmp.path().join(format!("proc/{pid}"));
         std::fs::create_dir_all(dir.join("fd")).expect("mkdir");
         std::fs::write(
@@ -71,7 +74,8 @@ fn copy_tree(src: &Path, dst: &Path) {
         let ty = entry.file_type().expect("type");
         let to = dst.join(entry.file_name());
         if ty.is_symlink() {
-            std::os::unix::fs::symlink(std::fs::read_link(entry.path()).expect("readlink"), &to).expect("symlink");
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path()).expect("readlink"), &to)
+                .expect("symlink");
         } else if ty.is_dir() {
             copy_tree(&entry.path(), &to);
         } else {
@@ -91,7 +95,11 @@ const OUTSIDER: SelfIdentity = SelfIdentity {
 
 fn assert_denied(v: &Verdict, needle: &str) {
     assert_eq!(v.status, ActionStatus::Denied, "{v:?}");
-    assert!(v.message.contains(needle), "message {:?} should mention {needle:?}", v.message);
+    assert!(
+        v.message.contains(needle),
+        "message {:?} should mention {needle:?}",
+        v.message
+    );
 }
 
 // ---- guardrails (fixture, nothing is ever really signalled) ----------------
@@ -110,7 +118,10 @@ fn rejects_pid_zero_and_one() {
 fn rejects_own_and_parent_pid() {
     let tmp = extended_fixture();
     let rec = Recorder::default();
-    let me = SelfIdentity { pid: 6001, ppid: 5555 };
+    let me = SelfIdentity {
+        pid: 6001,
+        ppid: 5555,
+    };
     let g = SignalGuard::new(fs_at(&tmp), me, &rec);
     assert_denied(&g.signal(6001, 130_000, Signal::SigTerm), "agent");
     assert_denied(&g.signal(5555, 120_000, Signal::SigTerm), "parent");
@@ -181,11 +192,17 @@ fn allowed_target_is_signalled_once() {
 #[test]
 fn eperm_is_denied_and_esrch_is_failed() {
     let tmp = extended_fixture();
-    let eperm = Recorder { fail_with: Some(Errno::EPERM), ..Recorder::default() };
+    let eperm = Recorder {
+        fail_with: Some(Errno::EPERM),
+        ..Recorder::default()
+    };
     let v = SignalGuard::new(fs_at(&tmp), OUTSIDER, &eperm).signal(6001, 130_000, Signal::SigTerm);
     assert_denied(&v, "EPERM");
 
-    let esrch = Recorder { fail_with: Some(Errno::ESRCH), ..Recorder::default() };
+    let esrch = Recorder {
+        fail_with: Some(Errno::ESRCH),
+        ..Recorder::default()
+    };
     let v = SignalGuard::new(fs_at(&tmp), OUTSIDER, &esrch).signal(6001, 130_000, Signal::SigTerm);
     assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
 }
@@ -195,7 +212,11 @@ fn runner_wraps_verdict_into_action_result() {
     let tmp = extended_fixture();
     let rec: &'static Recorder = Box::leak(Box::default());
     let runner = ActionRunner::new(vec![Box::new(SignalGuard::new(fs_at(&tmp), OUTSIDER, rec))]);
-    let req = ActionRequest::SignalProcess { pid: 812, start_time_ticks: 940, signal: Signal::SigTerm };
+    let req = ActionRequest::SignalProcess {
+        pid: 812,
+        start_time_ticks: 940,
+        signal: Signal::SigTerm,
+    };
     let before = now_ms();
     let res = runner.execute("act-1", &req);
     assert_eq!(res.action_id, "act-1");
@@ -204,7 +225,11 @@ fn runner_wraps_verdict_into_action_result() {
 
     let empty = ActionRunner::new(vec![]);
     let res = empty.execute("act-2", &req);
-    assert_eq!(res.status, ActionStatus::Failed, "no handler -> failed, never silently ok");
+    assert_eq!(
+        res.status,
+        ActionStatus::Failed,
+        "no handler -> failed, never silently ok"
+    );
 }
 
 fn now_ms() -> i64 {
@@ -220,7 +245,10 @@ fn now_ms() -> i64 {
 // ---- real disposable child (live /proc, real kill(2), unprivileged) ---------
 
 fn spawn_sleep() -> Child {
-    Command::new("sleep").arg("60").spawn().expect("spawn sleep 60")
+    Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep 60")
 }
 
 /// Wait until the child shows up in /proc with its final comm (after exec).
@@ -263,7 +291,10 @@ fn real_child_with_stale_start_ticks_is_left_alone() {
     let guard = SignalGuard::new(fs, SelfIdentity::current(), NixSignalSender);
     let v = guard.signal(pid, ticks.wrapping_add(1), Signal::SigKill);
     assert_denied(&v, "start_time_ticks");
-    assert!(child.try_wait().expect("try_wait").is_none(), "child must still be running");
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "child must still be running"
+    );
 
     child.kill().expect("cleanup");
     child.wait().expect("reap");

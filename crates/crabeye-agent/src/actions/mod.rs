@@ -53,8 +53,27 @@ impl ActionRunner {
         Self { handlers }
     }
 
-    pub fn execute(&self, _action_id: &str, _request: &ActionRequest) -> ActionResult {
-        let _ = &self.handlers;
-        todo!("M3 green: ActionRunner::execute")
+    /// Run the first handler that claims `request`. No handler -> `Failed`.
+    pub fn execute(&self, action_id: &str, request: &ActionRequest) -> ActionResult {
+        let verdict = self
+            .handlers
+            .iter()
+            .find_map(|h| h.handle(request))
+            .unwrap_or_else(|| Verdict::failed("no handler registered for this action"));
+        ActionResult {
+            action_id: action_id.to_string(),
+            status: verdict.status,
+            message: verdict.message,
+            finished_at_ms: now_unix_ms(),
+        }
     }
+}
+
+/// Wall clock in Unix milliseconds (0 if the clock is before 1970).
+pub fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }

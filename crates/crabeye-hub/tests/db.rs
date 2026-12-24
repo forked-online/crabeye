@@ -77,13 +77,19 @@ fn agent_token_auth_and_revocation() {
     assert!(!node.online);
     let authed = db.authenticate_agent(&token).expect("auth").expect("valid");
     assert_eq!(authed.id, node.id);
-    assert!(db.authenticate_agent("ce_agent_wrong").expect("auth").is_none());
+    assert!(db
+        .authenticate_agent("ce_agent_wrong")
+        .expect("auth")
+        .is_none());
     assert!(db.authenticate_agent("").expect("auth").is_none());
 
     assert!(db.create_node("local-demo").is_err(), "names are unique");
 
     db.revoke_node("local-demo").expect("revoke");
-    assert!(db.authenticate_agent(&token).expect("auth").is_none(), "revoked token rejected");
+    assert!(
+        db.authenticate_agent(&token).expect("auth").is_none(),
+        "revoked token rejected"
+    );
     assert!(db.list_nodes().expect("list")[0].revoked);
     assert!(db.revoke_node("nope").is_err());
 }
@@ -93,7 +99,10 @@ fn ui_token_auth_and_revocation() {
     let (_d, db) = file_db();
     let (row, token) = db.create_ui_token("demo-ui").expect("ui token");
     assert_eq!(row.label, "demo-ui");
-    assert_eq!(db.authenticate_ui(&token).expect("auth").as_deref(), Some("demo-ui"));
+    assert_eq!(
+        db.authenticate_ui(&token).expect("auth").as_deref(),
+        Some("demo-ui")
+    );
     assert!(db.authenticate_ui("ce_ui_wrong").expect("auth").is_none());
     db.revoke_ui_token("demo-ui").expect("revoke");
     assert!(db.authenticate_ui(&token).expect("auth").is_none());
@@ -113,7 +122,8 @@ fn node_hello_and_online_state() {
         cpu_count: 4,
     };
     let caps = NodeCapabilities::phase1(ModuleState::Restricted);
-    db.record_hello(&node.id, &info, &caps, 1_000).expect("hello");
+    db.record_hello(&node.id, &info, &caps, 1_000)
+        .expect("hello");
     db.set_online(&node.id, true, 1_000).expect("online");
     let got = db.get_node(&node.id).expect("get").expect("exists");
     assert!(got.online);
@@ -133,13 +143,20 @@ fn vitals_insert_query_and_prune() {
         db.insert_vitals(&node.id, &vitals(ts)).expect("insert");
     }
     let mid = db.query_vitals(&node.id, 10_000, 25_000).expect("query");
-    assert_eq!(mid.iter().map(|s| s.ts_ms).collect::<Vec<_>>(), vec![11_000, 21_000]);
+    assert_eq!(
+        mid.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+        vec![11_000, 21_000]
+    );
     assert_eq!(mid[0].mem_total_bytes, 4_000);
     // Same timestamp twice is idempotent (primary key), not an error.
-    db.insert_vitals(&node.id, &vitals(31_000)).expect("dup insert");
+    db.insert_vitals(&node.id, &vitals(31_000))
+        .expect("dup insert");
     assert_eq!(db.prune_vitals(21_000).expect("prune"), 2);
     let rest = db.query_vitals(&node.id, 0, i64::MAX).expect("query");
-    assert_eq!(rest.iter().map(|s| s.ts_ms).collect::<Vec<_>>(), vec![21_000, 31_000]);
+    assert_eq!(
+        rest.iter().map(|s| s.ts_ms).collect::<Vec<_>>(),
+        vec![21_000, 31_000]
+    );
 }
 
 #[test]
@@ -160,17 +177,32 @@ fn audit_lifecycle_pending_then_final() {
     assert!(pending.finished_at_ms.is_none());
 
     let done = db
-        .audit_finalize(&pending.id, ActionStatus::Succeeded, "SIGTERM delivered", pending.created_at_ms + 5)
+        .audit_finalize(
+            &pending.id,
+            ActionStatus::Succeeded,
+            "SIGTERM delivered",
+            pending.created_at_ms + 5,
+        )
         .expect("finalize");
     assert_eq!(done.status, ActionStatus::Succeeded);
     assert_eq!(done.result_message.as_deref(), Some("SIGTERM delivered"));
     assert_eq!(db.audit_get(&pending.id).expect("get"), Some(done.clone()));
 
     // A finalized entry cannot be finalized again (append-only semantics).
-    assert!(db.audit_finalize(&pending.id, ActionStatus::Failed, "x", 0).is_err());
+    assert!(db
+        .audit_finalize(&pending.id, ActionStatus::Failed, "x", 0)
+        .is_err());
 
-    let second = db.audit_create_pending("ui-token:demo-ui", &node.id, &req, "again").expect("pending");
-    db.audit_finalize(&second.id, ActionStatus::Denied, "blocked", second.created_at_ms).expect("deny");
+    let second = db
+        .audit_create_pending("ui-token:demo-ui", &node.id, &req, "again")
+        .expect("pending");
+    db.audit_finalize(
+        &second.id,
+        ActionStatus::Denied,
+        "blocked",
+        second.created_at_ms,
+    )
+    .expect("deny");
     let list = db.audit_list(10).expect("list");
     assert_eq!(list.len(), 2);
     assert_eq!(list[0].id, second.id, "newest first");

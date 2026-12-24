@@ -10,6 +10,7 @@ crabeye-proto = { path = "../crabeye-proto" }
 anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
 hex = "0.4"
 rand = "0.9"
 rusqlite = { version = "0.37", features = ["bundled"] }
@@ -27,7 +28,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 crabeye-agent = { path = "../crabeye-agent" }
-futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tempfile = "3"
 tokio-tungstenite = "0.29"

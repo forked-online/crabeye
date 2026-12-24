@@ -28,7 +28,10 @@ async fn process_stream_toggles_only_on_zero_crossings() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     b.register_agent("n1", tx);
     assert!(b.is_connected("n1"));
-    assert!(drain(&mut rx).is_empty(), "no stream until someone subscribes");
+    assert!(
+        drain(&mut rx).is_empty(),
+        "no stream until someone subscribes"
+    );
 
     b.subscribe("n1");
     b.subscribe("n1");
@@ -53,7 +56,10 @@ async fn agent_connecting_after_subscribe_gets_enable() {
     assert_eq!(drain(&mut rx), vec![stream(true)]);
     assert!(b.unregister_agent("n1", conn));
     assert!(!b.is_connected("n1"));
-    assert!(!b.unregister_agent("n1", conn), "stale connection id is ignored");
+    assert!(
+        !b.unregister_agent("n1", conn),
+        "stale connection id is ignored"
+    );
 }
 
 #[tokio::test]
@@ -64,7 +70,10 @@ async fn reconnect_replaces_old_connection() {
     let (tx2, _rx2) = mpsc::unbounded_channel();
     let new = b.register_agent("n1", tx2);
     assert_ne!(old, new);
-    assert!(!b.unregister_agent("n1", old), "old socket closing must not evict the new one");
+    assert!(
+        !b.unregister_agent("n1", old),
+        "old socket closing must not evict the new one"
+    );
     assert!(b.is_connected("n1"));
 }
 
@@ -126,5 +135,8 @@ async fn snapshots_fan_out_and_are_dropped_when_unwatched() {
     }
     assert!(b.latest_snapshot("n1").is_some());
     b.unsubscribe("n1");
-    assert!(b.latest_snapshot("n1").is_none(), "process lists are not kept once nobody watches");
+    assert!(
+        b.latest_snapshot("n1").is_none(),
+        "process lists are not kept once nobody watches"
+    );
 }

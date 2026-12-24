@@ -50,7 +50,9 @@ async fn start_hub_with(opts: HubOptions) -> Hub {
     let db = Arc::new(Db::open(&dir.path().join("hub.db")).expect("db"));
     let (node, agent_token) = db.create_node("local-demo").expect("node");
     let (_, ui_token) = db.create_ui_token("demo-ui").expect("ui token");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (stop, stopped) = oneshot::channel::<()>();
     let serve_db = db.clone();
@@ -76,7 +78,10 @@ async fn start_hub() -> Hub {
     start_hub_with(HubOptions::default()).await
 }
 
-async fn ws_connect(url: &str, bearer: Option<&str>) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
+async fn ws_connect(
+    url: &str,
+    bearer: Option<&str>,
+) -> Result<Ws, tokio_tungstenite::tungstenite::Error> {
     let mut req = url.into_client_request()?;
     if let Some(t) = bearer {
         req.headers_mut().insert(
@@ -84,7 +89,9 @@ async fn ws_connect(url: &str, bearer: Option<&str>) -> Result<Ws, tokio_tungste
             HeaderValue::from_str(&format!("Bearer {t}")).expect("header"),
         );
     }
-    tokio_tungstenite::connect_async(req).await.map(|(ws, _)| ws)
+    tokio_tungstenite::connect_async(req)
+        .await
+        .map(|(ws, _)| ws)
 }
 
 fn http_status(err: tokio_tungstenite::tungstenite::Error) -> u16 {
@@ -106,7 +113,9 @@ async fn recv<T: for<'de> serde::Deserialize<'de>>(ws: &mut Ws, timeout: Duratio
     loop {
         let left = deadline.checked_duration_since(Instant::now())?;
         match tokio::time::timeout(left, ws.next()).await {
-            Ok(Some(Ok(Message::Text(t)))) => return Some(decode(t.as_str()).expect("decode frame")),
+            Ok(Some(Ok(Message::Text(t)))) => {
+                return Some(decode(t.as_str()).expect("decode frame"))
+            }
             Ok(Some(Ok(_))) => continue,
             _ => return None,
         }
@@ -157,7 +166,9 @@ fn vitals() -> HostVitals {
 
 /// A scripted agent speaking the protocol by hand.
 async fn fake_agent(hub: &Hub) -> Ws {
-    let mut ws = ws_connect(&hub.agent_url(), Some(&hub.agent_token)).await.expect("agent connect");
+    let mut ws = ws_connect(&hub.agent_url(), Some(&hub.agent_token))
+        .await
+        .expect("agent connect");
     send(
         &mut ws,
         &AgentMessage::Hello {
@@ -168,8 +179,12 @@ async fn fake_agent(hub: &Hub) -> Ws {
         },
     )
     .await;
-    let welcome: HubMessage = recv(&mut ws, Duration::from_secs(5)).await.expect("welcome");
-    assert!(matches!(welcome, HubMessage::Welcome { ref node_id, vitals_interval_ms: 2000 } if *node_id == hub.node_id));
+    let welcome: HubMessage = recv(&mut ws, Duration::from_secs(5))
+        .await
+        .expect("welcome");
+    assert!(
+        matches!(welcome, HubMessage::Welcome { ref node_id, vitals_interval_ms: 2000 } if *node_id == hub.node_id)
+    );
     ws
 }
 
@@ -193,7 +208,10 @@ async fn wait_node<F: Fn(&NodeSummary) -> bool>(hub: &Hub, pred: F) -> NodeSumma
         if let Some(n) = nodes(hub).await.into_iter().find(|n| pred(n)) {
             return n;
         }
-        assert!(Instant::now() < deadline, "node never reached expected state");
+        assert!(
+            Instant::now() < deadline,
+            "node never reached expected state"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -231,9 +249,12 @@ async fn audit(hub: &Hub) -> Vec<AuditEntry> {
 }
 
 async fn ui_connect(hub: &Hub) -> Ws {
-    ws_connect(&format!("ws://{}/ws/ui?token={}", hub.addr, hub.ui_token), None)
-        .await
-        .expect("ui connect")
+    ws_connect(
+        &format!("ws://{}/ws/ui?token={}", hub.addr, hub.ui_token),
+        None,
+    )
+    .await
+    .expect("ui connect")
 }
 
 // ---- 1. auth ----------------------------------------------------------------
@@ -241,13 +262,19 @@ async fn ui_connect(hub: &Hub) -> Ws {
 #[tokio::test]
 async fn agent_with_invalid_or_revoked_token_gets_401() {
     let hub = start_hub().await;
-    let err = ws_connect(&hub.agent_url(), Some("ce_agent_bogus")).await.err().expect("rejected");
+    let err = ws_connect(&hub.agent_url(), Some("ce_agent_bogus"))
+        .await
+        .expect_err("rejected");
     assert_eq!(http_status(err), 401);
-    let err = ws_connect(&hub.agent_url(), None).await.err().expect("rejected");
+    let err = ws_connect(&hub.agent_url(), None)
+        .await
+        .expect_err("rejected");
     assert_eq!(http_status(err), 401);
 
     hub.db.revoke_node("local-demo").expect("revoke");
-    let err = ws_connect(&hub.agent_url(), Some(&hub.agent_token)).await.err().expect("rejected");
+    let err = ws_connect(&hub.agent_url(), Some(&hub.agent_token))
+        .await
+        .expect_err("rejected");
     assert_eq!(http_status(err), 401);
 }
 
@@ -255,12 +282,45 @@ async fn agent_with_invalid_or_revoked_token_gets_401() {
 async fn rest_and_ui_socket_require_ui_bearer() {
     let hub = start_hub().await;
     let c = reqwest::Client::new();
-    assert_eq!(c.get(hub.http("/api/nodes")).send().await.expect("req").status(), 401);
-    assert_eq!(c.get(hub.http("/api/audit")).bearer_auth("nope").send().await.expect("req").status(), 401);
+    assert_eq!(
+        c.get(hub.http("/api/nodes"))
+            .send()
+            .await
+            .expect("req")
+            .status(),
+        401
+    );
+    assert_eq!(
+        c.get(hub.http("/api/audit"))
+            .bearer_auth("nope")
+            .send()
+            .await
+            .expect("req")
+            .status(),
+        401
+    );
     // The agent token is not a UI token.
-    assert_eq!(c.get(hub.http("/api/nodes")).bearer_auth(&hub.agent_token).send().await.expect("req").status(), 401);
-    assert_eq!(c.get(hub.http("/api/nodes")).bearer_auth(&hub.ui_token).send().await.expect("req").status(), 200);
-    let err = ws_connect(&format!("ws://{}/ws/ui?token=nope", hub.addr), None).await.err().expect("rejected");
+    assert_eq!(
+        c.get(hub.http("/api/nodes"))
+            .bearer_auth(&hub.agent_token)
+            .send()
+            .await
+            .expect("req")
+            .status(),
+        401
+    );
+    assert_eq!(
+        c.get(hub.http("/api/nodes"))
+            .bearer_auth(&hub.ui_token)
+            .send()
+            .await
+            .expect("req")
+            .status(),
+        200
+    );
+    let err = ws_connect(&format!("ws://{}/ws/ui?token=nope", hub.addr), None)
+        .await
+        .expect_err("rejected");
     assert_eq!(http_status(err), 401);
 }
 
@@ -273,18 +333,42 @@ async fn hello_vitals_and_refcounted_process_stream() {
     send(&mut agent, &AgentMessage::Vitals(vitals())).await;
     let n = wait_node(&hub, |n| n.online && n.latest_vitals.is_some()).await;
     assert_eq!(n.name, "local-demo");
-    assert_eq!(n.host_info.as_ref().map(|h| h.os_name.as_str()), Some("Test Linux"));
-    assert_eq!(n.capabilities.map(|c| c.processes), Some(ModuleState::Restricted));
+    assert_eq!(
+        n.host_info.as_ref().map(|h| h.os_name.as_str()),
+        Some("Test Linux")
+    );
+    assert_eq!(
+        n.capabilities.map(|c| c.processes),
+        Some(ModuleState::Restricted)
+    );
 
     let mut ui = ui_connect(&hub).await;
-    let fleet = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(5), |m| matches!(m, UiServerMessage::Fleet { .. }))
-        .await
-        .expect("fleet push");
-    assert!(matches!(fleet, UiServerMessage::Fleet { ref nodes } if nodes.iter().any(|n| n.online)));
+    let fleet = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(5), |m| {
+        matches!(m, UiServerMessage::Fleet { .. })
+    })
+    .await
+    .expect("fleet push");
+    assert!(
+        matches!(fleet, UiServerMessage::Fleet { ref nodes } if nodes.iter().any(|n| n.online))
+    );
 
-    send(&mut ui, &UiClientMessage::SubscribeNode { node_id: hub.node_id.clone() }).await;
-    let enable: HubMessage = recv(&mut agent, Duration::from_secs(5)).await.expect("enable");
-    assert_eq!(enable, HubMessage::SetProcessStream { enabled: true, interval_ms: 2000 });
+    send(
+        &mut ui,
+        &UiClientMessage::SubscribeNode {
+            node_id: hub.node_id.clone(),
+        },
+    )
+    .await;
+    let enable: HubMessage = recv(&mut agent, Duration::from_secs(5))
+        .await
+        .expect("enable");
+    assert_eq!(
+        enable,
+        HubMessage::SetProcessStream {
+            enabled: true,
+            interval_ms: 2000
+        }
+    );
 
     send(
         &mut agent,
@@ -295,17 +379,35 @@ async fn hello_vitals_and_refcounted_process_stream() {
         },
     )
     .await;
-    let snap = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(5), |m| matches!(m, UiServerMessage::ProcessSnapshot { .. }))
-        .await
-        .expect("snapshot reaches UI");
-    assert!(matches!(snap, UiServerMessage::ProcessSnapshot { ref node_id, ts_unix_ms: 77, socket_visibility: SocketVisibility::Restricted, .. } if *node_id == hub.node_id));
+    let snap = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(5), |m| {
+        matches!(m, UiServerMessage::ProcessSnapshot { .. })
+    })
+    .await
+    .expect("snapshot reaches UI");
+    assert!(
+        matches!(snap, UiServerMessage::ProcessSnapshot { ref node_id, ts_unix_ms: 77, socket_visibility: SocketVisibility::Restricted, .. } if *node_id == hub.node_id)
+    );
 
     drop(ui);
-    let disable: HubMessage = recv(&mut agent, Duration::from_secs(5)).await.expect("disable");
-    assert_eq!(disable, HubMessage::SetProcessStream { enabled: false, interval_ms: 2000 });
+    let disable: HubMessage = recv(&mut agent, Duration::from_secs(5))
+        .await
+        .expect("disable");
+    assert_eq!(
+        disable,
+        HubMessage::SetProcessStream {
+            enabled: false,
+            interval_ms: 2000
+        }
+    );
 
     // Process snapshots are never persisted.
-    assert!(hub.db.query_vitals(&hub.node_id, 0, i64::MAX).expect("q").len() <= 1);
+    assert!(
+        hub.db
+            .query_vitals(&hub.node_id, 0, i64::MAX)
+            .expect("q")
+            .len()
+            <= 1
+    );
 }
 
 // ---- 4 + 5. audit written before dispatch; denied verdicts persisted --------
@@ -314,17 +416,29 @@ async fn hello_vitals_and_refcounted_process_stream() {
 async fn audit_pending_is_written_before_dispatch() {
     let hub = Arc::new(start_hub().await);
     let mut agent = fake_agent(&hub).await;
-    let req = ActionRequest::SignalProcess { pid: 812, start_time_ticks: 940, signal: Signal::SigTerm };
+    let req = ActionRequest::SignalProcess {
+        pid: 812,
+        start_time_ticks: 940,
+        signal: Signal::SigTerm,
+    };
 
     let h = hub.clone();
     let r = req.clone();
     let post = tokio::spawn(async move { post_action(&h, &h.node_id, r, "test guardrail").await });
 
-    let exec: HubMessage = recv(&mut agent, Duration::from_secs(5)).await.expect("execute");
-    let HubMessage::ExecuteAction { action_id, request } = exec else { panic!("expected ExecuteAction") };
+    let exec: HubMessage = recv(&mut agent, Duration::from_secs(5))
+        .await
+        .expect("execute");
+    let HubMessage::ExecuteAction { action_id, request } = exec else {
+        panic!("expected ExecuteAction")
+    };
     assert_eq!(request, req);
     // At dispatch time the audit row already exists as pending.
-    let row = hub.db.audit_get(&action_id).expect("get").expect("audit row written before dispatch");
+    let row = hub
+        .db
+        .audit_get(&action_id)
+        .expect("get")
+        .expect("audit row written before dispatch");
     assert_eq!(row.status, ActionStatus::Pending);
     assert_eq!(row.actor, "ui-token:demo-ui");
     assert_eq!(row.reason, "test guardrail");
@@ -342,7 +456,10 @@ async fn audit_pending_is_written_before_dispatch() {
     let entry = post.await.expect("join");
     assert_eq!(entry.id, action_id);
     assert_eq!(entry.status, ActionStatus::Denied);
-    assert_eq!(hub.db.audit_get(&action_id).expect("get").map(|e| e.status), Some(ActionStatus::Denied));
+    assert_eq!(
+        hub.db.audit_get(&action_id).expect("get").map(|e| e.status),
+        Some(ActionStatus::Denied)
+    );
 }
 
 #[tokio::test]
@@ -351,12 +468,19 @@ async fn action_for_offline_node_is_audited_as_failed() {
     let entry = post_action(
         &hub,
         &hub.node_id,
-        ActionRequest::SignalProcess { pid: 4000, start_time_ticks: 1, signal: Signal::SigTerm },
+        ActionRequest::SignalProcess {
+            pid: 4000,
+            start_time_ticks: 1,
+            signal: Signal::SigTerm,
+        },
         "node is offline",
     )
     .await;
     assert_eq!(entry.status, ActionStatus::Failed);
-    assert!(entry.result_message.unwrap_or_default().contains("not connected"));
+    assert!(entry
+        .result_message
+        .unwrap_or_default()
+        .contains("not connected"));
     assert_eq!(audit(&hub).await.len(), 1);
 }
 
@@ -365,7 +489,11 @@ async fn action_validation() {
     let hub = start_hub().await;
     let c = reqwest::Client::new();
     let body = ActionSubmission {
-        request: ActionRequest::SignalProcess { pid: 4000, start_time_ticks: 1, signal: Signal::SigTerm },
+        request: ActionRequest::SignalProcess {
+            pid: 4000,
+            start_time_ticks: 1,
+            signal: Signal::SigTerm,
+        },
         reason: "   ".into(),
     };
     let resp = c
@@ -379,12 +507,18 @@ async fn action_validation() {
     let resp = c
         .post(hub.http("/api/nodes/missing/actions"))
         .bearer_auth(&hub.ui_token)
-        .json(&ActionSubmission { reason: "x".into(), ..body })
+        .json(&ActionSubmission {
+            reason: "x".into(),
+            ..body
+        })
         .send()
         .await
         .expect("req");
     assert_eq!(resp.status(), 404);
-    assert!(audit(&hub).await.is_empty(), "rejected submissions never reach the audit log");
+    assert!(
+        audit(&hub).await.is_empty(),
+        "rejected submissions never reach the audit log"
+    );
 }
 
 // ---- 6. frame bounds + heartbeat --------------------------------------------
@@ -407,7 +541,10 @@ async fn oversized_agent_frame_is_rejected() {
     })
     .await
     .unwrap_or(false);
-    assert!(closed, "hub must close an agent that sends an oversized frame");
+    assert!(
+        closed,
+        "hub must close an agent that sends an oversized frame"
+    );
     wait_node(&hub, |n| !n.online).await;
 }
 
@@ -439,19 +576,53 @@ async fn serves_ui_dist_with_spa_fallback() {
     })
     .await;
     let c = reqwest::Client::new();
-    let index = c.get(hub.http("/")).send().await.expect("req").text().await.expect("text");
+    let index = c
+        .get(hub.http("/"))
+        .send()
+        .await
+        .expect("req")
+        .text()
+        .await
+        .expect("text");
     assert!(index.contains("crabeye-ui"));
-    let js = c.get(hub.http("/assets/app.js")).send().await.expect("req").text().await.expect("text");
+    let js = c
+        .get(hub.http("/assets/app.js"))
+        .send()
+        .await
+        .expect("req")
+        .text()
+        .await
+        .expect("text");
     assert_eq!(js, "console.log(1)");
-    let deep = c.get(hub.http("/nodes/whatever")).send().await.expect("req").text().await.expect("text");
-    assert!(deep.contains("crabeye-ui"), "SPA routes fall back to index.html");
-    assert_eq!(c.get(hub.http("/api/nodes")).send().await.expect("req").status(), 401);
+    let deep = c
+        .get(hub.http("/nodes/whatever"))
+        .send()
+        .await
+        .expect("req")
+        .text()
+        .await
+        .expect("text");
+    assert!(
+        deep.contains("crabeye-ui"),
+        "SPA routes fall back to index.html"
+    );
+    assert_eq!(
+        c.get(hub.http("/api/nodes"))
+            .send()
+            .await
+            .expect("req")
+            .status(),
+        401
+    );
 }
 
 // ---- full stack with the real agent, real /proc and a real child -----------
 
 fn spawn_sleep() -> Child {
-    Command::new("sleep").arg("60").spawn().expect("spawn sleep")
+    Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep")
 }
 
 fn start_ticks(pid: u32) -> u64 {
@@ -488,13 +659,26 @@ async fn real_agent_full_flow() {
 
     // Live snapshot from the real /proc reaches the UI.
     let mut ui = ui_connect(&hub).await;
-    send(&mut ui, &UiClientMessage::SubscribeNode { node_id: hub.node_id.clone() }).await;
-    let snap = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(10), |m| matches!(m, UiServerMessage::ProcessSnapshot { .. }))
-        .await
-        .expect("live snapshot");
-    let UiServerMessage::ProcessSnapshot { processes, .. } = snap else { unreachable!() };
+    send(
+        &mut ui,
+        &UiClientMessage::SubscribeNode {
+            node_id: hub.node_id.clone(),
+        },
+    )
+    .await;
+    let snap = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(10), |m| {
+        matches!(m, UiServerMessage::ProcessSnapshot { .. })
+    })
+    .await
+    .expect("live snapshot");
+    let UiServerMessage::ProcessSnapshot { processes, .. } = snap else {
+        unreachable!()
+    };
     let me = std::process::id();
-    let own = processes.iter().find(|p| p.pid == me).expect("agent (this test process) is listed");
+    let own = processes
+        .iter()
+        .find(|p| p.pid == me)
+        .expect("agent (this test process) is listed");
     assert!(own.protected);
 
     // Real SIGTERM on a disposable child through REST -> Hub -> Agent -> kill(2).
@@ -504,12 +688,19 @@ async fn real_agent_full_flow() {
     let ok = post_action(
         &hub,
         &hub.node_id,
-        ActionRequest::SignalProcess { pid, start_time_ticks: ticks, signal: Signal::SigTerm },
+        ActionRequest::SignalProcess {
+            pid,
+            start_time_ticks: ticks,
+            signal: Signal::SigTerm,
+        },
         "stop disposable child",
     )
     .await;
     assert_eq!(ok.status, ActionStatus::Succeeded, "{ok:?}");
-    let status = tokio::task::spawn_blocking(move || child.wait()).await.expect("join").expect("wait");
+    let status = tokio::task::spawn_blocking(move || child.wait())
+        .await
+        .expect("join")
+        .expect("wait");
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(status.signal(), Some(15));
 
@@ -517,7 +708,11 @@ async fn real_agent_full_flow() {
     let init = post_action(
         &hub,
         &hub.node_id,
-        ActionRequest::SignalProcess { pid: 1, start_time_ticks: 1, signal: Signal::SigKill },
+        ActionRequest::SignalProcess {
+            pid: 1,
+            start_time_ticks: 1,
+            signal: Signal::SigKill,
+        },
         "try init",
     )
     .await;
@@ -525,7 +720,11 @@ async fn real_agent_full_flow() {
     let selfkill = post_action(
         &hub,
         &hub.node_id,
-        ActionRequest::SignalProcess { pid: me, start_time_ticks: own.start_time_ticks, signal: Signal::SigTerm },
+        ActionRequest::SignalProcess {
+            pid: me,
+            start_time_ticks: own.start_time_ticks,
+            signal: Signal::SigTerm,
+        },
         "try agent",
     )
     .await;
@@ -536,12 +735,19 @@ async fn real_agent_full_flow() {
     let stale = post_action(
         &hub,
         &hub.node_id,
-        ActionRequest::SignalProcess { pid: other.id(), start_time_ticks: other_ticks + 7, signal: Signal::SigKill },
+        ActionRequest::SignalProcess {
+            pid: other.id(),
+            start_time_ticks: other_ticks + 7,
+            signal: Signal::SigKill,
+        },
         "stale ticks",
     )
     .await;
     assert_eq!(stale.status, ActionStatus::Denied);
-    assert!(other.try_wait().expect("try_wait").is_none(), "stale-tick target survives");
+    assert!(
+        other.try_wait().expect("try_wait").is_none(),
+        "stale-tick target survives"
+    );
     other.kill().expect("cleanup");
     other.wait().expect("reap");
 
@@ -550,7 +756,12 @@ async fn real_agent_full_flow() {
     let statuses: Vec<ActionStatus> = log.iter().map(|e| e.status).collect();
     assert_eq!(
         statuses,
-        vec![ActionStatus::Denied, ActionStatus::Denied, ActionStatus::Denied, ActionStatus::Succeeded]
+        vec![
+            ActionStatus::Denied,
+            ActionStatus::Denied,
+            ActionStatus::Denied,
+            ActionStatus::Succeeded
+        ]
     );
     assert!(log.iter().all(|e| e.finished_at_ms.is_some()));
 

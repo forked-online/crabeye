@@ -1,16 +1,8 @@
 //! Native Linux collector, guarded action runner, and outbound Tailscale WS client.
 
-pub use crabeye_proto::PROTOCOL_VERSION;
+pub mod procfs;
 
-/// Default daemons hard-protected from remote process signals to prevent VPS lockouts.
-pub const PROTECTED_DAEMONS: &[&str] = &[
-    "systemd",
-    "init",
-    "tailscaled",
-    "sshd",
-    "crabeye-agent",
-    "crabeye-hub",
-];
+pub use crabeye_proto::{PROTECTED_DAEMONS, PROTOCOL_VERSION};
 
 #[cfg(test)]
 mod tests {

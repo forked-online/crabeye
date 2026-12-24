@@ -1,0 +1,23 @@
+Name:	postgres
+Umask:	0022
+State:	S (sleeping)
+Tgid:	0
+Ngid:	0
+Uid:	999	999	999	999
+Gid:	999	999	999	999
+FDSize:	64
+Groups:	
+VmPeak:	   20000 kB
+VmSize:	   18000 kB
+VmRSS:	    9000 kB
+Threads:	6
+SigQ:	0/63000
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	1
+Seccomp:	2
+Seccomp_filters:	1
+Speculation_Store_Bypass:	thread vulnerable

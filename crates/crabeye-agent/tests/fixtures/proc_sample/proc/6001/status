@@ -1,0 +1,23 @@
+Name:	foo (bar)
+Umask:	0022
+State:	S (sleeping)
+Tgid:	0
+Ngid:	0
+Uid:	1000	1000	1000	1000
+Gid:	1000	1000	1000	1000
+FDSize:	64
+Groups:	
+VmPeak:	   20000 kB
+VmSize:	   18000 kB
+VmRSS:	    9000 kB
+Threads:	1
+SigQ:	0/63000
+CapInh:	0000000000000000
+CapPrm:	0000000000000000
+CapEff:	0000000000000000
+CapBnd:	000001ffffffffff
+CapAmb:	0000000000000000
+NoNewPrivs:	0
+Seccomp:	0
+Seccomp_filters:	0
+Speculation_Store_Bypass:	thread vulnerable

@@ -7,6 +7,11 @@ repository.workspace = true
 
 [dependencies]
 crabeye-proto = { path = "../crabeye-proto" }
+nix = { version = "0.32", features = ["signal", "process", "net", "user"] }
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

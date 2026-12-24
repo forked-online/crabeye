@@ -7,8 +7,18 @@ repository.workspace = true
 
 [dependencies]
 crabeye-proto = { path = "../crabeye-proto" }
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
 nix = { version = "0.32", features = ["signal", "process", "net", "user"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+tokio-tungstenite = "0.29"
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 tempfile = "3"

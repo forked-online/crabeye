@@ -188,13 +188,16 @@ pub struct ActionSubmission {
 }
 
 /// Encode any frame as JSON text.
-pub fn encode<T: Serialize>(_msg: &T) -> Result<String, serde_json::Error> {
-    todo!("M1 green: encode")
+pub fn encode<T: Serialize>(msg: &T) -> Result<String, serde_json::Error> {
+    serde_json::to_string(msg)
 }
 
 /// Decode a JSON text frame, rejecting anything over [`crate::MAX_WS_FRAME_BYTES`].
-pub fn decode<T: for<'de> Deserialize<'de>>(_text: &str) -> Result<T, DecodeError> {
-    todo!("M1 green: decode")
+pub fn decode<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T, DecodeError> {
+    if text.len() > crate::MAX_WS_FRAME_BYTES {
+        return Err(DecodeError::TooLarge { len: text.len() });
+    }
+    serde_json::from_str(text).map_err(DecodeError::Json)
 }
 
 #[derive(Debug)]
@@ -206,7 +209,9 @@ pub enum DecodeError {
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DecodeError::TooLarge { len } => write!(f, "frame of {len} bytes exceeds the 4 MiB cap"),
+            DecodeError::TooLarge { len } => {
+                write!(f, "frame of {len} bytes exceeds the 4 MiB cap")
+            }
             DecodeError::Json(e) => write!(f, "invalid frame: {e}"),
         }
     }
@@ -335,8 +340,12 @@ mod tests {
 
     #[test]
     fn ui_messages_round_trip() {
-        round_trip(UiClientMessage::SubscribeNode { node_id: "n".into() });
-        round_trip(UiClientMessage::UnsubscribeNode { node_id: "n".into() });
+        round_trip(UiClientMessage::SubscribeNode {
+            node_id: "n".into(),
+        });
+        round_trip(UiClientMessage::UnsubscribeNode {
+            node_id: "n".into(),
+        });
         round_trip(UiServerMessage::Fleet {
             nodes: vec![NodeSummary {
                 id: "n".into(),
@@ -404,7 +413,12 @@ mod tests {
 
     #[test]
     fn action_status_text_round_trip() {
-        for s in [ActionStatus::Pending, ActionStatus::Succeeded, ActionStatus::Denied, ActionStatus::Failed] {
+        for s in [
+            ActionStatus::Pending,
+            ActionStatus::Succeeded,
+            ActionStatus::Denied,
+            ActionStatus::Failed,
+        ] {
             assert_eq!(ActionStatus::parse(s.as_str()), Some(s));
         }
         assert_eq!(ActionStatus::parse("bogus"), None);

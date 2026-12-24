@@ -49,7 +49,13 @@ mod tests {
     fn phase1_only_enables_processes() {
         let caps = NodeCapabilities::phase1(ModuleState::Restricted);
         assert_eq!(caps.processes, ModuleState::Restricted);
-        for other in [caps.systemd, caps.docker, caps.fail2ban, caps.firewall, caps.storage] {
+        for other in [
+            caps.systemd,
+            caps.docker,
+            caps.fail2ban,
+            caps.firewall,
+            caps.storage,
+        ] {
             assert_eq!(other, ModuleState::Unavailable);
         }
     }

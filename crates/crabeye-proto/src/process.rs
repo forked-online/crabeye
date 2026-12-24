@@ -138,16 +138,103 @@ pub const HIGH_PRIVILEGE_CAPS: &[&str] = &[
 ];
 
 /// Linux capability names indexed by bit number (see `capabilities(7)`).
-pub const CAP_NAMES: &[&str] = &[];
+pub const CAP_NAMES: &[&str] = &[
+    "CAP_CHOWN",              // 0
+    "CAP_DAC_OVERRIDE",       // 1
+    "CAP_DAC_READ_SEARCH",    // 2
+    "CAP_FOWNER",             // 3
+    "CAP_FSETID",             // 4
+    "CAP_KILL",               // 5
+    "CAP_SETGID",             // 6
+    "CAP_SETUID",             // 7
+    "CAP_SETPCAP",            // 8
+    "CAP_LINUX_IMMUTABLE",    // 9
+    "CAP_NET_BIND_SERVICE",   // 10
+    "CAP_NET_BROADCAST",      // 11
+    "CAP_NET_ADMIN",          // 12
+    "CAP_NET_RAW",            // 13
+    "CAP_IPC_LOCK",           // 14
+    "CAP_IPC_OWNER",          // 15
+    "CAP_SYS_MODULE",         // 16
+    "CAP_SYS_RAWIO",          // 17
+    "CAP_SYS_CHROOT",         // 18
+    "CAP_SYS_PTRACE",         // 19
+    "CAP_SYS_PACCT",          // 20
+    "CAP_SYS_ADMIN",          // 21
+    "CAP_SYS_BOOT",           // 22
+    "CAP_SYS_NICE",           // 23
+    "CAP_SYS_RESOURCE",       // 24
+    "CAP_SYS_TIME",           // 25
+    "CAP_SYS_TTY_CONFIG",     // 26
+    "CAP_MKNOD",              // 27
+    "CAP_LEASE",              // 28
+    "CAP_AUDIT_WRITE",        // 29
+    "CAP_AUDIT_CONTROL",      // 30
+    "CAP_SETFCAP",            // 31
+    "CAP_MAC_OVERRIDE",       // 32
+    "CAP_MAC_ADMIN",          // 33
+    "CAP_SYSLOG",             // 34
+    "CAP_WAKE_ALARM",         // 35
+    "CAP_BLOCK_SUSPEND",      // 36
+    "CAP_AUDIT_READ",         // 37
+    "CAP_PERFMON",            // 38
+    "CAP_BPF",                // 39
+    "CAP_CHECKPOINT_RESTORE", // 40
+];
 
 /// Decode a `CapEff`/`CapPrm` bitmask into capability names.
-pub fn decode_caps(_mask: u64) -> Vec<String> {
-    todo!("M1 green: decode_caps")
+///
+/// Bits beyond the known table decode as `CAP_BIT_<n>` instead of panicking,
+/// so a newer kernel never breaks collection.
+pub fn decode_caps(mask: u64) -> Vec<String> {
+    (0u32..64)
+        .filter(|bit| mask & (1u64 << bit) != 0)
+        .map(|bit| {
+            usize::try_from(bit)
+                .ok()
+                .and_then(|i| CAP_NAMES.get(i))
+                .map(|name| (*name).to_string())
+                .unwrap_or_else(|| format!("CAP_BIT_{bit}"))
+        })
+        .collect()
 }
 
 /// Classify where a bound address is reachable from.
-pub fn classify_exposure(_ip: IpAddr) -> Exposure {
-    todo!("M1 green: classify_exposure")
+///
+/// Unspecified addresses (`0.0.0.0`, `::`) listen on every interface and are
+/// therefore `Public`. IPv4-mapped IPv6 addresses classify as their inner IPv4.
+pub fn classify_exposure(ip: IpAddr) -> Exposure {
+    match ip {
+        IpAddr::V4(v4) => classify_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return classify_v4(v4);
+            }
+            if v6.is_loopback() {
+                return Exposure::Loopback;
+            }
+            let first = v6.segments()[0];
+            // fc00::/7 unique-local, fe80::/10 link-local.
+            if (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80 {
+                return Exposure::PrivateLan;
+            }
+            Exposure::Public
+        }
+    }
+}
+
+fn classify_v4(v4: std::net::Ipv4Addr) -> Exposure {
+    let o = v4.octets();
+    if o[0] == 127 {
+        Exposure::Loopback
+    } else if o[0] == 100 && (o[1] & 0xc0) == 64 {
+        // 100.64.0.0/10: RFC 6598 shared space, used by Tailscale.
+        Exposure::Tailscale
+    } else if v4.is_private() || v4.is_link_local() {
+        Exposure::PrivateLan
+    } else {
+        Exposure::Public
+    }
 }
 
 /// Inputs to the risk classifier (kept separate so the agent can classify before building rows).
@@ -161,13 +248,35 @@ pub struct RiskInputs<'a> {
 }
 
 /// Single pure risk classifier shared by agent, hub and tests.
-pub fn classify_risk_tier(_inputs: RiskInputs<'_>) -> RiskTier {
-    todo!("M1 green: classify_risk_tier")
+pub fn classify_risk_tier(inputs: RiskInputs<'_>) -> RiskTier {
+    let public = inputs
+        .listening_ports
+        .iter()
+        .any(|p| p.exposure == Exposure::Public);
+    let root = inputs.euid == 0;
+    let high_caps = inputs
+        .cap_eff
+        .iter()
+        .any(|c| HIGH_PRIVILEGE_CAPS.contains(&c.as_str()));
+
+    if root && public {
+        RiskTier::PublicRoot
+    } else if root {
+        RiskTier::Root
+    } else if high_caps {
+        RiskTier::ElevatedCaps
+    } else if public {
+        RiskTier::PublicNonRoot
+    } else if inputs.no_new_privs && inputs.seccomp != SeccompMode::Disabled {
+        RiskTier::Sandboxed
+    } else {
+        RiskTier::Standard
+    }
 }
 
-/// True when `comm` is one of [`PROTECTED_DAEMONS`].
-pub fn is_protected_name(_comm: &str) -> bool {
-    todo!("M1 green: is_protected_name")
+/// True when `comm` is one of [`PROTECTED_DAEMONS`] (exact match).
+pub fn is_protected_name(comm: &str) -> bool {
+    PROTECTED_DAEMONS.contains(&comm)
 }
 
 #[cfg(test)]
@@ -220,7 +329,10 @@ mod tests {
     fn exposure_tailscale_cgnat() {
         assert_eq!(classify_exposure(ip("100.64.0.1")), Exposure::Tailscale);
         assert_eq!(classify_exposure(ip("100.85.184.35")), Exposure::Tailscale);
-        assert_eq!(classify_exposure(ip("100.127.255.254")), Exposure::Tailscale);
+        assert_eq!(
+            classify_exposure(ip("100.127.255.254")),
+            Exposure::Tailscale
+        );
         // Just outside 100.64.0.0/10 on both sides.
         assert_eq!(classify_exposure(ip("100.63.255.255")), Exposure::Public);
         assert_eq!(classify_exposure(ip("100.128.0.1")), Exposure::Public);
@@ -228,7 +340,15 @@ mod tests {
 
     #[test]
     fn exposure_private_lan() {
-        for s in ["10.0.0.1", "172.16.0.1", "172.31.255.1", "192.168.1.5", "fc00::1", "fd12::5", "fe80::1"] {
+        for s in [
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.1",
+            "192.168.1.5",
+            "fc00::1",
+            "fd12::5",
+            "fe80::1",
+        ] {
             assert_eq!(classify_exposure(ip(s)), Exposure::PrivateLan, "{s}");
         }
         assert_eq!(classify_exposure(ip("172.32.0.1")), Exposure::Public);
@@ -243,9 +363,18 @@ mod tests {
 
     #[test]
     fn exposure_ipv4_mapped_ipv6_uses_inner_v4() {
-        assert_eq!(classify_exposure(ip("::ffff:127.0.0.1")), Exposure::Loopback);
-        assert_eq!(classify_exposure(ip("::ffff:100.85.184.35")), Exposure::Tailscale);
-        assert_eq!(classify_exposure(ip("::ffff:192.168.0.2")), Exposure::PrivateLan);
+        assert_eq!(
+            classify_exposure(ip("::ffff:127.0.0.1")),
+            Exposure::Loopback
+        );
+        assert_eq!(
+            classify_exposure(ip("::ffff:100.85.184.35")),
+            Exposure::Tailscale
+        );
+        assert_eq!(
+            classify_exposure(ip("::ffff:192.168.0.2")),
+            Exposure::PrivateLan
+        );
     }
 
     // ---- Capability decoder ----------------------------------------------
@@ -255,7 +384,10 @@ mod tests {
         let names = decode_caps(0x0000_01ff_ffff_ffff);
         assert_eq!(names.len(), 41);
         assert_eq!(names.first().map(String::as_str), Some("CAP_CHOWN"));
-        assert_eq!(names.last().map(String::as_str), Some("CAP_CHECKPOINT_RESTORE"));
+        assert_eq!(
+            names.last().map(String::as_str),
+            Some("CAP_CHECKPOINT_RESTORE")
+        );
         assert!(names.iter().all(|n| !n.starts_with("CAP_BIT_")));
     }
 
@@ -265,7 +397,10 @@ mod tests {
         assert_eq!(decode_caps(1 << 21), vec!["CAP_SYS_ADMIN"]);
         assert_eq!(decode_caps(1 << 2), vec!["CAP_DAC_READ_SEARCH"]);
         assert_eq!(decode_caps(1 << 19), vec!["CAP_SYS_PTRACE"]);
-        assert_eq!(decode_caps((1 << 5) | (1 << 10)), vec!["CAP_KILL", "CAP_NET_BIND_SERVICE"]);
+        assert_eq!(
+            decode_caps((1 << 5) | (1 << 10)),
+            vec!["CAP_KILL", "CAP_NET_BIND_SERVICE"]
+        );
     }
 
     #[test]
@@ -287,14 +422,20 @@ mod tests {
     fn tier_public_root_beats_everything() {
         let p = [port(Exposure::Loopback), port(Exposure::Public)];
         let c = caps(&["CAP_SYS_ADMIN"]);
-        assert_eq!(tier(0, &c, &p, true, SeccompMode::Filter), RiskTier::PublicRoot);
+        assert_eq!(
+            tier(0, &c, &p, true, SeccompMode::Filter),
+            RiskTier::PublicRoot
+        );
     }
 
     #[test]
     fn tier_root_without_public_port() {
         let p = [port(Exposure::Tailscale), port(Exposure::Loopback)];
         assert_eq!(tier(0, &[], &p, true, SeccompMode::Filter), RiskTier::Root);
-        assert_eq!(tier(0, &[], &[], false, SeccompMode::Disabled), RiskTier::Root);
+        assert_eq!(
+            tier(0, &[], &[], false, SeccompMode::Disabled),
+            RiskTier::Root
+        );
     }
 
     #[test]
@@ -302,42 +443,74 @@ mod tests {
         let p = [port(Exposure::Public)];
         for cap in HIGH_PRIVILEGE_CAPS {
             let c = caps(&[cap]);
-            assert_eq!(tier(1000, &c, &p, true, SeccompMode::Filter), RiskTier::ElevatedCaps, "{cap}");
+            assert_eq!(
+                tier(1000, &c, &p, true, SeccompMode::Filter),
+                RiskTier::ElevatedCaps,
+                "{cap}"
+            );
         }
     }
 
     #[test]
     fn tier_low_caps_do_not_elevate() {
         let c = caps(&["CAP_NET_BIND_SERVICE", "CAP_KILL"]);
-        assert_eq!(tier(1000, &c, &[], false, SeccompMode::Disabled), RiskTier::Standard);
+        assert_eq!(
+            tier(1000, &c, &[], false, SeccompMode::Disabled),
+            RiskTier::Standard
+        );
     }
 
     #[test]
     fn tier_public_non_root() {
         let p = [port(Exposure::Public)];
         let c = caps(&["CAP_NET_BIND_SERVICE"]);
-        assert_eq!(tier(33, &c, &p, true, SeccompMode::Filter), RiskTier::PublicNonRoot);
+        assert_eq!(
+            tier(33, &c, &p, true, SeccompMode::Filter),
+            RiskTier::PublicNonRoot
+        );
     }
 
     #[test]
     fn tier_sandboxed_needs_nnp_and_seccomp() {
         let p = [port(Exposure::Loopback)];
-        assert_eq!(tier(999, &[], &p, true, SeccompMode::Filter), RiskTier::Sandboxed);
-        assert_eq!(tier(999, &[], &p, true, SeccompMode::Strict), RiskTier::Sandboxed);
-        assert_eq!(tier(999, &[], &p, true, SeccompMode::Disabled), RiskTier::Standard);
-        assert_eq!(tier(999, &[], &p, false, SeccompMode::Filter), RiskTier::Standard);
+        assert_eq!(
+            tier(999, &[], &p, true, SeccompMode::Filter),
+            RiskTier::Sandboxed
+        );
+        assert_eq!(
+            tier(999, &[], &p, true, SeccompMode::Strict),
+            RiskTier::Sandboxed
+        );
+        assert_eq!(
+            tier(999, &[], &p, true, SeccompMode::Disabled),
+            RiskTier::Standard
+        );
+        assert_eq!(
+            tier(999, &[], &p, false, SeccompMode::Filter),
+            RiskTier::Standard
+        );
     }
 
     #[test]
     fn tier_standard_default() {
-        assert_eq!(tier(1000, &[], &[], false, SeccompMode::Unknown), RiskTier::Standard);
+        assert_eq!(
+            tier(1000, &[], &[], false, SeccompMode::Unknown),
+            RiskTier::Standard
+        );
     }
 
     // ---- Protected daemons -----------------------------------------------
 
     #[test]
     fn protected_names() {
-        for n in ["systemd", "init", "tailscaled", "sshd", "crabeye-agent", "crabeye-hub"] {
+        for n in [
+            "systemd",
+            "init",
+            "tailscaled",
+            "sshd",
+            "crabeye-agent",
+            "crabeye-hub",
+        ] {
             assert!(is_protected_name(n), "{n}");
         }
         assert!(!is_protected_name("sleep"));

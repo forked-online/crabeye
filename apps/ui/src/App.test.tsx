@@ -1,10 +1,114 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { HubApi, LiveHandlers } from "./api/client";
 import { App } from "./App";
+import { audit, NODES, PROCESSES } from "./test/fixtures";
+import type { AuditEntry } from "./types/generated/AuditEntry";
+import type { UiServerMessage } from "./types/generated/UiServerMessage";
+
+function fakeApi() {
+  let handlers: LiveHandlers | null = null;
+  const log: AuditEntry[] = [audit({ id: "seed", created_at_ms: 1 })];
+  const api: HubApi & { push(m: UiServerMessage): void; subscribed: string[] } = {
+    subscribed: [],
+    listNodes: vi.fn(async () => NODES),
+    listAudit: vi.fn(async () => [...log].sort((a, b) => b.created_at_ms - a.created_at_ms)),
+    submitAction: vi.fn(async (nodeId, submission) => {
+      const entry = audit({
+        id: "new",
+        created_at_ms: 5,
+        node_id: nodeId,
+        status: "succeeded",
+        target: submission.request,
+        reason: submission.reason,
+        result_message: "SIGTERM delivered to pid 6819 (sleep), start_time_ticks=244910 verified",
+      });
+      log.push(entry);
+      return entry;
+    }),
+    connect: vi.fn((h: LiveHandlers) => {
+      handlers = h;
+      h.onOpen?.();
+      return {
+        subscribe: (id: string) => api.subscribed.push(id),
+        unsubscribe: (id: string) => {
+          api.subscribed = api.subscribed.filter((s) => s !== id);
+        },
+        close: () => {},
+      };
+    }),
+    push: (m) => act(() => handlers?.onMessage(m)),
+  };
+  return api;
+}
 
 describe("App", () => {
-  it("renders the Crabeye command center header", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.location.hash = "";
+  });
+
+  it("asks for a Hub token when none is stored", () => {
     render(<App />);
     expect(screen.getByRole("heading", { name: "Crabeye" })).toBeInTheDocument();
+    const input = screen.getByLabelText("UI bearer token");
+    fireEvent.change(input, { target: { value: "ce_ui_abc" } });
+    fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+    expect(localStorage.getItem("crabeye.uiToken")).toBe("ce_ui_abc");
+  });
+
+  it("picks the token up from the URL fragment and clears it from the address bar", () => {
+    window.location.hash = "#token=ce_ui_fromhash";
+    render(<App />);
+    expect(localStorage.getItem("crabeye.uiToken")).toBe("ce_ui_fromhash");
+    expect(window.location.hash).toBe("");
+  });
+
+  it("shows the fleet, streams processes for the selected node and stops a process end to end", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    expect(screen.getByText("1/2 Nodes Online")).toBeInTheDocument();
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("local-demo — Process & Permissions Inspector");
+
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Restricted", processes: PROCESSES } });
+    expect(await screen.findByTestId("proc-row-6819")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("SocketVisibility::Restricted");
+
+    // Snapshots for other nodes are ignored.
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-2", ts_unix_ms: 2, socket_visibility: "Full", processes: [] } });
+    expect(screen.getByTestId("proc-row-6819")).toBeInTheDocument();
+
+    fireEvent.click(within(screen.getByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    expect(screen.getByTestId("modal-meta")).toHaveTextContent("PID: 6819 (start_time_ticks=244910)");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+    await screen.findByTestId("modal-outcome");
+    expect(api.submitAction).toHaveBeenCalledWith("n-1", {
+      request: { kind: "SignalProcess", pid: 6819, start_time_ticks: 244910, signal: "SIGTERM" },
+      reason: "Demo: stop disposable worker process",
+    });
+    expect(screen.getByTestId("modal-outcome")).toHaveTextContent("SUCCEEDED");
+
+    fireEvent.click(screen.getByRole("button", { name: /Audit Log \(2\)/ }));
+    expect(within(screen.getByTestId("audit-drawer")).getByTestId("audit-new")).toHaveTextContent("SUCCEEDED");
+  });
+
+  it("re-subscribes when another node is selected", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-2");
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    fireEvent.click(screen.getByTestId("node-card-n-2"));
+    await waitFor(() => expect(api.subscribed).toEqual(["n-2"]));
+  });
+
+  it("refreshes the audit list when the hub pushes an audit event", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    const calls = vi.mocked(api.listAudit).mock.calls.length;
+    api.push({ type: "Audit", data: audit({ id: "pushed", created_at_ms: 9, status: "pending" }) });
+    await waitFor(() => expect(vi.mocked(api.listAudit).mock.calls.length).toBeGreaterThan(calls));
   });
 });

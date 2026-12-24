@@ -1,5 +1,6 @@
 //! Native Linux collector, guarded action runner, and outbound Tailscale WS client.
 
+pub mod actions;
 pub mod procfs;
 
 pub use crabeye_proto::{PROTECTED_DAEMONS, PROTOCOL_VERSION};

@@ -1,0 +1,835 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crabeye — System Design</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;600;700&family=Space+Grotesk:wght@600;700&display=swap">
+<style>
+:root{
+  --bg:#f4f6fb; --canvas:#f8fafd; --dot:#dce3ef; --paper:#ffffff; --panel:#ffffff;
+  --ink:#0f172a; --muted:#526076; --rule:#dce2ec; --soft:#eef2f9;
+  --accent:#2563eb; --accent-soft:#e8f0fe;
+  --new:#d97706; --new-bg:#fffbeb; --new-border:#f59e0b;
+  --chg:#2563eb; --chg-bg:#eff6ff; --chg-border:#3b82f6;
+  --ext:#7c3aed; --ext-bg:#f5f3ff; --ext-border:#8b5cf6;
+  --old:#64748b; --old-bg:#f8fafc; --old-border:#cbd5e1;
+  --act:#0f172a; --act-bg:#ffffff; --act-border:#0f172a;
+  --ok:#059669; --ok-bg:#ecfdf5;
+  --zone-slate:rgba(100,116,139,.055); --zone-blue:rgba(37,99,235,.045);
+  --zone-amber:rgba(217,119,6,.05); --zone-purple:rgba(124,58,237,.045);
+  --zone-teal:rgba(13,148,136,.045);
+  --shadow:0 1px 3px rgba(15,23,42,.06), 0 4px 12px rgba(15,23,42,.04);
+  --display:"Space Grotesk",system-ui,sans-serif;
+  --body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+}
+:root[data-theme="dark"]{
+  --bg:#0b1120; --canvas:#0d1424; --dot:#1d2940; --paper:#111a2e; --panel:#111a2e;
+  --ink:#e2e8f0; --muted:#94a3b8; --rule:#23314c; --soft:#182338;
+  --accent:#60a5fa; --accent-soft:#172554;
+  --new:#fbbf24; --new-bg:#291f0c; --new-border:#d97706;
+  --chg:#60a5fa; --chg-bg:#132342; --chg-border:#3b82f6;
+  --ext:#c4b5fd; --ext-bg:#23183d; --ext-border:#8b5cf6;
+  --old:#94a3b8; --old-bg:#162033; --old-border:#334155;
+  --act:#f8fafc; --act-bg:#1e293b; --act-border:#94a3b8;
+  --ok:#34d399; --ok-bg:#0c2b22;
+  --zone-slate:rgba(148,163,184,.06); --zone-blue:rgba(96,165,250,.06);
+  --zone-amber:rgba(251,191,36,.06); --zone-purple:rgba(196,181,253,.06);
+  --zone-teal:rgba(45,212,191,.06);
+  --shadow:0 2px 8px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 var(--body);display:flex;flex-direction:column}
+
+header{display:flex;align-items:center;gap:14px;padding:10px 20px;background:var(--paper);border-bottom:1px solid var(--rule);flex-wrap:wrap;z-index:10}
+.brand{display:flex;flex-direction:column;gap:2px}
+header h1{font:700 17px/1.2 var(--display);margin:0;color:var(--ink);letter-spacing:-.01em}
+header .sub{color:var(--muted);font-size:11.5px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+header .sub code{font-size:11px;padding:1px 5px}
+.tabs{display:flex;gap:5px;margin-left:auto;flex-wrap:wrap;background:var(--soft);padding:3px;border-radius:10px;border:1px solid var(--rule)}
+.tab{font:600 12.5px var(--display);padding:6px 12px;border-radius:7px;border:0;background:transparent;color:var(--muted);cursor:pointer;transition:all .15s}
+.tab:hover{color:var(--ink)}
+.tab.on{background:var(--paper);color:var(--accent);box-shadow:0 1px 3px rgba(15,23,42,.10)}
+.hctl{display:flex;gap:6px;align-items:center}
+.ibtn{font:600 12px var(--body);padding:6px 10px;border-radius:8px;border:1px solid var(--rule);background:var(--paper);color:var(--ink);cursor:pointer;transition:border-color .15s}
+.ibtn:hover{border-color:var(--accent);color:var(--accent)}
+
+.wrap{display:grid;grid-template-columns:1fr 390px;flex:1;min-height:0}
+.left{display:flex;flex-direction:column;min-width:0;border-right:1px solid var(--rule);background:var(--canvas)}
+.toolbar{display:flex;flex-direction:column;gap:8px;padding:10px 18px;background:var(--paper);border-bottom:1px solid var(--rule)}
+.intro{color:var(--muted);font-size:13px;line-height:1.45}
+.intro b{color:var(--ink)}
+.bar-row{display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between}
+.pill-group{display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.pill-group .lbl{font:700 10.5px var(--display);letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin-right:3px}
+.fbtn,.sbtn{font:500 12px var(--body);padding:4px 10px;border-radius:99px;border:1px solid var(--rule);background:var(--paper);color:var(--ink);cursor:pointer;transition:all .14s}
+.fbtn:hover,.sbtn:hover{border-color:var(--accent)}
+.fbtn.on{background:var(--new-border);border-color:var(--new-border);color:#fff;font-weight:600}
+.sbtn.on{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:600}
+.zoom{display:flex;gap:4px;align-items:center}
+.zbtn{font:600 12px var(--mono);padding:3px 8px;border-radius:6px;border:1px solid var(--rule);background:var(--soft);color:var(--ink);cursor:pointer}
+.zbtn:hover{border-color:var(--accent)}
+
+.canvas{flex:1;overflow:auto;padding:14px;background-image:radial-gradient(var(--dot) 1.2px, transparent 1.2px);background-size:20px 20px}
+svg{width:100%;height:auto;min-width:960px;display:block;transform-origin:0 0;transition:transform .12s ease}
+
+.zone rect{stroke:var(--rule);stroke-width:1.2;stroke-dasharray:4 4;rx:14}
+.zone.z-slate rect{fill:var(--zone-slate)}
+.zone.z-blue rect{fill:var(--zone-blue);stroke:rgba(37,99,235,.22)}
+.zone.z-amber rect{fill:var(--zone-amber);stroke:rgba(217,119,6,.25)}
+.zone.z-purple rect{fill:var(--zone-purple);stroke:rgba(124,58,237,.22)}
+.zone.z-teal rect{fill:var(--zone-teal);stroke:rgba(13,148,136,.24)}
+.zone text{font:700 10.5px var(--display);letter-spacing:.09em;text-transform:uppercase;fill:var(--muted)}
+
+.node{cursor:pointer;transition:opacity .16s ease}
+.node .card{stroke-width:1.5;filter:drop-shadow(0 2px 4px rgba(15,23,42,.06));transition:stroke-width .14s}
+.node.existing .card{fill:var(--old-bg);stroke:var(--old-border)}
+.node.new .card{fill:var(--new-bg);stroke:var(--new-border)}
+.node.changed .card{fill:var(--chg-bg);stroke:var(--chg-border);stroke-dasharray:6 3}
+.node.external .card{fill:var(--ext-bg);stroke:var(--ext-border)}
+.node.actor .card{fill:var(--act-bg);stroke:var(--act-border);stroke-width:1.8}
+.node .bar{pointer-events:none}
+.node.existing .bar{fill:var(--old)}
+.node.new .bar{fill:var(--new-border)}
+.node.changed .bar{fill:var(--chg-border)}
+.node.external .bar{fill:var(--ext-border)}
+.node.actor .bar{fill:var(--act-border)}
+.node:hover .card{stroke-width:2.5}
+.node.sel .card{stroke-width:3;filter:drop-shadow(0 4px 12px rgba(37,99,235,.22))}
+.node.dim{opacity:.18}
+.node text{pointer-events:none}
+.node .t{font:700 12.5px var(--display);fill:var(--ink)}
+.node .s{font:400 10.8px var(--body);fill:var(--muted)}
+.node .ph-bg{fill:var(--new-border)}
+.node .ph-bg.p2{fill:var(--ext-border)}
+.node .ph{font:700 9.5px var(--display);fill:#fff}
+
+.edge{fill:none;stroke:var(--old-border);stroke-width:1.5;opacity:.6;transition:opacity .15s,stroke-width .15s}
+.edge.dim{opacity:.09}
+.edge.hl{stroke:var(--accent);stroke-width:2.6;opacity:1}
+.edge.in{stroke:var(--new-border);stroke-width:2.4;opacity:1}
+.edge.past{stroke:var(--accent);stroke-width:2;opacity:.55}
+.edge.flow-active{stroke:var(--new-border);stroke-width:3;opacity:1;stroke-dasharray:7 4;animation:dash 1.2s linear infinite}
+@keyframes dash{to{stroke-dashoffset:-22}}
+.elbl rect{fill:var(--paper);stroke:var(--accent);stroke-width:1.2;filter:drop-shadow(0 2px 5px rgba(15,23,42,.12))}
+.elbl.in rect{stroke:var(--new-border)}
+.elbl text{font:600 10.5px var(--body);fill:var(--ink)}
+
+aside{overflow:auto;padding:18px 20px;background:var(--panel);display:flex;flex-direction:column;gap:4px}
+aside h2{font:700 19px/1.2 var(--display);margin:2px 0 6px;color:var(--ink)}
+aside h3{font:700 10.5px var(--display);letter-spacing:.09em;text-transform:uppercase;color:var(--muted);margin:14px 0 6px;border-bottom:1px solid var(--rule);padding-bottom:4px}
+aside p{margin:6px 0 8px;color:var(--ink);font-size:13.5px}
+aside ul{padding-left:18px;margin:4px 0}
+aside li{margin:4px 0;font-size:13px}
+aside code{word-break:break-word}
+code{font:11.8px var(--mono);background:var(--soft);padding:1.5px 5px;border-radius:4px;color:var(--ink)}
+.badge{display:inline-flex;align-items:center;font:700 10.5px var(--display);letter-spacing:.04em;padding:2px 9px;border-radius:99px;margin-right:5px;border:1px solid transparent}
+.b-existing{background:var(--old-bg);color:var(--old);border-color:var(--old-border)}
+.b-new{background:var(--new-bg);color:var(--new);border-color:var(--new-border)}
+.b-changed{background:var(--chg-bg);color:var(--chg);border-color:var(--chg-border)}
+.b-external{background:var(--ext-bg);color:var(--ext);border-color:var(--ext-border)}
+.b-actor{background:var(--act-bg);color:var(--act);border-color:var(--act-border)}
+.b-p2{background:var(--ext-bg);color:var(--ext);border-color:var(--ext-border)}
+.link{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:left;background:var(--soft);border:1px solid var(--rule);border-radius:8px;padding:7px 10px;margin:4px 0;cursor:pointer;color:var(--ink);font:12.5px var(--body);transition:border-color .14s}
+.link:hover{border-color:var(--accent);background:var(--accent-soft)}
+.link small{color:var(--muted);display:block;font-size:11px;margin-top:1px}
+.step{background:var(--new-bg);border:1.5px solid var(--new-border);border-radius:10px;padding:12px 14px;margin-bottom:10px;box-shadow:var(--shadow)}
+.step .n{font:700 10.5px var(--display);letter-spacing:.09em;text-transform:uppercase;color:var(--new);margin-bottom:4px}
+.step .txt{font-size:13px;line-height:1.5;color:var(--ink)}
+.step .ctl{display:flex;gap:6px;margin-top:10px}
+.step button{font:600 12px var(--body);padding:5px 12px;border-radius:7px;border:1px solid var(--rule);background:var(--paper);color:var(--ink);cursor:pointer}
+.step button:hover:not(:disabled){border-color:var(--accent);color:var(--accent)}
+.step button:disabled{opacity:.4;cursor:not-allowed}
+.legend{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+
+.doc{padding:24px 32px 48px;overflow:auto;max-width:1120px;margin:0 auto;width:100%}
+.hero{background:var(--paper);border:1px solid var(--rule);border-radius:14px;padding:20px 24px;box-shadow:var(--shadow);margin-bottom:18px}
+.hero h2{font:700 22px var(--display);margin:0 0 8px;color:var(--ink)}
+.hero p{margin:0 0 12px;color:var(--muted);font-size:14px;max-width:85ch}
+.hero p b{color:var(--ink)}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px;margin:16px 0 22px}
+.kpi{background:var(--paper);border:1px solid var(--rule);border-radius:12px;padding:14px 16px;box-shadow:var(--shadow)}
+.kpi .k-lbl{font:700 10.5px var(--display);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.kpi .k-val{font:700 22px/1.2 var(--display);color:var(--ink);margin:5px 0 3px}
+.kpi .k-val.good{color:var(--ok)}
+.kpi .k-sub{font-size:12px;color:var(--muted)}
+.card-sec{background:var(--paper);border:1px solid var(--rule);border-radius:12px;padding:16px 20px;margin-bottom:16px;box-shadow:var(--shadow)}
+.card-sec h2{font:700 17px var(--display);margin:0 0 10px;color:var(--ink)}
+.doc table{border-collapse:collapse;width:100%;font-size:13px}
+.doc th,.doc td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--rule)}
+.doc th{font:700 10.5px var(--display);text-transform:uppercase;letter-spacing:.06em;color:var(--muted);background:var(--soft)}
+.doc tr:last-child td{border-bottom:0}
+.doc ul{padding-left:20px;margin:6px 0}
+.doc li{margin:5px 0;font-size:13.5px}
+.hint{color:var(--muted);font-size:12.5px}
+@media (max-width:1050px){.wrap{grid-template-columns:1fr;height:auto}aside{border-top:1px solid var(--rule)}}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>Crabeye — System Design</h1>
+    <div class="sub">Interactive HLD / LLD Blueprint · 2026-12-25 · source of truth: <code>docs/agent-context/decisions/2026-12-25-architecture-and-phase1.md</code></div>
+  </div>
+  <div class="tabs" id="tabs"></div>
+  <div class="hctl">
+    <button class="ibtn" id="themeBtn" title="Toggle light / dark theme">Theme</button>
+  </div>
+</header>
+<div class="wrap" id="wrap"></div>
+
+<script>
+/* ---------- data ---------------------------------------------------------- */
+const W = 204, H = 58;
+const VIEWS = [
+{ id:"overview", tab:"0 · Overview", doc:true },
+
+/* ===== 1. EXISTING SYSTEM — today's fleet workflow & the Tailscale seam ===== */
+{ id:"existing", tab:"1 · Existing system", vb:[1200,480],
+  intro:"<b>Your fleet today (before Crabeye).</b> Everything is terminal-only across scattered SSH sessions. The <b>★ seam</b> is the existing Tailscale mesh where Crabeye's Hub and native Agents attach.",
+  groups:[
+    {x:14,y:16,w:260,h:436,label:"Actor · Operator",tone:"z-slate"},
+    {x:294,y:16,w:340,h:436,label:"Today · Manual SSH & Tailnet",tone:"z-blue"},
+    {x:654,y:16,w:530,h:436,label:"Managed Linux Fleet & Kernel Interfaces",tone:"z-amber"}
+  ],
+  nodes:[
+    {id:"op",x:42,y:190,kind:"actor",t:"Fleet Operator",s:"laptop · phone",
+     what:"Manages multiple Linux machines (VPS + 24/7 home server) via terminal.",
+     does:["Switches between SSH sessions to check processes, Docker, Fail2ban, and disks","Has no unified visual view of per-process permissions or exposed ports","Cannot easily inspect fleet health from mobile"]},
+    {id:"ssh_term",x:362,y:86,kind:"existing",t:"Manual SSH Terminals",s:"scattered shell tabs",
+     what:"Ad-hoc terminal sessions invoking CLI tools on one machine at a time.",
+     does:["Runs <code>ps</code>, <code>ss</code>, <code>systemctl</code>, <code>docker ps</code>, <code>fail2ban-client</code>, <code>df</code> manually","Output differs across distros (Omarchy/Arch vs VPS Linux)","No shared history, alerting, or action audit trail"]},
+    {id:"tailnet",x:362,y:266,kind:"changed",t:"Tailscale Mesh ★ seam",s:"WireGuard · Tailnet IPs",
+     what:"Existing encrypted Tailscale VPN connecting all operator devices and servers — the attachment seam for Crabeye.",
+     does:["Already connects home server (<code>agent-hub</code>), VPS, laptop, and Android phone (verified via <code>tailscale status</code>)","Provides WireGuard encryption and NAT traversal without exposing public ports","Crabeye attaches here: Hub binds to Tailscale; Agents dial OUT to Hub over Tailnet"]},
+    {id:"vps_node",x:682,y:96,kind:"existing",t:"Contabo VPS (24/7)",s:"remote Linux server",
+     what:"Public-facing Linux VPS running services, containers, and security controls.",
+     does:["Distro/kernel/glibc version currently <b>unverified</b> (record before release build)","Connected to Tailscale mesh","Requires careful remote-lockout safety (never kill <code>sshd</code> or <code>tailscaled</code>)"]},
+    {id:"hub_node",x:682,y:276,kind:"existing",t:"Home Laptop Server",s:"24/7 plugged-in Omarchy",
+     what:"Always-on Omarchy Linux laptop (<code>agent-hub</code>, kernel 7.2.5) running 24/7.",
+     does:["Verified toolchains: <code>rustup</code> (1.100.1 installed, no default set), <code>node v26.8.2</code>, <code>pnpm 10.34.3</code>, <code>tailscale 1.102.3</code>","Ideal 24/7 host for <code>crabeye-hub</code> + local <code>crabeye-agent</code>","Automated agent work on this box never uses <code>sudo</code>"]},
+    {id:"proc_os",x:952,y:66,kind:"existing",t:"/proc & /sys Kernel",s:"processes · caps · net",
+     what:"Linux kernel virtual filesystems exposing live process, capability, cgroup, and socket state.",
+     does:["<code>/proc/&lt;pid&gt;/status</code> exposes UID/GID, <code>CapEff</code>, <code>CapPrm</code>, <code>NoNewPrivs</code>, <code>Seccomp</code>","<code>/proc/net/tcp*</code> + <code>/proc/&lt;pid&gt;/fd</code> map listening ports to PIDs","Uniform across Linux distros without spawning shells"]},
+    {id:"daemons",x:952,y:198,kind:"existing",t:"systemd & Docker",s:"D-Bus · docker.sock",
+     what:"Local service manager and container runtime IPC interfaces.",
+     does:["<code>systemd</code> exposes D-Bus signals and unit lifecycle control","Docker exposes HTTP/event API on <code>/var/run/docker.sock</code>","Target interfaces for Phase 2"]},
+    {id:"sec_disk",x:952,y:330,kind:"existing",t:"Fail2ban, FW & Disks",s:"jails · nftables · SMART",
+     what:"Host security controls and block storage telemetry.",
+     does:["Fail2ban jails, banned/whitelisted IPs, and UFW/nftables rules (Phase 3)","<code>/proc/mounts</code>, <code>statvfs</code>, <code>/sys/block</code>, and <code>smartctl --json</code> (Phase 4)"]}
+  ],
+  edges:[
+    ["op","ssh_term","opens N shells"],
+    ["op","tailnet","connects VPN"],
+    ["ssh_term","tailnet","SSH over Tailnet"],
+    ["tailnet","vps_node","reaches VPS"],
+    ["tailnet","hub_node","reaches home server"],
+    ["vps_node","proc_os","manual ps / ss"],
+    ["hub_node","proc_os","manual ps / ss"],
+    ["vps_node","daemons","systemctl / docker"],
+    ["hub_node","daemons","systemctl / docker"],
+    ["vps_node","sec_disk","fail2ban / df"]
+  ],
+  flows:[
+    {name:"Today: Manual VPS check",steps:[
+      ["op","Operator wants to check a noisy process, its permissions, and Fail2ban bans on the VPS."],
+      ["ssh_term","Opens a terminal and SSHs into the VPS (and a separate tab for the home server)."],
+      ["tailnet","Traffic traverses the existing WireGuard Tailscale mesh."],
+      ["vps_node","Shell spawns multiple CLI tools one by one to inspect state."],
+      ["proc_os","Runs ps/ss manually — Linux capabilities and exposure tiers are hard to read quickly."],
+      ["sec_disk","Runs fail2ban-client / df separately with no unified view or history."]
+    ]},
+    {name:"Where Crabeye attaches (Seam)",steps:[
+      ["op","Operator wants one fast visual command center from laptop or Android phone."],
+      ["tailnet","Existing Tailscale mesh acts as the encrypted private transport seam."],
+      ["hub_node","24/7 home server hosts crabeye-hub (SQLite history, broker, audit log) + local agent."],
+      ["vps_node","VPS runs tiny least-privilege crabeye-agent that dials OUT to the Hub over Tailscale."],
+      ["proc_os","Phase 1 reads /proc & sockets natively in Rust (~2 ms), reserving seams for Phases 2-4."]
+    ]}
+  ]
+},
+
+/* ===== 2. FEATURE HLD — system architecture across 4 zones + Focus slices ===== */
+{ id:"hld", tab:"2 · Feature HLD", vb:[1340,680],
+  intro:"<b>Crabeye High-Level Design.</b> Native Rust outbound agents stream live OS truth over Tailscale to a 24/7 Rust Hub; one React/TS UI serves Tauri desktop, Tauri mobile, and browser. Use <b>Focus</b> pills or step through a <b>Flow</b>.",
+  groups:[
+    {x:14,y:16,w:268,h:634,label:"Zone 1 · Clients (One React UI)",tone:"z-blue"},
+    {x:304,y:16,w:300,h:634,label:"Zone 2 · 24/7 Hub (Home Server)",tone:"z-teal"},
+    {x:626,y:16,w:340,h:634,label:"Zone 3 · Tailscale & Node Agent",tone:"z-amber"},
+    {x:988,y:16,w:336,h:634,label:"Zone 4 · OS Interfaces & Modules",tone:"z-purple"}
+  ],
+  slices:[
+    {id:"all",label:"All"},
+    {id:"telemetry",label:"P1 · Telemetry & UI",nodes:["op_user","tauri_app","web_ui","hub_api","broker","sqlite","ts_mesh","agent_core","m_proc"]},
+    {id:"actions",label:"P1 · Guarded Actions",nodes:["op_user","tauri_app","hub_api","broker","sqlite","ts_mesh","agent_core","action_guard","m_proc"]},
+    {id:"future",label:"P2–P4 · Future Modules",nodes:["agent_core","ts_mesh","broker","m_sysd","m_sec","m_disk"]}
+  ],
+  nodes:[
+    {id:"op_user",x:46,y:70,kind:"actor",t:"Fleet Operator",s:"desktop · phone · web",
+     what:"Monitors all nodes, inspects per-process permissions/exposure, and runs confirmed safe actions.",
+     does:["Views fleet vitals and online/offline status at a glance","Drills into a node's process permissions (UID, caps, seccomp, public ports)","Confirms guarded actions (Phase 1: SIGTERM/SIGKILL) with full audit trail"]},
+    {id:"tauri_app",x:46,y:230,kind:"new",t:"Tauri v2 + React UI",s:"P1 · desktop & mobile",
+     what:"Single React + TypeScript UI packaged in Tauri v2 for Linux/macOS/Windows desktop and Android/iOS mobile.",
+     does:["Connects to the single 24/7 Hub endpoint over Tailscale with Bearer token","Uses auto-generated TypeScript types from <code>crabeye-proto</code> (<code>ts-rs</code>)","Displays RiskTier badges, Linux capability chips, exposure colors, and confirmation modals"],
+     files:["apps/ui/src/App.tsx","apps/ui/src-tauri/"],tests:["Vitest component tests","Live E2E verification"]},
+    {id:"web_ui",x:46,y:410,kind:"new",t:"Embedded Web UI",s:"P1 · Hub HTTP fallback",
+     what:"Exact same React Vite build served over HTTP directly by <code>crabeye-hub</code>.",
+     does:["Zero extra frontend work (~10 lines of Axum static serving)","Lets any browser on the Tailnet open Crabeye immediately without installing Tauri"],
+     files:["crates/crabeye-hub/src/api/mod.rs"]},
+
+    {id:"hub_api",x:352,y:100,kind:"new",t:"crabeye-hub (Axum)",s:"P1 · REST + WS + Auth",
+     what:"HTTP/WebSocket API gateway enforcing Bearer auth for UI clients and per-node token auth for Agents.",
+     does:["Exposes <code>/ws/agent</code>, <code>/ws/ui</code>, and REST <code>/api/nodes</code>, <code>/api/audit</code>","Enforces 4 MiB max WS frame size and constant-time SHA-256 token verification","Serves static React UI assets for Tailnet browser access"],
+     files:["crates/crabeye-hub/src/api/mod.rs","crates/crabeye-hub/src/api/rest.rs"],tests:["401 invalid token tests","Frame size limit test"]},
+    {id:"broker",x:352,y:270,kind:"new",t:"Live Stream Broker",s:"P1 · on-demand refcount",
+     what:"In-memory hub router connecting live Agents to subscribed UI clients.",
+     does:["Tracks online nodes and 30s heartbeat timeouts","Refcounts UI subscriptions per node: sends <code>SetProcessStream(true)</code> only while &ge;1 viewer watches","Routes typed action RPCs and correlates responses by <code>action_id</code>"],
+     files:["crates/crabeye-hub/src/broker.rs"],tests:["Subscribe refcount 0->1->0 test","Disconnect marks offline"]},
+    {id:"sqlite",x:352,y:450,kind:"new",t:"SQLite Store (WAL)",s:"P1 · vitals · audit · tokens",
+     what:"Embedded SQLite database (WAL mode, bundled <code>rusqlite</code>) storing durable fleet state.",
+     does:["Persists <code>nodes</code>, hashed <code>ui_tokens</code>, 10s downsampled <code>vitals_samples</code>, and <code>audit_log</code>","Never stores raw process snapshots (keeps disk footprint tiny)","Writes <code>audit_log(pending)</code> BEFORE dispatching any action to an Agent"],
+     files:["crates/crabeye-hub/src/db/mod.rs"],tests:["Migration + WAL test","Token revocation + audit lifecycle"]},
+
+    {id:"ts_mesh",x:694,y:90,kind:"changed",t:"Tailscale Mesh ★ seam",s:"WireGuard · outbound WS",
+     what:"Private encrypted transport over which every Agent dials OUT to the Hub.",
+     does:["Agents initiate outbound persistent WebSocket with exponential backoff reconnect","Zero static IP list needed in Hub; new nodes auto-register with an enrollment token","Binds strictly to Tailscale interface (never public internet)"],
+     files:["crates/crabeye-agent/src/ws_client.rs","crates/crabeye-hub/src/api/agent_ws.rs"]},
+    {id:"agent_core",x:694,y:270,kind:"new",t:"crabeye-agent (Rust)",s:"P1 · least-priv daemon",
+     what:"Single static Rust binary (~5–10 MB RAM) running as least-privilege user <code>crabeye</code>.",
+     does:["Runs with narrow systemd <code>AmbientCapabilities</code> (<code>CAP_DAC_READ_SEARCH</code>, <code>CAP_SYS_PTRACE</code>, optional <code>CAP_KILL</code>)","Advertises <code>NodeCapabilities</code> on handshake so missing modules degrade cleanly","Gracefully marks unreadable socket FDs as <code>Restricted</code> when running unprivileged in dev/CI"],
+     files:["crates/crabeye-agent/src/main.rs","deploy/systemd/crabeye-agent.service"],tests:["Unprivileged smoke test","Reconnect backoff test"]},
+    {id:"action_guard",x:694,y:450,kind:"new",t:"Action Guardrails",s:"P1 · PID-reuse + allowlist",
+     what:"Server-side safety boundary on the Agent validating every mutating action before OS execution.",
+     does:["Rejects <code>pid &lt;= 1</code>, kernel threads, own PID, and protected daemons (<code>sshd</code>, <code>tailscaled</code>, <code>systemd</code>, <code>crabeye-*</code>)","Re-reads <code>/proc/&lt;pid&gt;/stat</code> to verify <code>start_time_ticks</code> matches (prevents PID-reuse race)","Never invokes <code>sh -c</code> or raw bash; translates <code>EPERM</code> cleanly to <code>Denied</code>"],
+     files:["crates/crabeye-agent/src/actions/signal.rs"],tests:["Protected daemon rejection","PID-reuse mismatch test","Real disposable child SIGTERM"]},
+
+    {id:"m_proc",x:1054,y:70,kind:"new",t:"P1: /proc & Sockets",s:"P1 · vitals · caps · ports",
+     what:"Phase 1 native Linux collector reading kernel files directly (~2 ms per snapshot).",
+     does:["Host vitals from <code>/proc/stat</code>, <code>meminfo</code>, <code>loadavg</code>, <code>uptime</code>, <code>os-release</code>","Processes + decoded <code>CapEff</code>/<code>CapPrm</code>, <code>Seccomp</code>, <code>NoNewPrivs</code>, <code>cgroup</code> owner","Listening ports from <code>/proc/net/*</code> + <code>fd</code> inodes classified into Loopback/Tailscale/LAN/Public"],
+     files:["crates/crabeye-agent/src/procfs/mod.rs"],tests:["Deterministic fixture suite","Spaces/parens comm edge case"]},
+    {id:"m_sysd",x:1054,y:220,kind:"external",t:"P2: Systemd & Docker",s:"P2 · D-Bus · docker.sock",
+     what:"Phase 2 module slot: systemd units via D-Bus (<code>zbus</code>) and Docker containers via Unix socket (<code>bollard</code>).",
+     does:["Advertised via <code>NodeCapabilities</code> seam","Live service crash events, container logs, and audited start/stop/restart","Not built in Phase 1 — clean trait boundary reserved"]},
+    {id:"m_sec",x:1054,y:370,kind:"external",t:"P3: Fail2ban & FW",s:"P3 · jails · nftables",
+     what:"Phase 3 module slot: Fail2ban jails, banned/whitelisted IPs, and UFW/nftables rules.",
+     does:["Strict validated argv calls (no shell) + typed IP validation for unban/whitelist","Gracefully reports <code>Unavailable</code> on nodes without Fail2ban","Not built in Phase 1 — clean trait boundary reserved"]},
+    {id:"m_disk",x:1054,y:520,kind:"external",t:"P4: Storage & SMART",s:"P4 · mounts · smartctl",
+     what:"Phase 4 module slot: mounts, disk usage, block I/O, and SMART health.",
+     does:["Reads <code>/proc/mounts</code>, <code>statvfs</code>, <code>/sys/block</code>, and <code>smartctl --json</code>","Not built in Phase 1 — clean trait boundary reserved"]}
+  ],
+  edges:[
+    ["op_user","tauri_app","desktop / mobile"],
+    ["op_user","web_ui","Tailnet browser"],
+    ["tauri_app","hub_api","REST + WS + Bearer"],
+    ["web_ui","hub_api","REST + WS + Bearer"],
+    ["hub_api","broker","subscribe / dispatch"],
+    ["hub_api","sqlite","auth / query / audit"],
+    ["broker","sqlite","10s vitals + audit"],
+    ["agent_core","ts_mesh","dials OUT + token"],
+    ["ts_mesh","broker","WS telemetry / results"],
+    ["broker","ts_mesh","stream toggle / RPC"],
+    ["agent_core","m_proc","reads /proc (~2ms)"],
+    ["agent_core","action_guard","validates action"],
+    ["action_guard","m_proc","verified SIGTERM/KILL"],
+    ["agent_core","m_sysd","P2: D-Bus / Docker"],
+    ["agent_core","m_sec","P3: Fail2ban / FW"],
+    ["agent_core","m_disk","P4: mounts / SMART"]
+  ],
+  flows:[
+    {name:"Agent Boot & Live Vitals",steps:[
+      ["agent_core","crabeye-agent boots on VPS or home server under least-privilege user 'crabeye'."],
+      ["m_proc","Collects host info, OS release, Tailscale IP, and initial CPU/RAM/load vitals from /proc."],
+      ["agent_core","Packages Hello (with NodeCapabilities) and Vitals frames."],
+      ["ts_mesh","Dials OUT to Hub over Tailscale with per-node enrollment token."],
+      ["broker","Hub verifies token hash, marks node online, and begins 30s heartbeat tracking."],
+      ["sqlite","Persists downsampled vitals every 10s in WAL-mode SQLite."],
+      ["hub_api","Pushes live vitals updates to connected UI WebSocket clients."],
+      ["tauri_app","FleetOverview updates node card & sparklines in real time."]
+    ]},
+    {name:"On-Demand Process Inspector",steps:[
+      ["op_user","Clicks a node card in Fleet Overview to inspect processes and permissions."],
+      ["tauri_app","Sends SubscribeNode(node_id) over UI WebSocket."],
+      ["hub_api","Validates UI Bearer token and forwards subscription to Broker."],
+      ["broker","Increments node viewer refcount (0 -> 1) and emits SetProcessStream(enabled: true)."],
+      ["ts_mesh","Control frame travels over the existing persistent WebSocket to that node."],
+      ["agent_core","Enables 2s process & permission scan loop only while subscribed."],
+      ["m_proc","Reads /proc/<pid> status/caps/cgroup + listening sockets (~2 ms); falls back to Restricted on EACCES."],
+      ["agent_core","Streams ProcessSnapshot back without writing process rows to SQLite."],
+      ["ts_mesh","Snapshot returns over Tailscale."],
+      ["broker","Fans out live snapshot to subscribed UI viewers."],
+      ["hub_api","Forwards snapshot on /ws/ui."],
+      ["tauri_app","Renders ProcessPermissionsTable with RiskTier, CAP_* chips, and Public/Tailscale/Loopback badges."]
+    ]},
+    {name:"Guarded Action (SIGTERM + Audit)",steps:[
+      ["op_user","Clicks Stop on a runaway process and confirms PID, user, command, and node in modal."],
+      ["tauri_app","POSTs SignalProcess(pid, start_time_ticks, SigTerm, reason) to Hub."],
+      ["hub_api","Authenticates Bearer token and validates payload schema."],
+      ["sqlite","Writes audit_log row with status='pending' BEFORE any network dispatch."],
+      ["broker","Dispatches ExecuteAction(action_id) to the target node's live WS session."],
+      ["ts_mesh","Typed RPC reaches the target machine's agent."],
+      ["agent_core","Routes SignalProcess request to the Agent-side Action Guardrails."],
+      ["action_guard","Verifies pid>1, non-kernel-thread, not protected daemon (sshd/tailscaled), and exact start_time_ticks match."],
+      ["m_proc","Sends SIGTERM via safe syscall (never bash); translates EPERM to Denied."],
+      ["agent_core","Emits ActionResult(action_id, Succeeded/Denied, message)."],
+      ["ts_mesh","Result streams back to Hub."],
+      ["broker","Correlates action_id and records final outcome."],
+      ["sqlite","Updates audit_log row with finished_at_ms, status, and result_message."],
+      ["hub_api","Returns structured action result to the UI."],
+      ["tauri_app","Shows outcome toast and refreshes AuditLogDrawer."]
+    ]},
+    {name:"Phases 2–4 Extension Seam",steps:[
+      ["agent_core","On handshake, agent probes optional subsystems and populates NodeCapabilities."],
+      ["m_sysd","Phase 2 adds systemd D-Bus & Docker Unix socket collectors behind the same Collector trait."],
+      ["agent_core","Nodes without Docker simply advertise docker=Unavailable."],
+      ["m_sec","Phase 3 adds Fail2ban & firewall rules behind validated ActionHandler variants."],
+      ["agent_core","Nodes without Fail2ban (e.g. dev laptop) degrade cleanly without errors."],
+      ["m_disk","Phase 4 adds mounts, disk I/O, and SMART health telemetry."],
+      ["agent_core","Streams all capability flags in Hello so the Hub & UI adapt automatically."],
+      ["ts_mesh","Uses the exact same outbound WebSocket transport — zero protocol rewrite."],
+      ["broker","Stores capabilities_json per node so UI shows only supported tabs per machine."]
+    ]}
+  ]
+},
+
+/* ===== 3. FEATURE LLD — concrete crates, structs, parsers, tables & UI ===== */
+{ id:"lld", tab:"3 · Feature LLD", vb:[1360,820],
+  intro:"<b>Phase 1 Low-Level Design.</b> Concrete Rust crates, parsers, SQLite tables, API routes, and React/Tauri components aligned to the 5 TDD Milestones. Use <b>Focus</b> pills to inspect one milestone at a time.",
+  groups:[
+    {x:14,y:16,w:1332,h:172,label:"Package 1 · crates/crabeye-proto (Shared Domain, Classifier & Wire Schema)",tone:"z-purple"},
+    {x:14,y:208,w:1332,h:182,label:"Package 2 · crates/crabeye-agent (Native Linux /proc Collector, Guardrails & WS Client)",tone:"z-amber"},
+    {x:14,y:410,w:1332,h:182,label:"Package 3 · crates/crabeye-hub (Axum Gateway, Stream Broker & SQLite WAL)",tone:"z-teal"},
+    {x:14,y:612,w:1332,h:182,label:"Package 4 · apps/ui (React/TS Command Center + Tauri v2 Desktop/Mobile)",tone:"z-blue"}
+  ],
+  slices:[
+    {id:"all",label:"All"},
+    {id:"m1",label:"M1 · Proto & Risk",nodes:["p_models","p_caps","p_risk","p_wire","p_seam","u_types"]},
+    {id:"m2",label:"M2 · /proc Collector",nodes:["a_vitals","a_procs","a_socks","p_caps","p_risk","a_ws"]},
+    {id:"m3",label:"M3 · Guarded Action",nodes:["u_modal","h_rest","h_sqlite","h_broker","h_agent_ws","a_ws","a_signal"]},
+    {id:"m4",label:"M4 · Hub & Broker",nodes:["a_ws","h_agent_ws","h_broker","h_sqlite","h_rest","h_ui_ws"]},
+    {id:"m5",label:"M5 · React & Tauri",nodes:["u_types","u_fleet","u_table","u_modal","u_tauri","h_ui_ws","h_rest"]}
+  ],
+  nodes:[
+    /* Package 1: crabeye-proto (y=66) — left-to-right pipeline: caps -> risk -> models -> wire -> seam */
+    {id:"p_caps",x:34,y:66,kind:"new",t:"decode_caps(u64)",s:"P1 · CapEff/CapPrm bits",
+     what:"Pure bitmask decoder translating 64-bit Linux <code>CapEff</code>/<code>CapPrm</code> hex masks into <code>CAP_*</code> names.",
+     does:["Decodes standard Linux capability bits (<code>CAP_NET_ADMIN</code>, <code>CAP_SYS_ADMIN</code>, <code>CAP_SYS_PTRACE</code>, etc.)","Handles unknown high bits gracefully without panicking","Flags high-privilege capability set used by <code>RiskTier</code>"],
+     files:["crates/crabeye-proto/src/process.rs"],tests:["Full root mask 0x1ffffffffff","Single bit & unknown high-bit tests"]},
+    {id:"p_risk",x:294,y:66,kind:"new",t:"classify_risk_tier()",s:"P1 · 6 tiers + Exposure",
+     what:"Pure deterministic classifier computing network <code>Exposure</code> and 6-tier process <code>RiskTier</code>.",
+     does:["<code>Exposure</code>: Loopback (127/8, ::1), Tailscale (100.64/10), PrivateLan (RFC1918/ULA), Public (0.0.0.0/::/routable)","<code>RiskTier</code> precedence: <code>PublicRoot</code> &gt; <code>Root</code> &gt; <code>ElevatedCaps</code> &gt; <code>PublicNonRoot</code> &gt; <code>Sandboxed</code> &gt; <code>Standard</code>","Single source of truth shared across Agent, Hub, and UI"],
+     files:["crates/crabeye-proto/src/process.rs"],tests:["All 6 RiskTier unit tests","IPv4/IPv6 Exposure matrix"]},
+    {id:"p_models",x:554,y:66,kind:"new",t:"ProcessInfo & Vitals",s:"P1 · serde + ts-rs",
+     what:"Canonical shared Rust structs for host vitals, process identity, ownership, permissions, and ports.",
+     does:["Process identity always carries <code>(pid, start_time_ticks)</code>","Carries <code>ruid/euid/rgid/egid</code>, <code>cgroup_owner</code>, <code>no_new_privs</code>, <code>seccomp</code>, <code>listening_ports</code>","Annotated with <code>#[derive(TS)]</code> to export exact TypeScript types"],
+     files:["crates/crabeye-proto/src/vitals.rs","crates/crabeye-proto/src/process.rs"],tests:["JSON round-trip tests","ts-rs export check"]},
+    {id:"p_wire",x:814,y:66,kind:"new",t:"AgentMsg / HubMsg",s:"P1 · 4 MiB WS frames",
+     what:"Tagged enum wire protocol for bidirectional Agent &harr; Hub and Hub &harr; UI WebSockets.",
+     does:["<code>AgentMessage</code>: Hello, Heartbeat, Vitals, ProcessSnapshot, ActionResult","<code>HubMessage</code>: Welcome, SetProcessStream, ExecuteAction","4 MiB hard frame cap; numeric fields checked via <code>try_into()</code>"],
+     files:["crates/crabeye-proto/src/protocol.rs"],tests:["Every variant serde round-trip"]},
+    {id:"p_seam",x:1074,y:66,kind:"new",t:"NodeCapabilities",s:"P1 · P2-P4 feature flags",
+     what:"Capability advertisement struct sent on Agent handshake to unlock Phases 2–4 without breaking Phase 1.",
+     does:["Slots: <code>processes</code>, <code>systemd</code>, <code>docker</code>, <code>fail2ban</code>, <code>firewall</code>, <code>storage</code>","Each slot reports <code>Available | Restricted | Unavailable</code>","Extensible <code>ActionRequest</code> enum reserves future action variants"],
+     files:["crates/crabeye-proto/src/capabilities.rs"],tests:["Capability enum serde tests"]},
+
+    /* Package 2: crabeye-agent (y=264) */
+    {id:"a_vitals",x:34,y:264,kind:"new",t:"procfs::vitals",s:"P1 · /proc/stat,meminfo",
+     what:"Fixture-testable host vitals collector parameterized over a configurable root path.",
+     does:["Computes CPU% from two-sample <code>/proc/stat</code> delta (safe zero-delta guard, no NaN)","Parses <code>/proc/meminfo</code>, <code>/proc/loadavg</code>, <code>/proc/uptime</code>, <code>/etc/os-release</code>","Detects local Tailscale IP (<code>100.64.0.0/10</code>)"],
+     files:["crates/crabeye-agent/src/procfs/vitals.rs"],tests:["Zero-delta CPU test","Omarchy & Ubuntu os-release fixtures"]},
+    {id:"a_procs",x:294,y:264,kind:"new",t:"procfs::process",s:"P1 · rfind(')') + cgroup",
+     what:"Reads per-PID kernel files and resolves UID/GID names from cached <code>/etc/passwd</code> &amp; <code>/etc/group</code>.",
+     does:["Parses <code>/proc/&lt;pid&gt;/stat</code> safely with <code>rfind(')')</code> so comm names with spaces/parens never break","Reads <code>status</code> (UID/GID, <code>CapEff</code>, <code>CapPrm</code>, <code>NoNewPrivs</code>, <code>Seccomp</code>, <code>VmSize</code>)","Maps <code>/proc/&lt;pid&gt;/cgroup</code> to <code>Systemd(unit)</code> or <code>Docker(id)</code> owner"],
+     files:["crates/crabeye-agent/src/procfs/process.rs","crates/crabeye-agent/src/procfs/users.rs"],tests:["Spaces/parens comm fixture","Systemd & Docker cgroup fixtures"]},
+    {id:"a_socks",x:554,y:264,kind:"new",t:"procfs::sockets",s:"P1 · fd inode + EACCES",
+     what:"Maps listening TCP/UDP sockets to owning PIDs by joining socket inodes with <code>/proc/&lt;pid&gt;/fd</code>.",
+     does:["Decodes little-endian hex IPv4/IPv6 + ports from <code>/proc/net/{tcp,tcp6,udp,udp6}</code>","Matches <code>socket:[inode]</code> symlinks under <code>/proc/&lt;pid&gt;/fd</code>","On <code>EACCES</code> (unprivileged dev/CI), sets <code>SocketVisibility::Restricted</code> without failing"],
+     files:["crates/crabeye-agent/src/procfs/sockets.rs"],tests:["Hex IPv4/IPv6 decode tests","Unprivileged EACCES fallback test"]},
+    {id:"a_signal",x:814,y:264,kind:"new",t:"actions::SignalProcess",s:"P1 · starttime + guard",
+     what:"Guarded Phase 1 action handler executing verified <code>SIGTERM</code> or <code>SIGKILL</code>.",
+     does:["Hard-blocks <code>pid &lt;= 1</code>, kernel threads, own PID, and <code>[systemd, init, tailscaled, sshd, crabeye-*]</code>","Re-reads <code>/proc/&lt;pid&gt;/stat</code> and aborts if <code>start_time_ticks</code> changed (PID-reuse race)","Never spawns a shell; translates <code>EPERM</code> to <code>ActionStatus::Denied</code>"],
+     files:["crates/crabeye-agent/src/actions/signal.rs"],tests:["Protected daemon & PID-reuse tests","Disposable sleep child SIGTERM integration test"]},
+    {id:"a_ws",x:1074,y:264,kind:"new",t:"ws_client::AgentLoop",s:"P1 · backoff + on-demand",
+     what:"Outbound WebSocket state machine maintaining persistent connectivity to the Hub.",
+     does:["Reads per-node token from <code>0600</code> TOML config; reconnects with jittered exponential backoff","Streams vitals every 2s + heartbeat every 10s","Starts/stops 2s process scan loop on Hub <code>SetProcessStream</code> toggle"],
+     files:["crates/crabeye-agent/src/ws_client.rs","crates/crabeye-agent/src/config.rs"],tests:["In-process Hub/Agent WS test","On-demand stream toggle test"]},
+
+    /* Package 3: crabeye-hub (y=466) */
+    {id:"h_agent_ws",x:34,y:466,kind:"new",t:"WS /ws/agent",s:"P1 · node token + 30s hb",
+     what:"Axum WebSocket endpoint accepting outbound connections from managed Agents.",
+     does:["Validates per-node token against SHA-256 hash in SQLite (rejects revoked tokens with 401)","Enforces 4 MiB max WS frame size","Marks node offline if 30s pass without any frame/heartbeat"],
+     files:["crates/crabeye-hub/src/api/agent_ws.rs"],tests:["Invalid/revoked token 401 test","Oversized frame rejection test"]},
+    {id:"h_broker",x:294,y:466,kind:"new",t:"BrokerState",s:"P1 · refcount subscribe",
+     what:"Central async state coordinating live Agent channels, UI fanout, and action correlation.",
+     does:["Maintains active <code>node_id -&gt; AgentTx</code> registry and latest in-memory snapshots","Refcounts UI subscribers per node (0&rarr;1 enables stream; 1&rarr;0 disables stream)","Forwards <code>ExecuteAction</code> and resolves pending oneshot replies by <code>action_id</code>"],
+     files:["crates/crabeye-hub/src/broker.rs"],tests:["Refcount 0->1->0 integration test","Action correlation timeout test"]},
+    {id:"h_sqlite",x:554,y:466,kind:"new",t:"SQLite (4 tables)",s:"P1 · WAL + SHA-256 hash",
+     what:"Bundled <code>rusqlite</code> WAL database storing durable inventory, tokens, vitals history, and audit log.",
+     does:["Tables: <code>nodes</code>, <code>ui_tokens</code>, <code>vitals_samples</code>, <code>audit_log</code>","Plaintext tokens never stored — SHA-256 hashed + constant-time compare","Retention prune removes vitals older than 24h raw / 7d rollups"],
+     files:["crates/crabeye-hub/src/db/mod.rs","crates/crabeye-hub/src/db/audit.rs"],tests:["Migration + WAL test","Token hash + audit lifecycle tests"]},
+    {id:"h_rest",x:814,y:466,kind:"new",t:"REST /api/nodes,audit",s:"P1 · Bearer auth + Serve",
+     what:"Authenticated REST API for node queries, vitals history, action dispatch, audit history, and static UI.",
+     does:["<code>GET /api/nodes</code>, <code>GET /api/nodes/:id/vitals</code>, <code>POST /api/nodes/:id/actions</code>, <code>GET /api/audit</code>","Bearer token middleware checked on every API route","Serves <code>apps/ui/dist</code> statically for Tailnet browser fallback"],
+     files:["crates/crabeye-hub/src/api/rest.rs","crates/crabeye-hub/src/api/mod.rs"],tests:["Bearer auth 401/200 tests","End-to-end POST action + audit test"]},
+    {id:"h_ui_ws",x:1074,y:466,kind:"new",t:"WS /ws/ui",s:"P1 · live fleet stream",
+     what:"Authenticated WebSocket endpoint streaming live fleet vitals and subscribed process snapshots to UI.",
+     does:["Pushes node online/offline + vitals ticks to all connected UIs","Handles <code>SubscribeNode</code> / <code>UnsubscribeNode</code> messages","Cleans up subscriber refcounts automatically on socket drop"],
+     files:["crates/crabeye-hub/src/api/ui_ws.rs"],tests:["Subscribe & disconnect cleanup test"]},
+
+    /* Package 4: apps/ui (y=668) */
+    {id:"u_types",x:34,y:668,kind:"new",t:"types/generated/",s:"P1 · ts-rs auto-export",
+     what:"Generated TypeScript interfaces matching <code>crabeye-proto</code> 1:1.",
+     does:["Eliminates manual JSON schema drift between Rust backend and React UI","Regenerated by Cargo test during Milestone 1 and verified by <code>tsc --noEmit</code>"],
+     files:["apps/ui/src/types/generated/"],tests:["pnpm exec tsc --noEmit"]},
+    {id:"u_fleet",x:294,y:668,kind:"new",t:"FleetOverview.tsx",s:"P1 · nodes + sparklines",
+     what:"Command center landing view showing every Tailscale node's live health at a glance.",
+     does:["Displays online/offline badge, OS/kernel, Tailscale IP, uptime, CPU/RAM/load sparklines","Shows advertised module capability pills (Phase 1 active; P2–P4 slots visible when ready)","Navigates to NodeDetail on click"],
+     files:["apps/ui/src/components/FleetOverview.tsx"],tests:["Vitest online/offline & click tests"]},
+    {id:"u_table",x:554,y:668,kind:"new",t:"ProcessPermsTable",s:"P1 · caps + exposure UI",
+     what:"Filterable, searchable process & security posture inspector.",
+     does:["Filter by RiskTier (<code>PublicRoot</code>, <code>Root</code>, <code>ElevatedCaps</code>, <code>PublicNonRoot</code>, <code>Sandboxed</code>)","Renders decoded <code>CAP_*</code> chips, <code>Seccomp</code>/<code>NoNewPrivs</code> badges, cgroup owner, and color-coded ports","Shows non-intrusive banner when agent reports <code>SocketVisibility::Restricted</code>"],
+     files:["apps/ui/src/components/ProcessPermissionsTable.tsx"],tests:["Filter/search/badge/Restricted banner tests"]},
+    {id:"u_modal",x:814,y:668,kind:"new",t:"ActionConfirmModal",s:"P1 · guard + AuditDrawer",
+     what:"Explicit action confirmation flow and chronological audit log viewer.",
+     does:["Displays target node, PID, user, command, and signal before enabling Confirm","Disables kill controls for protected daemons client-side (mirrored server-side on Agent)","<code>AuditLogDrawer</code> renders pending/succeeded/denied/failed entries from <code>GET /api/audit</code>"],
+     files:["apps/ui/src/components/ActionConfirmModal.tsx","apps/ui/src/components/AuditLogDrawer.tsx"],tests:["Confirm modal + protected disable + audit list tests"]},
+    {id:"u_tauri",x:1074,y:668,kind:"new",t:"src-tauri (Tauri v2)",s:"P1 · desktop + mobile",
+     what:"Thin Rust Tauri v2 native wrapper packaging the React app for desktop and mobile.",
+     does:["Targets Linux/macOS/Windows desktop and Android/iOS mobile from one React bundle","Stores Hub URL & Bearer token locally on device","Native desktop & Android build deps marked <b>unverified</b> until Milestone 5"],
+     files:["apps/ui/src-tauri/"],tests:["Live E2E run on agent-hub + VPS"]}
+  ],
+  edges:[
+    /* Proto -> Agent & UI */
+    ["p_models","u_types","ts-rs generate"],
+    ["a_procs","p_caps","decodes CapEff/Prm"],
+    ["a_procs","a_socks","joins fd inodes"],
+    ["a_socks","p_risk","classifies Exposure"],
+    ["p_caps","p_risk","feeds high-priv caps"],
+    ["p_risk","p_models","populates RiskTier"],
+    ["p_models","a_ws","serializes frames"],
+    ["p_wire","a_ws","frame codec"],
+    ["p_seam","a_ws","Hello capabilities"],
+    ["a_vitals","a_ws","2s vitals tick"],
+    ["a_ws","a_procs","toggles 2s scan"],
+    ["a_ws","a_signal","dispatches action"],
+
+    /* Agent <-> Hub */
+    ["a_ws","h_agent_ws","outbound WS + token"],
+    ["h_agent_ws","h_broker","registers & relays"],
+    ["h_agent_ws","h_sqlite","verifies token hash"],
+    ["h_broker","h_sqlite","10s vitals + audit"],
+    ["h_rest","h_sqlite","reads / audit pending"],
+    ["h_rest","h_broker","dispatches RPC"],
+    ["h_broker","h_ui_ws","fans out live stream"],
+
+    /* Hub <-> UI */
+    ["h_ui_ws","u_fleet","live fleet vitals"],
+    ["u_table","h_ui_ws","SubscribeNode"],
+    ["u_modal","h_rest","POST /actions + GET /audit"],
+    ["u_types","u_fleet","typed models"],
+    ["u_fleet","u_table","select node"],
+    ["u_table","u_modal","request signal"],
+    ["u_table","u_tauri","packaged in shell"]
+  ],
+  flows:[
+    {name:"M2: Parse /proc -> RiskTier",steps:[
+      ["a_procs","Reads /proc/<pid>/stat (using rfind(')')), status, cmdline, and cgroup owner."],
+      ["p_caps","Decodes 64-bit CapEff & CapPrm hex masks into human CAP_* names."],
+      ["a_socks","Decodes /proc/net/{tcp,tcp6,udp,udp6} and joins /proc/<pid>/fd socket inodes (or flags Restricted on EACCES)."],
+      ["p_risk","Classifies each listener (Loopback/Tailscale/PrivateLan/Public) and computes the 6-tier RiskTier."],
+      ["p_models","Assembles strongly-typed ProcessInfo structs ready for wire serialization."],
+      ["a_ws","Streams ProcessSnapshot only while Hub has enabled streaming for this node."]
+    ]},
+    {name:"M4: On-Demand Subscribe Stream",steps:[
+      ["u_table","Operator opens a node's Process & Permissions tab."],
+      ["h_ui_ws","Sends SubscribeNode(node_id) over authenticated /ws/ui."],
+      ["h_broker","Refcount increments 0 -> 1; Hub decides this node now needs live process snapshots."],
+      ["h_agent_ws","Sends SetProcessStream { enabled: true, interval_ms: 2000 } over the agent's WS."],
+      ["a_ws","AgentLoop activates the 2s process collector task."],
+      ["a_procs","Scans /proc and builds a fresh ProcessSnapshot (~2 ms)."],
+      ["a_ws","Pushes snapshot back up the persistent WebSocket."],
+      ["h_agent_ws","Validates frame size <= 4 MiB and forwards to Broker."],
+      ["h_broker","Broadcasts snapshot to all UI clients watching that node (zero SQLite writes)."],
+      ["h_ui_ws","Delivers live frame to the browser/Tauri app."],
+      ["u_table","Updates table, capability chips, and exposure badges; closing tab drops refcount -> disables scan."]
+    ]},
+    {name:"M3+M4: Audited SIGTERM Lifecycle",steps:[
+      ["u_modal","Operator confirms Stop on PID 4210 (shows PID, user, command, and target node)."],
+      ["h_rest","POST /api/nodes/:id/actions authenticates Bearer token and validates request."],
+      ["h_sqlite","Inserts audit_log(status='pending') BEFORE sending anything over the network."],
+      ["h_broker","Looks up live agent channel and sends ExecuteAction(action_id)."],
+      ["h_agent_ws","Transmits typed RPC frame over Tailscale WS."],
+      ["a_ws","Receives ExecuteAction and invokes SignalProcess handler."],
+      ["a_signal","Enforces pid>1, non-kernel, protected daemon list (sshd/tailscaled), and exact start_time_ticks match before kill()."],
+      ["a_ws","Returns ActionResult(Succeeded/Denied, message)."],
+      ["h_agent_ws","Delivers ActionResult frame back to Hub."],
+      ["h_broker","Resolves the awaiting action_id oneshot."],
+      ["h_sqlite","Updates audit_log row with finished_at_ms, final status, and result message."],
+      ["h_rest","Returns HTTP JSON response to client."],
+      ["u_modal","Displays outcome and refreshes AuditLogDrawer."]
+    ]},
+    {name:"M1->M5: Type-Safe Rust -> React",steps:[
+      ["p_models","Canonical Rust structs live once in crates/crabeye-proto with #[derive(TS)]."],
+      ["u_types","Cargo test exports exact TypeScript definitions into apps/ui/src/types/generated/."],
+      ["u_fleet","FleetOverview consumes generated HostVitals & NodeSummary types (checked by tsc --noEmit)."],
+      ["u_table","ProcessPermsTable consumes ProcessInfo, RiskTier, Exposure, and SocketVisibility with zero drift."],
+      ["u_tauri","Same React bundle compiles into Tauri v2 desktop/mobile apps and Hub static web fallback."]
+    ]}
+  ]
+}
+];
+
+/* ---------- overview (doc tab) ------------------------------------------- */
+const OVERVIEW = `
+<div class="doc">
+  <div class="hero">
+    <h2>Crabeye — Tailscale-Native Fleet Command Center</h2>
+    <p>A unified, low-overhead command center for a multi-machine Linux fleet (VPS + 24/7 home server + desktop/mobile clients) connected over Tailscale. <b>Native Rust agents</b> read OS interfaces directly without bash spawning, dial <b>OUT</b> to a <b>24/7 Rust Hub</b> with SQLite history &amp; audit logs, and drive a single <b>React + Tauri v2</b> UI across desktop, mobile, and browser.</p>
+    <div class="legend">
+      <span class="badge b-existing">existing</span>
+      <span class="badge b-changed">existing, seam</span>
+      <span class="badge b-new">new (P1)</span>
+      <span class="badge b-external">future (P2–P4)</span>
+      <span class="badge b-actor">operator</span>
+    </div>
+    <p class="hint" style="margin:6px 0 0">Tabs 1–3 are clickable swimlane graphs: use <b>Focus</b> pills to isolate a single milestone/subsystem and <b>Flows</b> (← / → arrow keys) to step through execution.</p>
+  </div>
+
+  <div class="kpis">
+    <div class="kpi"><div class="k-lbl">Phase 1 Delivery</div><div class="k-val good">5 TDD Milestones</div><div class="k-sub">Proto &rarr; /proc &rarr; Signal &rarr; Hub &rarr; React/Tauri</div></div>
+    <div class="kpi"><div class="k-lbl">Agent Footprint</div><div class="k-val">~5–10 MB RAM</div><div class="k-sub">Static Rust binary · ~2 ms native /proc scan</div></div>
+    <div class="kpi"><div class="k-lbl">Security Boundaries</div><div class="k-val good">3 Layers</div><div class="k-sub">Tailscale WG + revocable tokens + Agent guardrails</div></div>
+    <div class="kpi"><div class="k-lbl">UI Portability</div><div class="k-val">Desktop · Mobile · Web</div><div class="k-sub">One React/TS codebase via Tauri v2 + Hub HTTP</div></div>
+  </div>
+
+  <div class="card-sec">
+    <h2>Modular Product Phases</h2>
+    <table>
+      <tr><th>Phase</th><th>Ships</th><th>Why this order</th></tr>
+      <tr><td><b>Phase 1 (Current)</b></td><td>Fleet Core (Hub + outbound Agents + SQLite + Auth) · Host Vitals · Process &amp; Linux Permissions/Exposure Inspector · Guarded <code>SignalProcess</code> + Audit Log · React/Tauri v2 UI</td><td>Establishes the entire streaming, privilege, auth, and audited-action backbone on pure Linux <code>/proc</code> (zero external daemon dependencies) before adding subsystem integrations.</td></tr>
+      <tr><td><b>Phase 2</b></td><td>Systemd Services (D-Bus via <code>zbus</code>) &amp; Docker Containers/Compose (Unix socket via <code>bollard</code>) + live logs &amp; controls</td><td>Plugs directly into the Phase 1 <code>NodeCapabilities</code> and <code>ActionHandler</code> seams with zero protocol rewrite.</td></tr>
+      <tr><td><b>Phase 3</b></td><td>Security Posture: Fail2ban jails, banned/whitelisted IPs, unban/whitelist actions, and UFW/nftables rules</td><td>Reuses the proven Agent guardrail + Hub audit-log pipeline for high-stakes network security controls.</td></tr>
+      <tr><td><b>Phase 4</b></td><td>Storage &amp; Disks: <code>/proc/mounts</code>, <code>statvfs</code>, <code>/sys/block</code> I/O, and <code>smartctl --json</code> health</td><td>Completes host hardware/storage observability using the same collector trait.</td></tr>
+    </table>
+  </div>
+
+  <div class="card-sec">
+    <h2>Owner-Accepted Decisions (Source: Decision Record)</h2>
+    <table>
+      <tr><th>#</th><th>Decision</th><th>Why</th></tr>
+      <tr><td><b>D1</b></td><td><b>Native Rust Agent</b> reading <code>/proc</code>, D-Bus, and Unix sockets directly (strict <code>argv</code> only when no socket exists)</td><td>~2 ms reads, tiny RAM, uniform across Omarchy/Arch and Debian/Ubuntu, live event push, zero <code>bash -c</code> injection surface.</td></tr>
+      <tr><td><b>D2</b></td><td><b>24/7 Rust Hub</b> on home server (<code>agent-hub</code>) + Agents on every managed node</td><td>Always-on SQLite vitals history, audit logs, offline alerts, and one endpoint for desktop &amp; mobile clients.</td></tr>
+      <tr><td><b>D3</b></td><td><b>Agent dials OUT to Hub</b> over persistent WebSocket on Tailscale</td><td>Auto-registration of new nodes, instant heartbeat disconnect detection, survives IP/sleep changes, no static IP list in Hub.</td></tr>
+      <tr><td><b>D4</b></td><td><b>Tauri v2 + React/TS</b> (+ Hub serves the same static React build over HTTP)</td><td>Single UI ships to Linux/macOS/Windows desktop, Android/iOS mobile, and Tailnet browsers; Rust stays the entire backend engine.</td></tr>
+      <tr><td><b>D5</b></td><td><b>Read-first + safe allowlisted actions</b> with confirmation modal &amp; Hub audit log</td><td>Actionable command center from Day 1 without exposing raw shell execution.</td></tr>
+      <tr><td><b>D6</b></td><td><b>Least-privilege <code>crabeye</code> user + systemd <code>AmbientCapabilities</code></b> + graceful unprivileged dev fallback</td><td>Minimizes root blast radius; local dev/CI tests pass without <code>sudo</code> by flagging unreadable FDs as <code>Restricted</code>.</td></tr>
+      <tr><td><b>D7</b></td><td><b>Defense-in-depth auth</b>: Tailscale WireGuard + revocable hashed per-node tokens + UI Bearer token</td><td>Protects against rogue Tailnet/local processes and works cleanly in localhost dev, desktop Tauri, and Android mobile.</td></tr>
+      <tr><td><b>D8</b></td><td><b>Phase 1 includes guarded <code>SignalProcess</code></b> (<code>SIGTERM</code>/<code>SIGKILL</code>) with PID-reuse &amp; protected-daemon checks</td><td>Validates the full UI &rarr; Hub &rarr; SQLite Audit &rarr; Agent Guardrails &rarr; OS pipeline early while preventing remote VPS lockouts (<code>sshd</code>, <code>tailscaled</code>).</td></tr>
+    </table>
+  </div>
+
+  <div class="card-sec">
+    <h2>Still Open / Unverified</h2>
+    <ul>
+      <li><b>Rustup default toolchain on home server</b>: <code>1.100.1-x86_64-unknown-linux-gnu</code> is installed, but no default is set — pin via <code>rust-toolchain.toml</code> in Milestone 1.</li>
+      <li><b>VPS OS / glibc version (unverified)</b>: Verify remote VPS distro and glibc version before building release/musl binaries in Milestone 5.</li>
+      <li><b>Tauri Linux &amp; Android build prerequisites (unverified)</b>: Confirm <code>webkit2gtk</code>, Android NDK, and <code>aarch64-linux-android</code> targets before packaging in Milestone 5.</li>
+      <li><b>Branch naming alignment</b>: Local git branch is <code>master</code> while <code>origin/HEAD</code> tracks <code>origin/main</code> (<code>8270ee8</code>) — branch feature work off <code>origin/main</code>.</li>
+    </ul>
+    <p class="hint" style="margin-top:10px">Evidence: <code>docs/agent-context/decisions/2026-12-25-architecture-and-phase1.md</code> · <code>docs/agent-context/plans/2026-12-25-phase1-implementation-plan.md</code> · <code>docs/agent-context/KNOWN-GAPS.md</code></p>
+  </div>
+</div>`;
+
+/* ---------- rendering engine --------------------------------------------- */
+let cur = "overview", sel = null, flow = null, step = 0, slice = "all", zoom = 1;
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/&(?![a-z#0-9]+;)/g,"&amp;");
+const view = () => VIEWS.find(v => v.id === cur);
+const node = id => view().nodes.find(n => n.id === id);
+const KIND = {existing:"existing",new:"new",changed:"existing, seam",external:"future / external",actor:"operator"};
+
+const savedTheme = (() => { try { return localStorage.getItem("bp-theme"); } catch { return null; } })();
+if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) document.documentElement.dataset.theme = "dark";
+$("#themeBtn").onclick = () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("bp-theme", next); } catch {}
+};
+
+function tabs(){
+  $("#tabs").innerHTML = VIEWS.map(v => `<button class="tab ${v.id===cur?"on":""}" data-v="${v.id}">${v.tab}</button>`).join("");
+  document.querySelectorAll(".tab").forEach(b => b.onclick = () => { cur=b.dataset.v; sel=null; flow=null; slice="all"; zoom=1; draw(); });
+}
+
+function border(n, tx, ty){
+  const cx=n.x+W/2, cy=n.y+H/2, dx=tx-cx, dy=ty-cy;
+  if(!dx && !dy) return [cx,cy];
+  const k = 1/Math.max(Math.abs(dx)/(W/2), Math.abs(dy)/(H/2));
+  return [cx+dx*k, cy+dy*k];
+}
+
+function edgeGeom(v, a, b){
+  const ax=a.x+W/2, ay=a.y+H/2, bx=b.x+W/2, by=b.y+H/2;
+  const [x1,y1] = border(a, bx, by);
+  const [x2,y2] = border(b, ax, ay);
+  const dx = x2-x1, dy = y2-y1, dist = Math.hypot(dx, dy) || 1;
+  let blocked = false;
+  for(const o of v.nodes){
+    if(o.id===a.id || o.id===b.id) continue;
+    const ox=o.x+W/2, oy=o.y+H/2;
+    const t = ((ox-x1)*dx + (oy-y1)*dy) / (dist*dist);
+    if(t>0.08 && t<0.92){
+      const px = x1 + t*dx, py = y1 + t*dy;
+      if(Math.abs(px-ox) < W*0.58 && Math.abs(py-oy) < H*0.68){ blocked = true; break; }
+    }
+  }
+  let d, mx, my;
+  if(blocked){
+    const nx = -dy/dist, ny = dx/dist;
+    const bow = Math.min(105, Math.max(58, dist*0.18));
+    const cx = (x1+x2)/2 + nx*bow, cy = (y1+y2)/2 + ny*bow;
+    d = `M${x1},${y1} Q${cx},${cy} ${x2},${y2}`;
+    mx = 0.25*x1 + 0.5*cx + 0.25*x2;
+    my = 0.25*y1 + 0.5*cy + 0.25*y2;
+  } else if(Math.abs(dx) > Math.abs(dy)*1.2){
+    const c = Math.min(90, Math.abs(dx)*0.42);
+    const sx = dx>=0 ? 1 : -1;
+    d = `M${x1},${y1} C${x1+sx*c},${y1} ${x2-sx*c},${y2} ${x2},${y2}`;
+    mx = (x1+x2)/2; my = (y1+y2)/2;
+  } else {
+    const c = Math.min(75, Math.abs(dy)*0.42);
+    const sy = dy>=0 ? 1 : -1;
+    d = `M${x1},${y1} C${x1},${y1+sy*c} ${x2},${y2-sy*c} ${x2},${y2}`;
+    mx = (x1+x2)/2; my = (y1+y2)/2;
+  }
+  return {d, mx, my};
+}
+
+function flowEdges(){
+  if(!flow) return {now:new Set(), past:new Set()};
+  const f = view().flows[flow-1], now=new Set(), past=new Set();
+  const E=view().edges, touch=(e,a,b)=>(e[0]===a&&e[1]===b)||(e[0]===b&&e[1]===a);
+  for(let i=1;i<=step;i++){
+    const b=f.steps[i][0];
+    for(let j=i-1;j>=0;j--){
+      const a=f.steps[j][0]; if(a===b) break;
+      const hits=E.map((e,idx)=>touch(e,a,b)?idx:-1).filter(x=>x>=0);
+      if(hits.length){ hits.forEach(idx=>(i===step?now:past).add(idx)); break; }
+    }
+  }
+  return {now,past};
+}
+
+function activeSliceSet(v){
+  if(!v.slices || slice==="all") return null;
+  const s = v.slices.find(x=>x.id===slice);
+  return s ? new Set(s.nodes) : null;
+}
+
+function svg(){
+  const v=view(), fe=flowEdges(), sl=activeSliceSet(v);
+  const visited = flow ? new Set(v.flows[flow-1].steps.slice(0,step+1).map(s=>s[0])) : null;
+  const zones = (v.groups||[]).map(g=>`<g class="zone ${g.tone||"z-slate"}">
+    <rect x="${g.x}" y="${g.y}" width="${g.w}" height="${g.h}" rx="14"/>
+    <text x="${g.x+14}" y="${g.y+22}">${esc(g.label)}</text></g>`).join("");
+  let edges="", labels="";
+  v.edges.forEach((e,idx)=>{
+    const a=node(e[0]), b=node(e[1]); if(!a||!b) return;
+    const {d, mx, my} = edgeGeom(v, a, b);
+    let cls="edge", show=false, lblCls="elbl";
+    const inSlice = !sl || (sl.has(e[0]) && sl.has(e[1]));
+    if(fe.now.has(idx)){cls+=" flow-active";show=true;lblCls+=" in";}
+    else if(fe.past.has(idx)){cls+=" past";}
+    else if(!flow && sel && e[0]===sel){cls+=" hl";show=true;}
+    else if(!flow && sel && e[1]===sel){cls+=" in";show=true;lblCls+=" in";}
+    else if(flow || !inSlice || (!flow && sel)){cls+=" dim";}
+    const mk = cls.includes("flow-active")||cls.includes(" in") ? "url(#ai)" : cls.includes("hl")||cls.includes("past") ? "url(#ah)" : "url(#a)";
+    edges += `<path class="${cls}" d="${d}" marker-end="${mk}"/>`;
+    if(show && e[2]){
+      const tw = e[2].length*6.0+16;
+      const horizTight = Math.abs(a.y-b.y)<24 && Math.abs(b.x-a.x)-W < tw+8;
+      const ly = horizTight ? my - 22 : my;
+      labels += `<g class="${lblCls}"><rect x="${mx-tw/2}" y="${ly-10}" width="${tw}" height="20" rx="10"/><text x="${mx}" y="${ly+3.5}" text-anchor="middle">${esc(e[2])}</text></g>`;
+    }
+  });
+  const nodes = v.nodes.map(n=>{
+    const ph = (n.s.match(/P[1234]/)||[""])[0];
+    let dim = "";
+    if(visited && !visited.has(n.id)) dim = " dim";
+    else if(!flow && sl && !sl.has(n.id)) dim = " dim";
+    const on = (flow ? v.flows[flow-1].steps[step][0]===n.id : sel===n.id) ? " sel" : "";
+    const title = n.t.length>26 ? n.t.slice(0,25)+"…" : n.t;
+    const sub = n.s.length>33 ? n.s.slice(0,32)+"…" : n.s;
+    return `<g class="node ${n.kind}${dim}${on}" data-id="${n.id}">
+      <rect class="card" x="${n.x}" y="${n.y}" width="${W}" height="${H}" rx="10"/>
+      <rect class="bar" x="${n.x}" y="${n.y+8}" width="4" height="${H-16}" rx="2"/>
+      <text class="t" x="${n.x+13}" y="${n.y+24}">${esc(title)}</text>
+      <text class="s" x="${n.x+13}" y="${n.y+42}">${esc(sub)}</text>
+      ${ph?`<rect class="ph-bg ${ph!=="P1"?"p2":""}" x="${n.x+W-30}" y="${n.y+7}" width="23" height="14" rx="7"/><text class="ph" x="${n.x+W-18.5}" y="${n.y+17}" text-anchor="middle">${ph}</text>`:""}
+    </g>`;
+  }).join("");
+  const mk=(id,c)=>`<marker id="${id}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M0,1L10,5L0,9z" fill="${c}"/></marker>`;
+  return `<svg style="transform:scale(${zoom})" viewBox="0 0 ${v.vb[0]} ${v.vb[1]}"><defs>${mk("a","var(--old-border)")}${mk("ah","var(--accent)")}${mk("ai","var(--new-border)")}</defs>${zones}${edges}${nodes}${labels}</svg>`;
+}
+
+function panel(){
+  const v=view();
+  let head="";
+  if(flow){
+    const f=v.flows[flow-1], s=f.steps[step];
+    head = `<div class="step"><div class="n">${esc(f.name)} · step ${step+1}/${f.steps.length}</div><div class="txt">${esc(s[1])}</div>
+      <div class="ctl"><button id="prev" ${step===0?"disabled":""}>← Prev</button><button id="next" ${step===f.steps.length-1?"disabled":""}>Next →</button><button id="stop">Exit flow</button></div></div>`;
+  }
+  const id = flow ? v.flows[flow-1].steps[step][0] : sel;
+  if(!id) return head + `<h2>${v.tab.replace(/^\d · /,"")}</h2><p class="hint">Click any card to inspect its behaviour, files, tests, and connections — or pick a <b>Flow</b> to step through execution.</p>
+    <h3>Legend</h3><div class="legend"><span class="badge b-existing">existing</span><span class="badge b-changed">existing, seam</span><span class="badge b-new">new (P1)</span><span class="badge b-external">future (P2–P4)</span><span class="badge b-actor">operator</span></div>
+    ${v.slices?`<h3>Tip</h3><p class="hint">Use the <b>Focus</b> pills above the diagram to isolate a single milestone or subsystem without visual clutter.</p>`:""}`;
+  const n=node(id);
+  const out=v.edges.filter(e=>e[0]===id), inc=v.edges.filter(e=>e[1]===id);
+  const ph=(n.s.match(/P[1234]/)||[""])[0];
+  const lnk=(e,dir)=>{const o=node(dir==="out"?e[1]:e[0]);return `<button class="link" data-go="${o.id}"><span><b>${dir==="out"?"→":"←"} ${esc(o.t)}</b><small>${esc(e[2]||"")}</small></span></button>`;};
+  return head + `<h2>${esc(n.t)}</h2>
+    <div style="margin-bottom:4px"><span class="badge b-${n.kind}">${KIND[n.kind]}</span>${ph?`<span class="badge ${ph!=="P1"?"b-p2":"b-new"}">${ph}</span>`:""}</div>
+    <p>${n.what}</p>
+    ${n.does&&n.does.length?`<h3>Behaviour</h3><ul>${n.does.map(d=>`<li>${d}</li>`).join("")}</ul>`:""}
+    ${n.files?`<h3>Files</h3><ul>${n.files.map(f=>`<li><code>${f}</code></li>`).join("")}</ul>`:""}
+    ${n.tests?`<h3>Tests</h3><ul>${n.tests.map(f=>`<li>${f}</li>`).join("")}</ul>`:""}
+    ${out.length?`<h3>Calls / Sends To</h3>${out.map(e=>lnk(e,"out")).join("")}`:""}
+    ${inc.length?`<h3>Triggered / Fed By</h3>${inc.map(e=>lnk(e,"in")).join("")}`:""}`;
+}
+
+function draw(){
+  tabs();
+  const v=view();
+  if(v.doc){ $("#wrap").style.gridTemplateColumns="1fr"; $("#wrap").innerHTML = OVERVIEW; return; }
+  $("#wrap").style.gridTemplateColumns="";
+  const sliceHtml = v.slices ? `<div class="pill-group"><span class="lbl">Focus</span>${v.slices.map(s=>`<button class="sbtn ${slice===s.id?"on":""}" data-s="${s.id}">${esc(s.label)}</button>`).join("")}</div>` : "";
+  $("#wrap").innerHTML = `<div class="left"><div class="toolbar"><div class="intro">${v.intro}</div>
+    <div class="bar-row"><div class="pill-group"><span class="lbl">Flows</span>${v.flows.map((f,i)=>`<button class="fbtn ${flow===i+1?"on":""}" data-f="${i+1}">${esc(f.name)}</button>`).join("")}</div>
+    <div class="zoom"><button class="zbtn" id="zout" title="Zoom out">−</button><button class="zbtn" id="zfit" title="Reset zoom">${Math.round(zoom*100)}%</button><button class="zbtn" id="zin" title="Zoom in">+</button></div></div>
+    ${sliceHtml}</div>
+    <div class="canvas">${svg()}</div></div><aside>${panel()}</aside>`;
+  document.querySelectorAll(".node").forEach(g=>g.onclick=()=>{ flow=null; sel=g.dataset.id; draw(); });
+  document.querySelectorAll(".fbtn").forEach(b=>b.onclick=()=>{ flow=+b.dataset.f; step=0; sel=null; slice="all"; draw(); });
+  document.querySelectorAll(".sbtn").forEach(b=>b.onclick=()=>{ slice=b.dataset.s; flow=null; sel=null; draw(); });
+  document.querySelectorAll("[data-go]").forEach(b=>b.onclick=()=>{ flow=null; sel=b.dataset.go; draw(); });
+  const p=$("#prev"), n=$("#next"), s=$("#stop");
+  if(p) p.onclick=()=>{ step--; draw(); };
+  if(n) n.onclick=()=>{ step++; draw(); };
+  if(s) s.onclick=()=>{ sel=v.flows[flow-1].steps[step][0]; flow=null; draw(); };
+  $("#zout").onclick=()=>{ zoom=Math.max(0.7, +(zoom-0.1).toFixed(1)); draw(); };
+  $("#zin").onclick=()=>{ zoom=Math.min(1.5, +(zoom+0.1).toFixed(1)); draw(); };
+  $("#zfit").onclick=()=>{ zoom=1; draw(); };
+}
+document.addEventListener("keydown",e=>{
+  if(!flow) return; const f=view().flows[flow-1];
+  if(e.key==="ArrowRight"&&step<f.steps.length-1){step++;draw();}
+  if(e.key==="ArrowLeft"&&step>0){step--;draw();}
+});
+draw();
+</script>
+</body>
+</html>

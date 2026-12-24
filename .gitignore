@@ -1,0 +1,25 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+
+# Node / UI
+node_modules/
+apps/ui/dist/
+apps/ui/.vite/
+apps/ui/src-tauri/target/
+
+# Local runtime state & secrets
+*.db
+*.db-shm
+*.db-wal
+*.local.toml
+.env
+.env.*
+!.env.example
+
+# OS / Editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

@@ -1,0 +1,22 @@
+[Unit]
+Description=Crabeye Fleet Command Center Hub
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crabeye
+Group=crabeye
+StateDirectory=crabeye
+ExecStart=/usr/local/bin/crabeye-hub serve --config /etc/crabeye/hub.toml
+Restart=always
+RestartSec=3
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/crabeye
+
+[Install]
+WantedBy=multi-user.target

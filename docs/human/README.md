@@ -1,0 +1,20 @@
+# Feature tours
+
+One self-contained HTML tour per feature or module, so collaborators can learn a feature end to end without reading the whole codebase. A `tour.html` opens from a local checkout.
+
+| Feature | Tour | Covers |
+|---|---|---|
+
+## What a tour contains
+1. **Verdict**: the headline result in numbers.
+2. **Feature**: what it does, for whom, and the decisions behind it (link the `docs/agent-context/decisions/` record).
+3. **Technical**: architecture diagram, code map (repo-relative paths), the key contract or code excerpts.
+4. **Tests**: real command output and where the feature's tests live.
+5. **Staging evidence**: one entry per check, each with expected vs observed and screenshots.
+6. **Findings & gaps**: what is wrong or untested, linked to issues.
+
+## Rules
+- Lives at `docs/human/<Feature>/tour.html`, screenshots beside it in `img/` (compressed WebP, about 1280px wide).
+- Self-contained: inline CSS and JS, repo-relative links only.
+- Screenshots show test accounts and test data only. Git history is permanent, so real people's data stays out.
+- Add or update the tour when an epic or module ships, and add a row above.

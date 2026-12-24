@@ -1,0 +1,21 @@
+# Tauri v2 desktop/mobile shell around the React build. Not a workspace member:
+# it needs native webkit2gtk (Linux) / Android NDK, which CI and the hub host
+# may not have. Build with `pnpm tauri dev` / `pnpm tauri build` in apps/ui.
+[package]
+name = "crabeye-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+name = "crabeye_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+
+[workspace]

@@ -13,8 +13,8 @@ const ENTRIES = [
 describe("AuditLogDrawer", () => {
   it("renders chronological entries (newest first) with status badges", () => {
     render(<AuditLogDrawer open entries={ENTRIES} nodeNames={{ "n-1": "local-demo" }} onClose={() => {}} />);
-    const items = screen.getAllByTestId(/^audit-/);
-    expect(items.map((i) => i.getAttribute("data-testid"))).toEqual(["audit-new", "audit-mid", "audit-fail", "audit-old"]);
+    const items = screen.getAllByTestId(/^audit-entry-/);
+    expect(items.map((i) => i.getAttribute("data-testid"))).toEqual(["audit-entry-new", "audit-entry-mid", "audit-entry-fail", "audit-entry-old"]);
     expect(within(items[0]!).getByText("DENIED")).toHaveClass("badge", "t-PublicRoot");
     expect(within(items[1]!).getByText("PENDING")).toHaveClass("badge", "t-Root");
     expect(within(items[2]!).getByText("FAILED")).toHaveClass("badge", "t-ElevatedCaps");

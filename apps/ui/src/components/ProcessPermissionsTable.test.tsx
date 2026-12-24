@@ -4,7 +4,7 @@ import { PROCESSES } from "../test/fixtures";
 import { ProcessPermissionsTable } from "./ProcessPermissionsTable";
 
 function rows() {
-  return screen.getAllByTestId(/^proc-row-/).map((r) => r.getAttribute("data-testid"));
+  return screen.queryAllByTestId(/^proc-row-/).map((r) => r.getAttribute("data-testid"));
 }
 
 describe("ProcessPermissionsTable", () => {

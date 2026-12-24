@@ -91,7 +91,7 @@ describe("App", () => {
     expect(screen.getByTestId("modal-outcome")).toHaveTextContent("SUCCEEDED");
 
     fireEvent.click(screen.getByRole("button", { name: /Audit Log \(2\)/ }));
-    expect(within(screen.getByTestId("audit-drawer")).getByTestId("audit-new")).toHaveTextContent("SUCCEEDED");
+    expect(within(screen.getByTestId("audit-drawer")).getByTestId("audit-entry-new")).toHaveTextContent("SUCCEEDED");
   });
 
   it("re-subscribes when another node is selected", async () => {

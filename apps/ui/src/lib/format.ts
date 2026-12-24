@@ -1,0 +1,69 @@
+import type { CgroupOwner } from "../types/generated/CgroupOwner";
+import type { ProcessInfo } from "../types/generated/ProcessInfo";
+import type { RiskTier } from "../types/generated/RiskTier";
+
+/** Mirrors `crabeye_proto::HIGH_PRIVILEGE_CAPS` (highlighted chips). */
+export const HIGH_PRIVILEGE_CAPS = new Set([
+  "CAP_SYS_ADMIN",
+  "CAP_NET_ADMIN",
+  "CAP_SYS_PTRACE",
+  "CAP_DAC_OVERRIDE",
+  "CAP_DAC_READ_SEARCH",
+  "CAP_SETUID",
+  "CAP_SETGID",
+  "CAP_SYS_RAWIO",
+  "CAP_SYS_MODULE",
+  "CAP_BPF",
+]);
+
+export const RISK_TIERS: RiskTier[] = ["PublicRoot", "Root", "ElevatedCaps", "PublicNonRoot", "Sandboxed", "Standard"];
+
+export function tierRank(t: RiskTier): number {
+  return RISK_TIERS.indexOf(t);
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+
+/** 18d 04h 22m */
+export function formatUptime(secs: number): string {
+  const d = Math.floor(secs / 86400);
+  const h = Math.floor((secs % 86400) / 3600);
+  const m = Math.floor((secs % 3600) / 60);
+  return `${d}d ${pad(h)}h ${pad(m)}m`;
+}
+
+/** Bytes -> GiB with one decimal ("3.0"). */
+export function gib(bytes: number): string {
+  return (bytes / 1024 ** 3).toFixed(1);
+}
+
+export function formatRss(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+  return `${Math.round(bytes / 1024 ** 2)} MB`;
+}
+
+export function cgroupLabel(owner: CgroupOwner): string {
+  switch (owner.kind) {
+    case "Systemd":
+      return `systemd:${owner.value}`;
+    case "Docker":
+      return `docker:${owner.value.slice(0, 12)}`;
+    case "UserSession":
+      return "user:session";
+    case "Other":
+      return owner.value ? `cgroup:${owner.value}` : "cgroup:?";
+  }
+}
+
+export function commandLine(p: ProcessInfo): string {
+  return p.cmdline.length ? p.cmdline.join(" ") : `[${p.name}]`;
+}
+
+export function hasPublicListener(p: ProcessInfo): boolean {
+  return p.listening_ports.some((l) => l.exposure === "Public");
+}
+
+export function clockTime(ms: number): string {
+  const d = new Date(ms);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}

@@ -15,7 +15,7 @@ Manage processes, per-process Linux permissions & network exposure, systemd serv
 
 | Phase | Scope | Status |
 |---|---|---|
-| **Phase 1** | Fleet Core (Hub + outbound Agents + SQLite + Auth) · Host Vitals · Process & Linux Permissions/Exposure Inspector · Guarded `SignalProcess` + Audit Log · React/Tauri v2 UI + Working Demo | Foundation ready — Epic active |
+| **Phase 1** | Fleet Core (Hub + outbound Agents + SQLite + Auth) · Host Vitals · Process & Linux Permissions/Exposure Inspector · Guarded `SignalProcess` + Audit Log · React/Tauri v2 UI + Working Demo | Implemented on `feat/phase1-epic-2` (Epic #2), pending review |
 | **Phase 2** | Systemd Services (D-Bus via `zbus`) & Docker Containers/Compose (Unix socket via `bollard`) + live logs & controls | Seam reserved (`NodeCapabilities`) |
 | **Phase 3** | Security Posture: Fail2ban jails, banned/whitelisted IPs, unban/whitelist actions, UFW/nftables rules | Seam reserved |
 | **Phase 4** | Storage & Disks: `/proc/mounts`, `statvfs`, `/sys/block` I/O, SMART health (`smartctl --json`) | Seam reserved |
@@ -36,6 +36,15 @@ Manage processes, per-process Linux permissions & network exposure, systemd serv
 - Interactive HLD/LLD Blueprint (open in browser): [`docs/agent-context/plans/crabeye-design.html`](docs/agent-context/plans/crabeye-design.html)
 - Interactive UI Prototype Target (open in browser): [`docs/agent-context/plans/crabeye-ui-prototype.html`](docs/agent-context/plans/crabeye-ui-prototype.html)
 
+## Run the Working Demo
+
+```bash
+scripts/demo.sh           # build, boot hub + agent + a disposable `sleep 300`, print URL/token/PID; Ctrl-C cleans up
+scripts/demo.sh --check   # same, then run the automated end-to-end checks and exit
+```
+
+Runs unprivileged from a `mktemp -d` (SQLite DB, tokens, 0600 agent config). Open the printed `http://127.0.0.1:7474/#token=…` link, stop the `sleep 300` target from the confirmation modal, and check the Audit Log drawer.
+
 ## Verify Loop
 
 ```bash
@@ -43,5 +52,5 @@ Manage processes, per-process Linux permissions & network exposure, systemd serv
 cargo check --workspace && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 
 # React / TypeScript UI
-cd apps/ui && pnpm exec tsc --noEmit && pnpm test
+cd apps/ui && pnpm exec tsc --noEmit && pnpm test && pnpm build
 ```

@@ -75,8 +75,11 @@ export function hubStackWaitMs(members: number): number {
  */
 export const CONTAINER_ACTION_TIMEOUT_MS = 30_000;
 
-/** Firewall apply / confirm / rollback (skeleton: wired in the green commit). */
-export const FIREWALL_ACTION_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
+/**
+ * A firewall apply (snapshot, apply, verify), confirm or rollback: the hub
+ * waits 30 s for the agent's verdict, so the request may take that long.
+ */
+export const FIREWALL_ACTION_TIMEOUT_MS = 35_000;
 
 /** How long to wait for the hub's answer to an action (5 s above the hub's own wait). */
 export function actionTimeoutMs(request: ActionSubmission["request"], opts: { stackMembers?: number } = {}): number {
@@ -85,6 +88,10 @@ export function actionTimeoutMs(request: ActionSubmission["request"], opts: { st
       return opts.stackMembers === undefined ? STACK_RESTART_TIMEOUT_MS : hubStackWaitMs(opts.stackMembers) + 5_000;
     case "DockerContainer":
       return CONTAINER_ACTION_TIMEOUT_MS;
+    case "FirewallChange":
+    case "ConfirmFirewallChange":
+    case "RollbackFirewallChange":
+      return FIREWALL_ACTION_TIMEOUT_MS;
     default:
       return REQUEST_TIMEOUT_MS;
   }

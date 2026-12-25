@@ -75,6 +75,9 @@ export function hubStackWaitMs(members: number): number {
  */
 export const CONTAINER_ACTION_TIMEOUT_MS = 30_000;
 
+/** Firewall apply / confirm / rollback (skeleton: wired in the green commit). */
+export const FIREWALL_ACTION_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
+
 /** How long to wait for the hub's answer to an action (5 s above the hub's own wait). */
 export function actionTimeoutMs(request: ActionSubmission["request"], opts: { stackMembers?: number } = {}): number {
   switch (request.kind) {

@@ -6,7 +6,10 @@ use crabeye_proto::{
     classify_binding, container_protection_reason, is_protected_unit, ContainerId, Exposure,
     UnitName, COMPOSE_PROJECT_LABEL, COMPOSE_SERVICE_LABEL, PROTECTED_CONTAINER_LABEL,
 };
-use crabeye_sim::catalog::{container_id, containers, render, units, Initial, SimScope, UnitKind};
+use crabeye_sim::catalog::{
+    container_id, containers, render, unit_graph, units, Initial, SimScope, UnitKind,
+    UNIT_ALIASES,
+};
 
 #[test]
 fn units_are_valid_unique_and_cover_every_showcase_case() {
@@ -182,4 +185,38 @@ fn templates_render_counters_and_rotate_values() {
     assert_ne!(a, b);
     assert!(!a.contains('{') && !b.contains('}'));
     assert_eq!(render("plain", 7), "plain");
+}
+
+#[test]
+fn the_unit_graph_models_an_alias_a_slice_and_a_power_target() {
+    let all = units();
+    let kind = |n: &str| {
+        all.iter()
+            .find(|u| u.scope == SimScope::System && u.name == n)
+            .unwrap_or_else(|| panic!("{n} missing"))
+            .kind
+    };
+    assert_eq!(kind("system.slice"), UnitKind::Slice);
+    assert_eq!(kind("poweroff.target"), UnitKind::Target);
+    assert_eq!(kind("systemd-resolved.service"), UnitKind::Service);
+    assert!(UNIT_ALIASES.contains(&(
+        SimScope::System,
+        "systemd-resolved.service",
+        "dbus-org.freedesktop.resolve1.service"
+    )));
+    let resolved = unit_graph(&all, SimScope::System, "systemd-resolved.service");
+    assert_eq!(
+        resolved.names,
+        vec!["systemd-resolved.service", "dbus-org.freedesktop.resolve1.service"]
+    );
+    let slice = unit_graph(&all, SimScope::System, "system.slice");
+    for n in ["sshd.service", "tailscaled.service", "crabeye-agent.service", "nginx.service"] {
+        assert!(slice.required_by.iter().any(|r| r == n), "{n} in system.slice");
+    }
+    let nginx = unit_graph(&all, SimScope::System, "nginx.service");
+    assert_eq!(nginx.requires, vec!["system.slice"]);
+    assert_eq!(nginx.conflicts, vec!["shutdown.target"]);
+    let off = unit_graph(&all, SimScope::System, "poweroff.target");
+    assert_eq!(off.requires, vec!["systemd-poweroff.service"]);
+    assert!(unit_graph(&all, SimScope::User, "syncthing.service").requires.is_empty());
 }

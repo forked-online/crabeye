@@ -151,6 +151,7 @@ export function unitInfo(over: Partial<SystemdUnitInfo>): SystemdUnitInfo {
     main_pid: 2310,
     active_enter_unix_ms: Date.UTC(2026, 11, 25, 3, 0, 0),
     protected_reason: null,
+    blocked_actions: [],
     ...over,
   };
 }

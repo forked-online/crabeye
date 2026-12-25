@@ -15,6 +15,10 @@ pub enum UnitKind {
     Oneshot,
     Timer,
     Socket,
+    /// Graph-only units (never listed by the agent, refused by its guardrail):
+    /// they exist so the guard's `LoadUnit` and dependency reads see a real shape.
+    Target,
+    Slice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -460,6 +464,54 @@ pub fn units() -> Vec<UnitSpec> {
             0,
         ),
         u(
+            System,
+            "systemd-resolved.service",
+            "Network Name Resolution",
+            Service,
+            Running,
+            "enabled",
+            proc("systemd-resolve", "/usr/lib/systemd/systemd-resolved"),
+            "systemd-resolved",
+            NO_LOG,
+            0,
+        ),
+        u(
+            System,
+            "system.slice",
+            "System Slice",
+            Slice,
+            Running,
+            "static",
+            None,
+            "systemd",
+            NO_LOG,
+            0,
+        ),
+        u(
+            System,
+            "poweroff.target",
+            "System Power Off",
+            Target,
+            Inactive,
+            "static",
+            None,
+            "systemd",
+            NO_LOG,
+            0,
+        ),
+        u(
+            System,
+            "shutdown.target",
+            "System Shutdown",
+            Target,
+            Inactive,
+            "static",
+            None,
+            "systemd",
+            NO_LOG,
+            0,
+        ),
+        u(
             User,
             "syncthing.service",
             "Syncthing - Open Source Continuous File Synchronization",
@@ -499,6 +551,29 @@ pub fn units() -> Vec<UnitSpec> {
             0,
         ),
     ]
+}
+
+/// systemd aliases (`Names` beyond the `Id`), like the `Alias=` the real
+/// units install. `LoadUnit` of an alias resolves to the unit.
+pub const UNIT_ALIASES: &[(SimScope, &str, &str)] = &[];
+
+/// The dependency properties the agent's guard reads, for one unit, shaped
+/// like systemd's default dependencies: every system service and oneshot
+/// `Requires=system.slice` and `Conflicts=shutdown.target`, so `system.slice`
+/// is `RequiredBy=` all of them; `poweroff.target` `Requires=` the service
+/// that powers the machine off.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnitGraph {
+    pub names: Vec<String>,
+    pub requires: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub required_by: Vec<String>,
+}
+
+pub fn unit_graph(all: &[UnitSpec], scope: SimScope, name: &str) -> UnitGraph {
+    // Red: no graph yet.
+    let _ = (all, scope, name);
+    UnitGraph::default()
 }
 
 const WEB_LOG: &[LogTemplate] = &[

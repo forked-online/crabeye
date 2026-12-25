@@ -19,10 +19,11 @@ use crabeye_agent::systemd::{
 use crabeye_proto::{
     ActionRequest, ActionStatus, LogStream, ModuleState, SystemdUnitAction, UnitActiveState,
     UnitName, UnitRef, UnitScope, LOG_LINE_MAX_BYTES, PROTECTED_UNIT_PREFIXES,
-    PROTECTED_UNIT_STEMS,
+    PROTECTED_UNIT_STEMS, ACTIONABLE_UNIT_TYPES, POWER_STATE_UNIT_PREFIXES, POWER_STATE_UNIT_STEMS,
+    name_action_refusal,
 };
 use futures_util::StreamExt;
-use support::fake_systemd::{unit, FakeSystemd, JobScript, PrivateBus};
+use support::fake_systemd::{unit, FakeSystemd, FakeUnit, JobScript, PrivateBus, SKIP_DBUS_ENV};
 
 fn my_uid() -> u32 {
     nix::unistd::geteuid().as_raw()
@@ -421,6 +422,416 @@ async fn the_runner_routes_systemd_requests_to_the_async_handler() {
     assert!(v.report.is_none());
 }
 
+// ---- round 1 hardening (G2-B1): types, power units, aliases, job graph ------
+
+const ALL_VERBS: [SystemdUnitAction; 4] = [
+    SystemdUnitAction::Start,
+    SystemdUnitAction::Stop,
+    SystemdUnitAction::Restart,
+    SystemdUnitAction::Reload,
+];
+
+/// A private bus with these units; the module on the system scope, or (with
+/// `user`) on the user scope of this uid with no system bus at all.
+async fn guard_bus(
+    units: Vec<FakeUnit>,
+    user: bool,
+) -> Option<(PrivateBus, FakeSystemd, SystemdModule, UnitScope)> {
+    let bus = PrivateBus::start()?;
+    let fake = FakeSystemd::serve(&bus, units).await;
+    let (s, scope) = if user {
+        let dir = bus.dir.path().join("no-system");
+        (
+            settings(dir.join("bus"), vec![bus.socket.clone()]),
+            UnitScope::User { uid: my_uid() },
+        )
+    } else {
+        (settings(bus.socket.clone(), vec![]), UnitScope::System)
+    };
+    let m = SystemdModule::new(s);
+    Some((bus, fake, m, scope))
+}
+
+#[tokio::test]
+async fn slices_targets_and_power_units_are_refused_for_every_verb_without_bus_contact() {
+    for user in [false, true] {
+        let Some((_bus, fake, m, scope)) = guard_bus(
+            vec![
+                unit("system.slice", "active", 0),
+                unit("poweroff.target", "inactive", 0),
+                unit("systemd-reboot.service", "inactive", 0),
+            ],
+            user,
+        )
+        .await
+        else {
+            return;
+        };
+        for name in [
+            "system.slice",
+            "user.slice",
+            "app.slice",
+            "poweroff.target",
+            "reboot.target",
+            "halt.target",
+            "shutdown.target",
+            "exit.target",
+            "multi-user.target",
+            "rescue.target",
+            "home.mount",
+            "init.scope",
+            "dev-sda1.device",
+            "systemd-poweroff.service",
+            "systemd-reboot.service",
+            "systemd-halt.service",
+            "systemd-kexec.service",
+            "systemd-suspend.service",
+            "systemd-hibernate.service",
+            "systemd-hybrid-sleep.service",
+            "systemd-suspend-then-hibernate.service",
+            "systemd-soft-reboot.service",
+            "systemd-exit.service",
+            "rescue.service",
+            "emergency.service",
+        ] {
+            for action in ALL_VERBS {
+                let v = m.execute(&uref(scope, name), action).await;
+                assert_eq!(v.status, ActionStatus::Denied, "{scope} {name} {action:?}: {v:?}");
+                assert!(
+                    v.message.contains("only .service, .socket and .timer")
+                        || v.message.contains("power/run-state"),
+                    "{v:?}"
+                );
+            }
+        }
+        assert!(fake.calls().is_empty(), "no job reached the bus: {:?}", fake.calls());
+        assert!(fake.lookups().is_empty(), "refused by name, no lookup: {:?}", fake.lookups());
+    }
+}
+
+fn resolved_units() -> Vec<FakeUnit> {
+    vec![
+        unit("systemd-resolved.service", "active", 501).alias("dbus-org.freedesktop.resolve1.service"),
+        unit("systemd-networkd.service", "active", 502).alias("dbus-org.freedesktop.network1.service"),
+        unit("NetworkManager.service", "active", 503).alias("dbus-org.freedesktop.NetworkManager.service"),
+        unit("systemd-reboot.service", "inactive", 0).alias("reboot-now.service"),
+        unit("nginx.service", "active", 4242).alias("www.service"),
+    ]
+}
+
+#[tokio::test]
+async fn an_alias_resolves_to_its_unit_and_its_unit_is_checked() {
+    for user in [false, true] {
+        let Some((_bus, fake, m, scope)) = guard_bus(resolved_units(), user).await else {
+            return;
+        };
+        for (alias, real) in [
+            ("dbus-org.freedesktop.resolve1.service", "systemd-resolved.service"),
+            ("dbus-org.freedesktop.network1.service", "systemd-networkd.service"),
+            ("dbus-org.freedesktop.NetworkManager.service", "NetworkManager.service"),
+        ] {
+            for action in [SystemdUnitAction::Stop, SystemdUnitAction::Restart] {
+                let v = m.execute(&uref(scope, alias), action).await;
+                assert_eq!(v.status, ActionStatus::Denied, "{alias} {action:?}: {v:?}");
+                assert!(v.message.contains(&format!("alias of {real}")), "{v:?}");
+                assert!(v.message.contains("protected unit"), "{v:?}");
+            }
+        }
+        // An alias of a power unit is refused for every verb, start included.
+        for action in ALL_VERBS {
+            let v = m.execute(&uref(scope, "reboot-now.service"), action).await;
+            assert_eq!(v.status, ActionStatus::Denied, "{action:?}: {v:?}");
+            assert!(v.message.contains("systemd-reboot.service"), "{v:?}");
+            assert!(v.message.contains("power/run-state"), "{v:?}");
+        }
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        assert!(fake.lookups().contains(&"LoadUnit(dbus-org.freedesktop.resolve1.service)".to_string()));
+        // Starting a protected unit through its alias stays allowed; an
+        // ordinary alias works for every verb.
+        let v = m.execute(&uref(scope, "dbus-org.freedesktop.resolve1.service"), SystemdUnitAction::Start).await;
+        assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+        let v = m.execute(&uref(scope, "www.service"), SystemdUnitAction::Restart).await;
+        assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "StartUnit(dbus-org.freedesktop.resolve1.service)",
+                "RestartUnit(www.service)"
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_identity_the_guard_cannot_check_is_refused() {
+    let mut empty_id = unit("blank.service", "active", 0);
+    empty_id.id = Some(String::new());
+    let mut other_names = unit("odd.service", "active", 0);
+    other_names.id = Some("nginx2.service".into());
+    other_names.names_override = Some(vec!["nginx2.service".into()]);
+    let mut bad_alias = unit("weird.service", "active", 0);
+    bad_alias.names_override = Some(vec!["weird.service".into(), "we\\x2dird.service".into()]);
+    let mut hidden = unit("ghostly.service", "active", 0);
+    hidden.hide_object = true;
+    let Some((_bus, fake, m, _)) = guard_bus(
+        vec![
+            empty_id,
+            other_names,
+            bad_alias,
+            hidden,
+            unit("nginx.service", "active", 1),
+        ],
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    for (name, why) in [
+        ("blank.service", "empty Id"),
+        ("odd.service", "do not include the requested name"),
+        ("weird.service", "cannot check"),
+        ("ghostly.service", "could not resolve"),
+    ] {
+        for action in ALL_VERBS {
+            let v = m.execute(&sys(name), action).await;
+            assert_eq!(v.status, ActionStatus::Denied, "{name} {action:?}: {v:?}");
+            assert!(v.message.contains(why), "{name}: {v:?}");
+        }
+    }
+    fake.set_lookup_fails(true);
+    let v = m.execute(&sys("nginx.service"), SystemdUnitAction::Start).await;
+    assert_eq!(v.status, ActionStatus::Denied, "{v:?}");
+    assert!(v.message.contains("could not resolve"), "{v:?}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn a_start_that_would_stop_a_protected_unit_is_refused() {
+    for user in [false, true] {
+        let Some((_bus, fake, m, scope)) = guard_bus(
+            vec![
+                unit("sshd.service", "active", 812),
+                unit("tailscaled.service", "active", 813),
+                unit("evil.service", "inactive", 0).dep("Conflicts", &["sshd.service"]),
+                unit("rival.service", "inactive", 0).dep("ConflictedBy", &["tailscaled.service"]),
+                unit("mid.service", "inactive", 0).dep("Conflicts", &["helper.service"]),
+                unit("helper.service", "active", 9).dep("RequiredBy", &["sshd.service"]),
+                unit("quiet.service", "inactive", 0).dep("Conflicts", &["shutdown.target"]),
+                unit("shutdown.target", "inactive", 0),
+            ],
+            user,
+        )
+        .await
+        else {
+            return;
+        };
+        for (name, conflict) in [
+            ("evil.service", "Conflicts=sshd.service"),
+            ("rival.service", "ConflictedBy=tailscaled.service"),
+            ("mid.service", "Conflicts=helper.service"),
+        ] {
+            for action in [SystemdUnitAction::Start, SystemdUnitAction::Restart] {
+                let v = m.execute(&uref(scope, name), action).await;
+                assert_eq!(v.status, ActionStatus::Denied, "{name} {action:?}: {v:?}");
+                assert!(v.message.contains(conflict), "{v:?}");
+                assert!(v.message.contains("protected unit"), "{v:?}");
+            }
+        }
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        // Stopping a unit that only conflicts is fine; so is the usual
+        // Conflicts=shutdown.target.
+        let v = m.execute(&uref(scope, "evil.service"), SystemdUnitAction::Stop).await;
+        assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+        let v = m.execute(&uref(scope, "quiet.service"), SystemdUnitAction::Start).await;
+        assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+        assert_eq!(fake.calls(), vec!["StopUnit(evil.service)", "StartUnit(quiet.service)"]);
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_would_pull_in_a_power_unit_is_refused() {
+    let Some((_bus, fake, m, _)) = guard_bus(
+        vec![
+            unit("bad.service", "inactive", 0).dep("Requires", &["poweroff.target"]),
+            unit("outer.service", "inactive", 0).dep("Wants", &["step.service"]),
+            unit("step.service", "inactive", 0).dep("BindsTo", &["reboot.target"]),
+            unit("boom.timer", "inactive", 0).dep("Triggers", &["systemd-reboot.service"]),
+            unit("fails.service", "inactive", 0).dep("OnFailure", &["reboot.target"]),
+            unit("done.service", "inactive", 0).dep("OnSuccess", &["poweroff.target"]),
+            unit("act.service", "inactive", 0).action("FailureAction", "reboot"),
+            unit("leave.service", "inactive", 0).action("SuccessAction", "exit"),
+            unit("burst.service", "inactive", 0).action("StartLimitAction", "reboot-force"),
+            unit("upheld.service", "inactive", 0).dep("Upholds", &["halt.target"]),
+            unit("ok.service", "inactive", 0)
+                .dep("Wants", &["network-online.target"])
+                .dep("Requires", &["sysinit.target"])
+                .dep("Conflicts", &["shutdown.target"]),
+            unit("network-online.target", "active", 0),
+            unit("sysinit.target", "active", 0),
+            unit("shutdown.target", "inactive", 0),
+        ],
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    for (name, why) in [
+        ("bad.service", "Requires=poweroff.target"),
+        ("outer.service", "BindsTo=reboot.target"),
+        ("boom.timer", "Triggers=systemd-reboot.service"),
+        ("fails.service", "OnFailure=reboot.target"),
+        ("done.service", "OnSuccess=poweroff.target"),
+        ("act.service", "FailureAction=reboot"),
+        ("leave.service", "SuccessAction=exit"),
+        ("burst.service", "StartLimitAction=reboot-force"),
+        ("upheld.service", "Upholds=halt.target"),
+    ] {
+        for action in [SystemdUnitAction::Start, SystemdUnitAction::Restart] {
+            let v = m.execute(&sys(name), action).await;
+            assert_eq!(v.status, ActionStatus::Denied, "{name} {action:?}: {v:?}");
+            assert!(v.message.contains(why), "{name}: {v:?}");
+        }
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    let v = m.execute(&sys("ok.service"), SystemdUnitAction::Start).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    assert_eq!(fake.calls(), vec!["StartUnit(ok.service)"]);
+}
+
+#[tokio::test]
+async fn a_stop_that_would_cascade_to_a_protected_unit_is_refused() {
+    let Some((_bus, fake, m, _)) = guard_bus(
+        vec![
+            unit("sshd.service", "active", 812),
+            unit("crabeye-agent.service", "active", 900),
+            unit("tailscaled.service", "active", 813),
+            unit("net-helper.service", "active", 10).dep("RequiredBy", &["sshd.service"]),
+            unit("bind.socket", "active", 0).dep("BoundBy", &["tailscaled.service"]),
+            unit("a.service", "active", 11).dep("RequiredBy", &["b.service"]),
+            unit("b.service", "active", 12).dep("RequiredBy", &["crabeye-agent.service"]),
+            unit("group.service", "active", 13).dep("ConsistsOf", &["crabeye-agent.service"]),
+            unit("prop.service", "active", 14).dep("PropagatesStopTo", &["sshd.service"]),
+            unit("gate.service", "active", 15).dep("RequisiteOf", &["sshd.service"]),
+            unit("c.service", "active", 16).dep("RequiredBy", &["d.service"]),
+            unit("d.service", "inactive", 0).dep("RequiredBy", &["sshd.service"]),
+            unit("orca-db.service", "active", 17).dep("RequiredBy", &["orca.service"]),
+            unit("orca.service", "active", 18),
+            unit("plain.service", "active", 19).dep("RequiredBy", &["web.service"]),
+            unit("web.service", "active", 20),
+        ],
+        false,
+    )
+    .await
+    else {
+        return;
+    };
+    for (name, via) in [
+        ("net-helper.service", "RequiredBy=sshd.service"),
+        ("bind.socket", "BoundBy=tailscaled.service"),
+        ("a.service", "RequiredBy=crabeye-agent.service"),
+        ("group.service", "ConsistsOf=crabeye-agent.service"),
+        ("prop.service", "PropagatesStopTo=sshd.service"),
+        ("gate.service", "RequisiteOf=sshd.service"),
+        ("c.service", "RequiredBy=sshd.service"),
+    ] {
+        for action in [SystemdUnitAction::Stop, SystemdUnitAction::Restart] {
+            let v = m.execute(&sys(name), action).await;
+            assert_eq!(v.status, ActionStatus::Denied, "{name} {action:?}: {v:?}");
+            assert!(v.message.contains(via), "{name}: {v:?}");
+            assert!(v.message.contains("protected unit"), "{v:?}");
+        }
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    // Starting such a unit is fine; stopping a unit only ordinary units need is fine.
+    let v = m.execute(&sys("net-helper.service"), SystemdUnitAction::Start).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    let v = m.execute(&sys("plain.service"), SystemdUnitAction::Stop).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    assert_eq!(fake.calls(), vec!["StartUnit(net-helper.service)", "StopUnit(plain.service)"]);
+
+    // extra_protected_units count in the cascade too.
+    let bus2 = PrivateBus::start().expect("bus");
+    let _fake2 = FakeSystemd::serve(
+        &bus2,
+        vec![
+            unit("orca-db.service", "active", 17).dep("RequiredBy", &["orca.service"]),
+            unit("orca.service", "active", 18),
+        ],
+    )
+    .await;
+    let mut s = settings(bus2.socket.clone(), vec![]);
+    s.extra_protected_units = vec!["orca.service".into()];
+    let m2 = SystemdModule::new(s);
+    let v = m2.execute(&sys("orca-db.service"), SystemdUnitAction::Stop).await;
+    assert_eq!(v.status, ActionStatus::Denied, "{v:?}");
+    assert!(v.message.contains("extra_protected_units"), "{v:?}");
+}
+
+#[tokio::test]
+async fn a_job_graph_too_large_to_check_is_refused() {
+    let mut units = Vec::new();
+    for i in 0..300 {
+        units.push(unit(&format!("chain{i}.service"), "active", 0).dep(
+            "RequiredBy",
+            &[format!("chain{}.service", i + 1).as_str()],
+        ));
+    }
+    let Some((_bus, fake, m, _)) = guard_bus(units, false).await else {
+        return;
+    };
+    let v = m.execute(&sys("chain0.service"), SystemdUnitAction::Stop).await;
+    assert_eq!(v.status, ActionStatus::Denied, "{v:?}");
+    assert!(v.message.contains("more than 256 units"), "{v:?}");
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn unit_rows_carry_the_blocked_actions() {
+    let Some((_bus, _fake)) = fake_system().await else {
+        return;
+    };
+    let m = SystemdModule::new(settings(_bus.socket.clone(), vec![]));
+    let snap = m.snapshot().await;
+    let row = |n: &str| {
+        snap.units
+            .iter()
+            .find(|u| u.name.as_str() == n)
+            .unwrap_or_else(|| panic!("{n} listed"))
+    };
+    assert_eq!(
+        row("sshd.service").blocked_actions,
+        vec![SystemdUnitAction::Stop, SystemdUnitAction::Restart]
+    );
+    assert!(row("nginx.service").blocked_actions.is_empty());
+
+    let Some((_b, _f, m, _)) = guard_bus(vec![unit("rescue.service", "inactive", 0)], false).await
+    else {
+        return;
+    };
+    let snap = m.snapshot().await;
+    let rescue = &snap.units[0];
+    assert_eq!(rescue.blocked_actions, ALL_VERBS.to_vec());
+    assert!(
+        rescue.protected_reason.as_deref().unwrap_or("").contains("power/run-state"),
+        "{rescue:?}"
+    );
+}
+
+#[test]
+fn a_missing_dbus_daemon_fails_the_test_unless_explicitly_skipped() {
+    let opted_out = std::env::var(SKIP_DBUS_ENV).is_ok_and(|v| v == "1");
+    let r = std::panic::catch_unwind(|| {
+        PrivateBus::start_binary("crabeye-no-such-dbus-daemon", "EXTERNAL", false).is_none()
+    });
+    if opted_out {
+        assert!(matches!(r, Ok(true)), "{SKIP_DBUS_ENV}=1 skips");
+    } else {
+        assert!(r.is_err(), "without {SKIP_DBUS_ENV}=1 a missing dbus-daemon is a failure");
+    }
+}
+
 // ---- journal (E12, E13) -------------------------------------------------------
 
 #[test]
@@ -570,6 +981,93 @@ fn polkit_rule_lists_match_the_agent_guardrail() {
     assert_eq!(prefixes, want, "prefixes drifted from crabeye-proto");
     assert!(text.contains("org.freedesktop.systemd1.manage-units"));
     assert!(text.contains("subject.user == \"crabeye\""));
+    for (var, want) in [
+        ("ACTIONABLE_TYPES", ACTIONABLE_UNIT_TYPES),
+        ("POWER_STEMS", POWER_STATE_UNIT_STEMS),
+        ("POWER_PREFIXES", POWER_STATE_UNIT_PREFIXES),
+    ] {
+        let mut got = js_array(&text, var);
+        let mut want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{var} drifted from crabeye-proto");
+    }
+}
+
+#[test]
+fn polkit_rule_verdicts_match_the_agent_guardrail() {
+    // Runs the rule itself under node with a stub polkit object.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let rule = root.join("../../deploy/polkit/50-crabeye-systemd.rules");
+    let harness = root.join("tests/support/polkit_harness.cjs");
+    let cases: Vec<(&str, &str, &str, &str)> = vec![
+        // (user, unit, verb, expected)
+        ("crabeye", "nginx.service", "restart", "yes"),
+        ("crabeye", "nginx.service", "start", "yes"),
+        ("crabeye", "backup.timer", "stop", "yes"),
+        ("crabeye", "docker.socket", "reload", "yes"),
+        ("crabeye", "sshd.service", "start", "yes"),
+        ("crabeye", "sshd.service", "stop", "no"),
+        ("crabeye", "sshd@1.service", "restart", "no"),
+        ("crabeye", "systemd-resolved.service", "stop", "no"),
+        ("crabeye", "crabeye-demo-worker.service", "kill", "no"),
+        ("crabeye", "system.slice", "stop", "no"),
+        ("crabeye", "user.slice", "stop", "no"),
+        ("crabeye", "poweroff.target", "start", "no"),
+        ("crabeye", "reboot.target", "start", "no"),
+        ("crabeye", "multi-user.target", "start", "no"),
+        ("crabeye", "home.mount", "stop", "no"),
+        ("crabeye", "init.scope", "stop", "no"),
+        ("crabeye", "systemd-poweroff.service", "start", "no"),
+        ("crabeye", "systemd-reboot.service", "start", "no"),
+        ("crabeye", "Systemd-Suspend.service", "start", "no"),
+        ("crabeye", "systemd-suspend-then-hibernate.service", "start", "no"),
+        ("crabeye", "rescue.service", "start", "no"),
+        ("crabeye", "nginx.SERVICE", "start", "no"),
+        ("crabeye", "nginx.service", "enable", "not_handled"),
+        ("crabeye", "nginx.service", "isolate", "not_handled"),
+        ("root", "poweroff.target", "start", "not_handled"),
+    ];
+    let json = serde_json::to_string(
+        &cases
+            .iter()
+            .map(|(user, unit, verb, _)| serde_json::json!({"user": user, "unit": unit, "verb": verb}))
+            .collect::<Vec<_>>(),
+    )
+    .expect("json");
+    let out = match std::process::Command::new("node")
+        .arg(&harness)
+        .arg(&rule)
+        .arg(&json)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("SKIP: node not found; the polkit rule's behaviour is not evaluated here");
+            return;
+        }
+        Err(e) => panic!("node: {e}"),
+    };
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let got: Vec<String> = serde_json::from_slice(&out.stdout).expect("verdicts");
+    for ((user, unit, verb, want), got) in cases.iter().zip(&got) {
+        assert_eq!(got, want, "{user} {verb} {unit}");
+    }
+    // Every verdict agrees with the agent's own name rules where polkit says yes.
+    for ((_, unit, verb, want), _) in cases.iter().zip(&got) {
+        let action = match *verb {
+            "start" => SystemdUnitAction::Start,
+            "stop" => SystemdUnitAction::Stop,
+            "restart" => SystemdUnitAction::Restart,
+            "reload" => SystemdUnitAction::Reload,
+            _ => continue,
+        };
+        if *want == "yes" {
+            assert!(name_action_refusal(unit, action, &[]).is_none(), "{verb} {unit}");
+        } else if *want == "no" {
+            assert!(name_action_refusal(unit, action, &[]).is_some(), "{verb} {unit}");
+        }
+    }
 }
 
 #[test]

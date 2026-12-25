@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { unitsSnapshot, UNITS } from "../test/fixtures";
+import { unitInfo, unitsSnapshot, UNITS } from "../test/fixtures";
 import { testStreams } from "../test/streams";
 import { ServicesTab } from "./ServicesTab";
 
@@ -128,5 +128,38 @@ describe("ServicesTab", () => {
     expect(screen.getByText(/2 units left out past the 2000-unit cap/)).toBeInTheDocument();
     push({ type: "StreamError", data: { node_id: "n-1", topic: { kind: "SystemdUnits" }, message: "bus connection lost" } });
     expect(screen.getByRole("alert")).toHaveTextContent("bus connection lost");
+  });
+
+  it("disables every verb the agent blocks by name (a power/run-state unit refuses Start too), with the reason", () => {
+    const { push } = setup();
+    const reboot = unitInfo({
+      name: "systemd-reboot.service",
+      active_state: "inactive",
+      sub_state: "dead",
+      main_pid: null,
+      protected_reason: "power/run-state unit: names starting with 'systemd-reboot' power off, reboot, suspend or switch the machine",
+      blocked_actions: ["start", "stop", "restart", "reload"],
+    });
+    const nginx = unitInfo({});
+    push({ type: "SystemdUnits", data: { node_id: "n-1", snapshot: unitsSnapshot({ units: [reboot, nginx] }) } });
+    const r = row("system", "systemd-reboot.service");
+    for (const verb of ["Start", "Stop", "Restart", "Reload"]) {
+      const b = within(r).getByRole("button", { name: `${verb} systemd-reboot.service` });
+      expect(b).toBeDisabled();
+      expect(b).toHaveAttribute("title", expect.stringContaining("power/run-state"));
+    }
+    for (const verb of ["Start", "Stop", "Restart", "Reload"]) {
+      expect(within(row("system", "nginx.service")).getByRole("button", { name: `${verb} nginx.service` })).toBeEnabled();
+    }
+  });
+
+  it("still disables Stop/Restart of a protected unit whose row has no blocked list (an older agent)", () => {
+    const { push } = setup();
+    const sshd = unitInfo({ name: "sshd.service", protected_reason: "protected unit: 'sshd'", blocked_actions: [] });
+    push({ type: "SystemdUnits", data: { node_id: "n-1", snapshot: unitsSnapshot({ units: [sshd] }) } });
+    const r = row("system", "sshd.service");
+    expect(within(r).getByRole("button", { name: "Stop sshd.service" })).toBeDisabled();
+    expect(within(r).getByRole("button", { name: "Restart sshd.service" })).toBeDisabled();
+    expect(within(r).getByRole("button", { name: "Start sshd.service" })).toBeEnabled();
   });
 });

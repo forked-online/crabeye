@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -29,13 +30,21 @@ impl Drop for PrivateBus {
 }
 
 impl PrivateBus {
-    /// `None` (with a note on stderr) only when the `dbus-daemon` binary is absent.
+    /// A private bus. Panics when the `dbus-daemon` binary is absent, unless
+    /// [`SKIP_DBUS_ENV`]`=1` opts out (then `None`, with a note on stderr), so
+    /// the D-Bus tests can never pass vacuously on a host without the binary.
     pub fn start() -> Option<Self> {
         Self::start_with_auth("EXTERNAL", false)
     }
 
     /// `auth` is the only mechanism the bus accepts (e.g. `ANONYMOUS`).
     pub fn start_with_auth(auth: &str, allow_anonymous: bool) -> Option<Self> {
+        Self::start_binary("dbus-daemon", auth, allow_anonymous)
+    }
+
+    /// Like [`PrivateBus::start_with_auth`] with another daemon binary (tests the
+    /// missing-binary policy).
+    pub fn start_binary(bin: &str, auth: &str, allow_anonymous: bool) -> Option<Self> {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("bus");
         let conf = dir.path().join("bus.conf");
@@ -60,7 +69,7 @@ impl PrivateBus {
             ),
         )
         .expect("write bus.conf");
-        let child = match Command::new("dbus-daemon")
+        let child = match Command::new(bin)
             .arg("--config-file")
             .arg(&conf)
             .args(["--nofork", "--nopidfile", "--nosyslog"])
@@ -71,7 +80,7 @@ impl PrivateBus {
         {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("SKIP: dbus-daemon binary not found; this test needs it");
+                missing_dbus_daemon(bin);
                 return None;
             }
             Err(e) => panic!("spawn dbus-daemon: {e}"),
@@ -89,6 +98,16 @@ impl PrivateBus {
     }
 }
 
+/// Set to `1` to skip (not fail) the D-Bus tests on a host without `dbus-daemon`.
+pub const SKIP_DBUS_ENV: &str = "CRABEYE_SKIP_DBUS_TESTS";
+
+/// The policy for a missing `dbus-daemon`: fail the test, unless the explicit
+/// opt-out [`SKIP_DBUS_ENV`]`=1` is set.
+pub fn missing_dbus_daemon(bin: &str) {
+    // Red: the old behaviour (a silent skip).
+    eprintln!("SKIP: {bin} not found; this test needs it");
+}
+
 #[derive(Debug, Clone)]
 pub struct FakeUnit {
     pub name: String,
@@ -98,6 +117,18 @@ pub struct FakeUnit {
     pub main_pid: u32,
     pub file_state: String,
     pub active_enter_us: u64,
+    /// Extra entries of `Names` (aliases); `Names` always holds `name` too.
+    pub aliases: Vec<String>,
+    /// `Id` override (default: `name`). `Some("")` models an odd bus.
+    pub id: Option<String>,
+    /// `Names` override (default: `name` + `aliases`), to model odd buses.
+    pub names_override: Option<Vec<String>>,
+    /// Dependency lists by property name (`Requires`, `Conflicts`, `RequiredBy`, ...).
+    pub deps: HashMap<String, Vec<String>>,
+    /// Emergency actions by property name (`FailureAction`, `SuccessAction`, ...).
+    pub actions: HashMap<String, String>,
+    /// Register the unit with LoadUnit but serve no object at its path.
+    pub hide_object: bool,
 }
 
 pub fn unit(name: &str, active: &str, main_pid: u32) -> FakeUnit {
@@ -109,6 +140,41 @@ pub fn unit(name: &str, active: &str, main_pid: u32) -> FakeUnit {
         main_pid,
         file_state: "enabled".into(),
         active_enter_us: 1_766_620_800_000_000,
+        aliases: Vec::new(),
+        id: None,
+        names_override: None,
+        deps: HashMap::new(),
+        actions: HashMap::new(),
+        hide_object: false,
+    }
+}
+
+impl FakeUnit {
+    /// Add `names` to the dependency property `key` (`Conflicts`, `RequiredBy`, ...).
+    pub fn dep(mut self, key: &str, names: &[&str]) -> Self {
+        self.deps
+            .entry(key.to_string())
+            .or_default()
+            .extend(names.iter().map(|n| n.to_string()));
+        self
+    }
+
+    pub fn alias(mut self, name: &str) -> Self {
+        self.aliases.push(name.to_string());
+        self
+    }
+
+    pub fn action(mut self, key: &str, value: &str) -> Self {
+        self.actions.insert(key.to_string(), value.to_string());
+        self
+    }
+
+    fn all_names(&self) -> Vec<String> {
+        self.names_override.clone().unwrap_or_else(|| {
+            std::iter::once(self.name.clone())
+                .chain(self.aliases.iter().cloned())
+                .collect()
+        })
     }
 }
 
@@ -131,6 +197,10 @@ pub struct FakeState {
     pub calls: Vec<String>,
     pub script: JobScript,
     pub jobs: u32,
+    /// `LoadUnit(name)` for every lookup, in order (not in `calls`).
+    pub lookups: Vec<String>,
+    /// Every `LoadUnit` fails with `org.freedesktop.DBus.Error.Failed`.
+    pub lookup_fails: bool,
 }
 
 #[derive(Clone)]
@@ -250,6 +320,27 @@ impl FakeManager {
 
     fn subscribe(&self) {}
 
+    fn load_unit(&self, name: String) -> Result<OwnedObjectPath, SdError> {
+        let mut st = self.state.lock().expect("lock");
+        st.lookups.push(format!("LoadUnit({name})"));
+        if st.lookup_fails {
+            return Err(SdError::ZBus(zbus::Error::FDO(Box::new(
+                zbus::fdo::Error::Failed("the fake bus failed the lookup".into()),
+            ))));
+        }
+        let found = st
+            .units
+            .iter()
+            .find(|u| u.name == name || u.aliases.contains(&name))
+            .map(|u| u.name.clone());
+        match found {
+            Some(canonical) => {
+                Ok(OwnedObjectPath::try_from(escape_unit_path(&canonical)).expect("path"))
+            }
+            None => Err(SdError::NoSuchUnit(format!("Unit {name} not loaded."))),
+        }
+    }
+
     fn start_unit(
         &self,
         name: String,
@@ -309,6 +400,21 @@ impl FakeManager {
 struct FakeUnitIface {
     file_state: String,
     active_enter_us: u64,
+    id: String,
+    names: Vec<String>,
+    active: String,
+    deps: HashMap<String, Vec<String>>,
+    actions: HashMap<String, String>,
+}
+
+impl FakeUnitIface {
+    fn list(&self, key: &str) -> Vec<String> {
+        self.deps.get(key).cloned().unwrap_or_default()
+    }
+
+    fn act(&self, key: &str) -> String {
+        self.actions.get(key).cloned().unwrap_or_else(|| "none".into())
+    }
 }
 
 #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
@@ -321,6 +427,121 @@ impl FakeUnitIface {
     #[zbus(property)]
     fn active_enter_timestamp(&self) -> u64 {
         self.active_enter_us
+    }
+
+    #[zbus(property)]
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
+    #[zbus(property)]
+    fn names(&self) -> Vec<String> {
+        self.names.clone()
+    }
+
+    #[zbus(property)]
+    fn load_state(&self) -> String {
+        "loaded".into()
+    }
+
+    #[zbus(property)]
+    fn active_state(&self) -> String {
+        self.active.clone()
+    }
+
+    #[zbus(property)]
+    fn requires(&self) -> Vec<String> {
+        self.list("Requires")
+    }
+
+    #[zbus(property)]
+    fn requisite(&self) -> Vec<String> {
+        self.list("Requisite")
+    }
+
+    #[zbus(property)]
+    fn wants(&self) -> Vec<String> {
+        self.list("Wants")
+    }
+
+    #[zbus(property)]
+    fn binds_to(&self) -> Vec<String> {
+        self.list("BindsTo")
+    }
+
+    #[zbus(property)]
+    fn upholds(&self) -> Vec<String> {
+        self.list("Upholds")
+    }
+
+    #[zbus(property)]
+    fn triggers(&self) -> Vec<String> {
+        self.list("Triggers")
+    }
+
+    #[zbus(property)]
+    fn conflicts(&self) -> Vec<String> {
+        self.list("Conflicts")
+    }
+
+    #[zbus(property)]
+    fn conflicted_by(&self) -> Vec<String> {
+        self.list("ConflictedBy")
+    }
+
+    #[zbus(property)]
+    fn required_by(&self) -> Vec<String> {
+        self.list("RequiredBy")
+    }
+
+    #[zbus(property)]
+    fn requisite_of(&self) -> Vec<String> {
+        self.list("RequisiteOf")
+    }
+
+    #[zbus(property)]
+    fn bound_by(&self) -> Vec<String> {
+        self.list("BoundBy")
+    }
+
+    #[zbus(property)]
+    fn consists_of(&self) -> Vec<String> {
+        self.list("ConsistsOf")
+    }
+
+    #[zbus(property)]
+    fn propagates_stop_to(&self) -> Vec<String> {
+        self.list("PropagatesStopTo")
+    }
+
+    #[zbus(property)]
+    fn on_failure(&self) -> Vec<String> {
+        self.list("OnFailure")
+    }
+
+    #[zbus(property)]
+    fn on_success(&self) -> Vec<String> {
+        self.list("OnSuccess")
+    }
+
+    #[zbus(property)]
+    fn failure_action(&self) -> String {
+        self.act("FailureAction")
+    }
+
+    #[zbus(property)]
+    fn success_action(&self) -> String {
+        self.act("SuccessAction")
+    }
+
+    #[zbus(property)]
+    fn start_limit_action(&self) -> String {
+        self.act("StartLimitAction")
+    }
+
+    #[zbus(property)]
+    fn job_timeout_action(&self) -> String {
+        self.act("JobTimeoutAction")
     }
 }
 
@@ -344,6 +565,8 @@ impl FakeSystemd {
             calls: Vec::new(),
             script: JobScript::Result("done".into()),
             jobs: 0,
+            lookups: Vec::new(),
+            lookup_fails: false,
         }));
         let conn = zbus::connection::Builder::address(bus.address().as_str())
             .name("org.freedesktop.systemd1")
@@ -364,6 +587,10 @@ impl FakeSystemd {
     }
 
     async fn add_unit_quiet(&self, u: FakeUnit) {
+        if u.hide_object {
+            self.state.lock().expect("lock").units.push(u);
+            return;
+        }
         let path = escape_unit_path(&u.name);
         let server = self.conn.object_server();
         server
@@ -372,6 +599,11 @@ impl FakeSystemd {
                 FakeUnitIface {
                     file_state: u.file_state.clone(),
                     active_enter_us: u.active_enter_us,
+                    id: u.id.clone().unwrap_or_else(|| u.name.clone()),
+                    names: u.all_names(),
+                    active: u.active.clone(),
+                    deps: u.deps.clone(),
+                    actions: u.actions.clone(),
                 },
             )
             .await
@@ -408,6 +640,14 @@ impl FakeSystemd {
 
     pub fn calls(&self) -> Vec<String> {
         self.state.lock().expect("lock").calls.clone()
+    }
+
+    pub fn lookups(&self) -> Vec<String> {
+        self.state.lock().expect("lock").lookups.clone()
+    }
+
+    pub fn set_lookup_fails(&self, fails: bool) {
+        self.state.lock().expect("lock").lookup_fails = fails;
     }
 }
 

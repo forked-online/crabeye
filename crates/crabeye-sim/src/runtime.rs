@@ -327,6 +327,13 @@ fn jitter(n: u64, every_ms: u64) -> u64 {
 }
 
 fn initial_state(spec: &UnitSpec) -> (&'static str, &'static str) {
+    if matches!(
+        spec.kind,
+        crate::catalog::UnitKind::Target | crate::catalog::UnitKind::Slice
+    ) && spec.initial == Initial::Running
+    {
+        return ("active", "active");
+    }
     match spec.initial {
         Initial::Running => ("active", "running"),
         Initial::Inactive => ("inactive", "dead"),

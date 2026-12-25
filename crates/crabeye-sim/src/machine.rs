@@ -64,6 +64,7 @@ fn started(kind: UnitKind, start_fails: bool) -> (JobResult, (&'static str, &'st
         UnitKind::Oneshot => (JobResult::Done, ("inactive", "dead")),
         UnitKind::Timer => (JobResult::Done, ("active", "waiting")),
         UnitKind::Socket => (JobResult::Done, ("active", "listening")),
+        UnitKind::Target | UnitKind::Slice => (JobResult::Done, ("active", "active")),
     }
 }
 

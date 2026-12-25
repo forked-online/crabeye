@@ -2,6 +2,7 @@
 //! signals and guarded start/stop/restart/reload. No `systemctl`, no shell.
 
 pub mod bus;
+pub mod guard;
 pub mod journal;
 pub mod watch;
 
@@ -16,7 +17,7 @@ use tokio::sync::RwLock;
 use zbus::Connection;
 
 use crabeye_proto::{
-    unit_action_refusal, unit_protection_reason, ActionRequest, ModuleState, SystemdScopeStatus,
+    blocked_unit_actions, power_state_reason, unit_action_refusal, unit_protection_reason, ActionRequest, ModuleState, SystemdScopeStatus,
     SystemdUnitAction, SystemdUnitInfo, SystemdUnitsSnapshot, UnitActiveState, UnitName, UnitRef,
     UnitScope, MAX_UNITS_PER_SNAPSHOT,
 };
@@ -342,7 +343,10 @@ impl SystemdModule {
         stream::select_all(streams).boxed()
     }
 
-    /// Guardrails first (protected units never reach the bus), then the call.
+    /// Guardrails first: the name rules (protected units, power/run-state units
+    /// and non-actionable types never reach the bus), then the scope, then the
+    /// bus-side guard ([`guard::check`]: aliases and what the job would start or
+    /// stop), then the job.
     pub async fn execute(&self, unit: &UnitRef, action: SystemdUnitAction) -> Verdict {
         if let Some(reason) =
             unit_action_refusal(&unit.name, action, &self.settings.extra_protected_units)
@@ -375,6 +379,11 @@ impl SystemdModule {
                 state.detail.unwrap_or_default()
             ));
         };
+        if let Err(refusal) =
+            guard::check(&conn, unit, action, &self.settings.extra_protected_units).await
+        {
+            return refusal.into();
+        }
         run_job(&conn, unit, action, self.settings.job_timeout).await
     }
 }
@@ -488,7 +497,10 @@ async fn unit_info(
             main_pid = p.main_pid().await.ok().filter(|pid| *pid > 0);
         }
     }
-    let protected_reason = unit_protection_reason(&name, extra);
+    // A power/run-state unit refuses every verb; say that first.
+    let protected_reason =
+        power_state_reason(name.as_str()).or_else(|| unit_protection_reason(&name, extra));
+    let blocked_actions = blocked_unit_actions(&name, extra);
     SystemdUnitInfo {
         scope,
         name,
@@ -500,6 +512,7 @@ async fn unit_info(
         main_pid,
         active_enter_unix_ms,
         protected_reason,
+        blocked_actions,
     }
 }
 

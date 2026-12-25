@@ -36,10 +36,12 @@ pub use streams::{
     LOG_RING_MAX_BYTES, LOG_RING_MAX_LINES,
 };
 pub use systemd::{
-    is_protected_unit, unit_action_refusal, unit_protection_reason, NameError, SystemdScopeStatus,
-    SystemdUnitAction, SystemdUnitInfo, SystemdUnitsSnapshot, UnitActiveState, UnitName, UnitRef,
-    UnitScope, MAX_UNITS_PER_SNAPSHOT, PROTECTED_UNIT_PREFIXES, PROTECTED_UNIT_STEMS,
-    UNIT_NAME_MAX_LEN, UNIT_TYPE_SUFFIXES,
+    blocked_unit_actions, is_actionable_unit_type, is_protected_unit, name_action_refusal,
+    name_protection_reason, power_state_reason, unit_action_refusal, unit_protection_reason,
+    NameError, SystemdScopeStatus, SystemdUnitAction, SystemdUnitInfo, SystemdUnitsSnapshot,
+    UnitActiveState, UnitName, UnitRef, UnitScope, ACTIONABLE_UNIT_TYPES, ALL_UNIT_ACTIONS,
+    MAX_UNITS_PER_SNAPSHOT, POWER_STATE_UNIT_PREFIXES, POWER_STATE_UNIT_STEMS,
+    PROTECTED_UNIT_PREFIXES, PROTECTED_UNIT_STEMS, UNIT_NAME_MAX_LEN, UNIT_TYPE_SUFFIXES,
 };
 pub use vitals::{HostInfo, HostVitals, VitalsSample};
 

@@ -43,6 +43,9 @@ impl Drop for Sim {
     }
 }
 
+/// Set to `1` to skip (not fail) these tests on a host without `dbus-daemon`.
+const SKIP_DBUS_ENV: &str = "CRABEYE_SKIP_DBUS_TESTS";
+
 fn have_dbus_daemon() -> bool {
     match Command::new("dbus-daemon")
         .arg("--version")
@@ -50,10 +53,14 @@ fn have_dbus_daemon() -> bool {
         .status()
     {
         Ok(s) => s.success(),
-        Err(_) => {
-            eprintln!("SKIP: dbus-daemon binary not found; the showcase needs it");
+        Err(_) if std::env::var(SKIP_DBUS_ENV).is_ok_and(|v| v == "1") => {
+            eprintln!("SKIP: dbus-daemon not found and {SKIP_DBUS_ENV}=1; the showcase needs it");
             false
         }
+        Err(e) => panic!(
+            "dbus-daemon not found ({e}): the showcase tests need it, \
+             or set {SKIP_DBUS_ENV}=1 to skip them explicitly"
+        ),
     }
 }
 
@@ -349,6 +356,59 @@ async fn unit_jobs_change_state_pids_and_respect_the_agent_guardrails() {
         )
         .await;
     assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slices_aliases_and_power_targets_never_reach_the_simulated_systemd() {
+    let Some(sim) = start_sim() else { return };
+    let p = &sim.paths;
+    let sd = systemd(p);
+    for (name, action, why) in [
+        ("system.slice", SystemdUnitAction::Stop, "only .service, .socket and .timer"),
+        ("poweroff.target", SystemdUnitAction::Start, "only .service, .socket and .timer"),
+        ("systemd-poweroff.service", SystemdUnitAction::Start, "power/run-state"),
+        (
+            "dbus-org.freedesktop.resolve1.service",
+            SystemdUnitAction::Stop,
+            "alias of systemd-resolved.service",
+        ),
+        (
+            "dbus-org.freedesktop.resolve1.service",
+            SystemdUnitAction::Restart,
+            "alias of systemd-resolved.service",
+        ),
+        ("systemd-resolved.service", SystemdUnitAction::Stop, "protected unit"),
+    ] {
+        let v = sd.execute(&sys(name), action).await;
+        assert_eq!(v.status, ActionStatus::Denied, "{name} {action:?}: {}", v.message);
+        assert!(v.message.contains(why), "{name}: {}", v.message);
+    }
+    let log = calls(&p.calls_log);
+    for bad in ["system.slice", "poweroff", "resolve1", "systemd-resolved"] {
+        assert!(!log.contains(bad), "{bad} reached the sim: {log}");
+    }
+    // The alias still resolves for a start (bringing a protected unit up).
+    let v = sd
+        .execute(&sys("dbus-org.freedesktop.resolve1.service"), SystemdUnitAction::Start)
+        .await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
+    // Ordinary units still pass the bus-side guard (Requires=system.slice,
+    // Conflicts=shutdown.target, the real default-dependency shape).
+    let v = sd
+        .execute(&sys("redis-server.service"), SystemdUnitAction::Restart)
+        .await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
+    let snap = sd.snapshot().await;
+    assert!(
+        snap.units.iter().all(|u| !u.name.as_str().ends_with(".slice")
+            && !u.name.as_str().ends_with(".target")),
+        "graph-only units are not listed"
+    );
+    let resolved = find(&snap, UnitScope::System, "systemd-resolved.service");
+    assert_eq!(
+        resolved.blocked_actions,
+        vec![SystemdUnitAction::Stop, SystemdUnitAction::Restart]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

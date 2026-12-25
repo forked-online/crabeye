@@ -35,6 +35,9 @@ pub trait Manager {
         patterns: &[&str],
     ) -> zbus::Result<Vec<UnitRow>>;
     fn subscribe(&self) -> zbus::Result<()>;
+    /// Path of a unit, loading it from disk if needed (systemd answers a
+    /// `not-found` unit rather than an error for an unknown name).
+    fn load_unit(&self, name: &str) -> zbus::Result<OwnedObjectPath>;
     fn start_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
     fn stop_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
     fn restart_unit(&self, name: &str, mode: &str) -> zbus::Result<OwnedObjectPath>;
@@ -156,6 +159,14 @@ pub fn is_unknown_method(e: &zbus::Error) -> bool {
     match e {
         zbus::Error::FDO(f) => matches!(**f, zbus::fdo::Error::UnknownMethod(_)),
         zbus::Error::MethodError(name, _, _) => name.as_str().ends_with(".UnknownMethod"),
+        _ => false,
+    }
+}
+
+/// True for `org.freedesktop.systemd1.NoSuchUnit`.
+pub fn is_no_such_unit(e: &zbus::Error) -> bool {
+    match e {
+        zbus::Error::MethodError(name, _, _) => name.as_str().ends_with(".NoSuchUnit"),
         _ => false,
     }
 }

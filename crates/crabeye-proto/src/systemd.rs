@@ -241,9 +241,15 @@ pub struct SystemdUnitInfo {
     pub main_pid: Option<u32>,
     /// `ActiveEnterTimestamp` in Unix ms (0 on the bus becomes `None`).
     pub active_enter_unix_ms: Option<i64>,
-    /// Set when Stop/Restart are refused for this unit; the text says why.
-    /// Advisory for the UI: the agent re-checks at dispatch time.
+    /// Set when Stop/Restart (or, for a power/run-state unit, every verb) are
+    /// refused for this unit by name; the text says why. Advisory for the UI:
+    /// the agent re-checks at dispatch time.
     pub protected_reason: Option<String>,
+    /// Verbs refused for this unit by name (protected stop/restart, and every
+    /// verb on a power/run-state unit). Advisory like `protected_reason`; a
+    /// row from an older agent decodes with an empty list.
+    #[serde(default)]
+    pub blocked_actions: Vec<SystemdUnitAction>,
 }
 
 /// Reachability of one scope's bus, reported in every unit snapshot.
@@ -301,11 +307,94 @@ impl SystemdUnitAction {
     }
 }
 
-/// Why `name` is protected, or `None`. `extra` is the agent's configured
-/// blocklist (full unit names or stems). Matching is case-insensitive and
-/// fails closed: stems, template bases and prefixes all count.
-pub fn unit_protection_reason(name: &UnitName, extra: &[String]) -> Option<String> {
-    let full = name.as_str().to_ascii_lowercase();
+/// Unit types the agent will ever start, stop, restart or reload. Everything
+/// else (`.target`, `.slice`, `.scope`, `.mount`, `.swap`, `.device`, `.path`,
+/// `.automount`) is refused for every verb: a slice stop cascades to every
+/// unit in it, a target start can isolate or power off the machine, a mount
+/// stop takes a filesystem away. Fail closed: a type not listed is refused.
+pub const ACTIONABLE_UNIT_TYPES: &[&str] = &[".service", ".socket", ".timer"];
+
+/// Unit stems (any type) that change the machine's power or run state when
+/// started (and that no stop/restart should ever touch): `poweroff.target`,
+/// `rescue.service`, `exit.target` (a user manager's poweroff), `umount.target`
+/// (unmounts everything), ... Refused for EVERY verb, and refused when a unit
+/// would pull one in (`Requires=`, `Wants=`, `OnFailure=`, ...). Compared
+/// case-insensitively to the stem and the template base.
+pub const POWER_STATE_UNIT_STEMS: &[&str] = &[
+    "poweroff",
+    "reboot",
+    "halt",
+    "kexec",
+    "shutdown",
+    "soft-reboot",
+    "exit",
+    "final",
+    "umount",
+    "rescue",
+    "emergency",
+    "ctrl-alt-del",
+    "sleep",
+    "suspend",
+    "hibernate",
+    "hybrid-sleep",
+    "suspend-then-hibernate",
+    "system-update",
+    "initrd-switch-root",
+];
+
+/// Unit name prefixes refused for EVERY verb, like [`POWER_STATE_UNIT_STEMS`]:
+/// the services behind the power targets (`systemd-poweroff.service`,
+/// `systemd-reboot.service`, `systemd-suspend-then-hibernate.service`,
+/// `systemd-exit.service`, ...) and the initrd units. Case-insensitive.
+pub const POWER_STATE_UNIT_PREFIXES: &[&str] = &[
+    "systemd-poweroff",
+    "systemd-reboot",
+    "systemd-halt",
+    "systemd-kexec",
+    "systemd-suspend",
+    "systemd-hibernate",
+    "systemd-hybrid-sleep",
+    "systemd-soft-reboot",
+    "systemd-exit",
+    "systemd-sleep",
+    "initrd-",
+];
+
+/// `(stem, template base)` of a raw unit name, lowercase. Works on names from
+/// the bus that may not pass [`UnitName::parse`] (escaped `\x2d` names).
+fn raw_stem_and_base(name: &str) -> (String, String) {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower
+        .rsplit_once('.')
+        .map_or(lower.as_str(), |(stem, _)| stem)
+        .to_string();
+    let base = stem
+        .split_once('@')
+        .map_or(stem.as_str(), |(base, _)| base)
+        .to_string();
+    (stem, base)
+}
+
+/// True when `name` (raw, from a request or the bus) ends in one of
+/// [`ACTIONABLE_UNIT_TYPES`] after a non-empty stem. Case-sensitive like
+/// systemd: `nginx.SERVICE` is not a service.
+pub fn is_actionable_unit_type(name: &str) -> bool {
+    // Red: not enforced yet.
+    let _ = name;
+    true
+}
+
+/// Why `name` (raw) changes the machine's power or run state, or `None`.
+pub fn power_state_reason(name: &str) -> Option<String> {
+    // Red: not enforced yet.
+    let _ = (name, raw_stem_and_base(name));
+    None
+}
+
+/// [`unit_protection_reason`] on a raw name (an alias or dependency read from
+/// the bus, which may not pass [`UnitName::parse`]).
+pub fn name_protection_reason(name: &str, extra: &[String]) -> Option<String> {
+    let full = name.to_ascii_lowercase();
     if let Some(prefix) = PROTECTED_UNIT_PREFIXES
         .iter()
         .find(|p| full.starts_with(*p))
@@ -319,8 +408,7 @@ pub fn unit_protection_reason(name: &UnitName, extra: &[String]) -> Option<Strin
             "protected unit: names starting with '{prefix}' {owner}"
         ));
     }
-    let stem = name.stem().to_ascii_lowercase();
-    let base = name.template_base().to_ascii_lowercase();
+    let (stem, base) = raw_stem_and_base(name);
     if let Some(s) = PROTECTED_UNIT_STEMS
         .iter()
         .find(|s| stem == **s || base == **s)
@@ -336,22 +424,75 @@ pub fn unit_protection_reason(name: &UnitName, extra: &[String]) -> Option<Strin
         .map(|e| format!("protected unit: '{e}' is in this agent's extra_protected_units"))
 }
 
+/// Why `name` is protected, or `None`. `extra` is the agent's configured
+/// blocklist (full unit names or stems). Matching is case-insensitive and
+/// fails closed: stems, template bases and prefixes all count.
+pub fn unit_protection_reason(name: &UnitName, extra: &[String]) -> Option<String> {
+    name_protection_reason(name.as_str(), extra)
+}
+
 /// True when `name` is protected by the built-in list.
 pub fn is_protected_unit(name: &UnitName) -> bool {
     unit_protection_reason(name, &[]).is_some()
 }
 
-/// The guardrail verdict for one unit action: `Some(reason)` means refuse.
+/// The name-only verdict for `action` on a raw unit name (the request, or an
+/// `Id`/alias the bus resolved it to): `Some(reason)` means refuse.
+///
+/// 1. Only [`ACTIONABLE_UNIT_TYPES`] are acted on, for every verb.
+/// 2. Power/run-state units are refused for every verb.
+/// 3. Protected units are refused for Stop and Restart (Start and Reload of
+///    `sshd` stay allowed: bringing it back is the point).
+///
+/// This is the first layer. The agent then resolves the unit on the bus and
+/// checks its `Id`, every alias in `Names` and what the job would pull in or
+/// take down (see `crabeye-agent` `systemd::guard`).
+pub fn name_action_refusal(
+    name: &str,
+    action: SystemdUnitAction,
+    extra: &[String],
+) -> Option<String> {
+    let verb = action.as_str();
+    if !is_actionable_unit_type(name) {
+        return Some(format!(
+            "{verb} refused for {name}: only .service, .socket and .timer units can be acted on \
+             (a slice, target, scope or mount can take down or switch many units at once)"
+        ));
+    }
+    if let Some(reason) = power_state_reason(name) {
+        return Some(format!("{verb} refused for {name}: {reason}"));
+    }
+    if action.is_disruptive() {
+        if let Some(reason) = name_protection_reason(name, extra) {
+            return Some(format!("{verb} refused for {name}: {reason}"));
+        }
+    }
+    None
+}
+
+/// The guardrail verdict for one unit action by name: `Some(reason)` means refuse.
 pub fn unit_action_refusal(
     name: &UnitName,
     action: SystemdUnitAction,
     extra: &[String],
 ) -> Option<String> {
-    if !action.is_disruptive() {
-        return None;
-    }
-    unit_protection_reason(name, extra)
-        .map(|reason| format!("{} refused for {name}: {reason}", action.as_str()))
+    name_action_refusal(name.as_str(), action, extra)
+}
+
+/// Every verb, in UI order.
+pub const ALL_UNIT_ACTIONS: [SystemdUnitAction; 4] = [
+    SystemdUnitAction::Start,
+    SystemdUnitAction::Stop,
+    SystemdUnitAction::Restart,
+    SystemdUnitAction::Reload,
+];
+
+/// The verbs [`unit_action_refusal`] refuses for `name` (advisory for the UI
+/// in [`SystemdUnitInfo::blocked_actions`]; the agent re-checks at dispatch).
+pub fn blocked_unit_actions(name: &UnitName, extra: &[String]) -> Vec<SystemdUnitAction> {
+    // Red: not computed yet.
+    let _ = (name, extra);
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -589,6 +730,133 @@ mod tests {
         }
     }
 
+    // ---- Hardening (round 1, G2-B1) ----------------------------------------
+
+    const VERBS: [SystemdUnitAction; 4] = ALL_UNIT_ACTIONS;
+
+    #[test]
+    fn only_services_sockets_and_timers_are_actionable() {
+        for name in [
+            "system.slice",
+            "user.slice",
+            "user-1000.slice",
+            "machine.slice",
+            "poweroff.target",
+            "reboot.target",
+            "halt.target",
+            "shutdown.target",
+            "multi-user.target",
+            "graphical.target",
+            "network.target",
+            "home.mount",
+            "boot-efi.automount",
+            "init.scope",
+            "session-3.scope",
+            "dev-sda1.device",
+            "swapfile.swap",
+            "cups.path",
+        ] {
+            for a in VERBS {
+                let r = unit_action_refusal(&unit(name), a, &[])
+                    .unwrap_or_else(|| panic!("{} of {name} must be refused", a.as_str()));
+                assert!(r.contains("only .service, .socket and .timer"), "{r}");
+            }
+            assert_eq!(blocked_unit_actions(&unit(name), &[]), VERBS.to_vec(), "{name}");
+        }
+        for name in ["nginx.service", "docker.socket", "backup.timer"] {
+            assert!(is_actionable_unit_type(name), "{name}");
+        }
+        // Raw names from the bus: the suffix is case-sensitive, like systemd.
+        assert!(!is_actionable_unit_type("nginx.SERVICE"));
+        assert!(!is_actionable_unit_type(".service"));
+        assert!(!is_actionable_unit_type("nginx"));
+    }
+
+    #[test]
+    fn power_and_run_state_units_are_refused_for_every_verb() {
+        for name in [
+            "systemd-poweroff.service",
+            "systemd-reboot.service",
+            "systemd-halt.service",
+            "systemd-kexec.service",
+            "systemd-suspend.service",
+            "systemd-hibernate.service",
+            "systemd-hybrid-sleep.service",
+            "systemd-suspend-then-hibernate.service",
+            "systemd-soft-reboot.service",
+            "systemd-exit.service",
+            "Systemd-Reboot.service",
+            "rescue.service",
+            "emergency.service",
+            "initrd-switch-root.service",
+            "initrd-cleanup.service",
+            "reboot.socket",
+            "poweroff@now.service",
+        ] {
+            for a in VERBS {
+                let r = unit_action_refusal(&unit(name), a, &[])
+                    .unwrap_or_else(|| panic!("{} of {name} must be refused", a.as_str()));
+                assert!(r.contains("power/run-state"), "{name}: {r}");
+            }
+            assert!(power_state_reason(name).is_some(), "{name}");
+        }
+        // Lookalikes that are ordinary units.
+        for name in [
+            "rebooter.service",
+            "exit-node.service",
+            "sleepy.service",
+            "halter.timer",
+            "my-shutdown-hook.service",
+            "nginx.service",
+        ] {
+            assert!(power_state_reason(name).is_none(), "{name}");
+            assert!(unit_action_refusal(&unit(name), SystemdUnitAction::Start, &[]).is_none());
+        }
+        // Power targets by name too (they are also not actionable types).
+        for name in ["poweroff.target", "exit.target", "umount.target", "kexec.target"] {
+            assert!(power_state_reason(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn raw_bus_names_are_checked_like_unit_names() {
+        // Aliases and dependencies read from the bus may not pass UnitName.
+        let alias = "systemd-fsck@dev-disk-by\\x2duuid-1.service";
+        assert!(name_protection_reason(alias, &[]).is_some());
+        assert!(name_action_refusal(alias, SystemdUnitAction::Stop, &[]).is_some());
+        assert!(name_protection_reason("SSHD.service", &[]).is_some());
+        assert!(name_protection_reason("sshd@x.socket", &[]).is_some());
+        assert!(name_protection_reason("dbus-org.freedesktop.resolve1.service", &[]).is_none());
+        let extra = vec!["orca".to_string()];
+        assert!(name_protection_reason("orca@2.service", &extra).is_some());
+        assert_eq!(
+            name_action_refusal("nginx.service", SystemdUnitAction::Restart, &[]),
+            None
+        );
+    }
+
+    #[test]
+    fn blocked_actions_per_unit() {
+        use SystemdUnitAction::*;
+        assert_eq!(blocked_unit_actions(&unit("sshd.service"), &[]), vec![Stop, Restart]);
+        assert_eq!(blocked_unit_actions(&unit("nginx.service"), &[]), vec![]);
+        assert_eq!(
+            blocked_unit_actions(&unit("systemd-reboot.service"), &[]),
+            vec![Start, Stop, Restart, Reload]
+        );
+        assert_eq!(
+            blocked_unit_actions(&unit("orca.service"), &["orca.service".to_string()]),
+            vec![Stop, Restart]
+        );
+        // Older agents send no list: it decodes empty.
+        let row = r#"{"scope":{"kind":"System"},"name":"a.service","description":"",
+            "load_state":"loaded","active_state":"active","sub_state":"running",
+            "unit_file_state":null,"main_pid":null,"active_enter_unix_ms":null,
+            "protected_reason":null}"#;
+        let info: SystemdUnitInfo = serde_json::from_str(row).expect("old row");
+        assert!(info.blocked_actions.is_empty());
+    }
+
     #[test]
     fn action_labels_and_disruption() {
         assert_eq!(SystemdUnitAction::Start.as_str(), "start");
@@ -655,6 +923,7 @@ mod tests {
                 main_pid: Some(4242),
                 active_enter_unix_ms: Some(1_766_620_800_000),
                 protected_reason: None,
+                blocked_actions: vec![],
             }],
             skipped_invalid_names: 3,
             truncated: 0,

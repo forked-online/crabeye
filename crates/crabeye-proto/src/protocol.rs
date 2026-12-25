@@ -3,11 +3,16 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use std::net::IpAddr;
+
 use crate::capabilities::NodeCapabilities;
 use crate::docker::{
     ContainerId, ContainerStats, DockerContainerAction, DockerSnapshot, DockerStackRestart,
 };
+use crate::fail2ban::{JailName, WhitelistScope};
+use crate::firewall::{ChangeId, FirewallChange, FirewallChangeResolution, PendingFirewallChange};
 use crate::process::{ProcessInfo, SocketVisibility};
+use crate::security::{Cidr, ProtectedIps, SecuritySnapshot};
 use crate::streams::{LogBatch, StreamTopic};
 use crate::systemd::{SystemdUnitAction, SystemdUnitsSnapshot, UnitRef};
 use crate::vitals::{HostInfo, HostVitals};
@@ -46,6 +51,23 @@ pub enum ActionRequest {
     },
     /// Restart a Compose stack's non-protected containers, one at a time.
     DockerStackRestart(DockerStackRestart),
+    /// Phase 3: lift one Fail2ban ban (`fail2ban-client set <jail> unbanip <ip>`).
+    UnbanIp { jail: JailName, ip: IpAddr },
+    /// Phase 3: ban one address in a jail. Refused for loopback, the tailnet,
+    /// the hub and the operators (hub, agent and helper all check).
+    BanIp { jail: JailName, ip: IpAddr },
+    /// Phase 3: add a block to the managed whitelist file and apply it live.
+    AddWhitelist { scope: WhitelistScope, cidr: Cidr },
+    /// Phase 3: remove a block from the managed whitelist file and live.
+    RemoveWhitelist { scope: WhitelistScope, cidr: Cidr },
+    /// Phase 3: apply a firewall edit under the 60 s dead-man's switch. The
+    /// agent answers `pending` with an `ActionReport::FirewallPending`; the
+    /// row is finalized by the later `FirewallResolved` frame.
+    FirewallChange { change: FirewallChange },
+    /// Phase 3: keep a pending firewall change ("Confirm connectivity").
+    ConfirmFirewallChange { change_id: ChangeId },
+    /// Phase 3: restore the snapshot of a pending change now ("Rollback now").
+    RollbackFirewallChange { change_id: ChangeId },
 }
 
 impl ActionRequest {
@@ -63,8 +85,31 @@ impl ActionRequest {
                 format!("DockerContainer({})", action.as_str())
             }
             ActionRequest::DockerStackRestart(_) => "DockerStackRestart".to_string(),
+            other => phase3_action_type(other),
         }
     }
+
+    /// Lowest agent protocol that can run this request; the hub audits an
+    /// action for an older agent as failed without dispatching it.
+    pub fn min_protocol(&self) -> u32 {
+        match self {
+            ActionRequest::SignalProcess { .. } => 1,
+            ActionRequest::SystemdUnit { .. }
+            | ActionRequest::DockerContainer { .. }
+            | ActionRequest::DockerStackRestart(_) => crate::MIN_PROTOCOL_PHASE2,
+            _ => crate::MIN_PROTOCOL_PHASE3,
+        }
+    }
+
+    /// Fail2ban and firewall actions (they carry `protected_ips` and run
+    /// through `crabeye-sec-helper`).
+    pub fn is_security(&self) -> bool {
+        self.min_protocol() >= crate::MIN_PROTOCOL_PHASE3
+    }
+}
+
+fn phase3_action_type(request: &ActionRequest) -> String {
+    todo!("phase3_action_type")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -75,6 +120,10 @@ pub enum ActionStatus {
     Succeeded,
     Denied,
     Failed,
+    /// Phase 3: a firewall change whose snapshot was restored (no confirmation
+    /// in time, "Rollback now", hub lost, agent restart).
+    #[serde(rename = "rolled_back")]
+    RolledBack,
 }
 
 impl ActionStatus {
@@ -84,6 +133,7 @@ impl ActionStatus {
             ActionStatus::Succeeded => "succeeded",
             ActionStatus::Denied => "denied",
             ActionStatus::Failed => "failed",
+            ActionStatus::RolledBack => "rolled_back",
         }
     }
 
@@ -93,6 +143,7 @@ impl ActionStatus {
             "succeeded" => Some(ActionStatus::Succeeded),
             "denied" => Some(ActionStatus::Denied),
             "failed" => Some(ActionStatus::Failed),
+            "rolled_back" => Some(ActionStatus::RolledBack),
             _ => None,
         }
     }
@@ -189,6 +240,11 @@ impl StackRestartReport {
 #[ts(export)]
 pub enum ActionReport {
     StackRestart(StackRestartReport),
+    /// Phase 3: the change is applied and waits for confirmation (the agent's
+    /// `pending` verdict for a `FirewallChange`, kept on the audit row).
+    FirewallPending(PendingFirewallChange),
+    /// Phase 3: how a firewall change ended (on the change's row).
+    FirewallResolution(FirewallChangeResolution),
 }
 
 /// Agent's verdict on one `ExecuteAction`.
@@ -264,6 +320,15 @@ pub enum AgentMessage {
         topic: StreamTopic,
         message: String,
     },
+    /// Phase 3, topic `Security` (boxed: it is by far the largest frame).
+    SecuritySnapshot(Box<SecuritySnapshot>),
+    /// Phase 3: a firewall change is pending; sent when applied, every
+    /// [`crate::FIREWALL_PENDING_RESYNC_MS`] while pending and after a reconnect
+    /// (not topic-gated: every UI shows the countdown).
+    FirewallPending(PendingFirewallChange),
+    /// Phase 3: a pending change ended. Re-sent after every reconnect until the
+    /// hub answers `FirewallResolvedAck`.
+    FirewallResolved(FirewallChangeResolution),
 }
 
 /// Hub -> Agent frames.
@@ -283,6 +348,15 @@ pub enum HubMessage {
         action_id: String,
         request: ActionRequest,
     },
+    /// Phase 3: a Fail2ban or firewall action ([`ActionRequest::is_security`]),
+    /// with the hub's and the operators' addresses for the ban/deny guards.
+    /// Sent only to agents with `protocol_version >=` [`crate::MIN_PROTOCOL_PHASE3`];
+    /// security actions never travel in `ExecuteAction`.
+    ExecuteSecurityAction {
+        action_id: String,
+        request: ActionRequest,
+        protected_ips: ProtectedIps,
+    },
     /// Start (first UI subscriber) or stop (last one left) one on-demand topic.
     /// Sent only to agents whose `Hello` had `protocol_version >=`
     /// [`crate::MIN_PROTOCOL_PHASE2`], so a Phase 1 agent never receives it.
@@ -290,6 +364,9 @@ pub enum HubMessage {
         topic: StreamTopic,
         enabled: bool,
     },
+    /// Phase 3: the hub stored a `FirewallResolved`; the agent forgets it.
+    /// Sent only to agents with `protocol_version >=` [`crate::MIN_PROTOCOL_PHASE3`].
+    FirewallResolvedAck { change_id: ChangeId },
 }
 
 /// Fleet row (REST `GET /api/nodes` and UI live push).
@@ -358,6 +435,22 @@ pub enum UiServerMessage {
     /// a UI socket hears from a live hub at least every tick (2 s); the UI
     /// marks the hub "not responding" after 8 s without any frame.
     Heartbeat { ts_unix_ms: i64 },
+    /// Phase 3, topic `Security`.
+    SecuritySnapshot {
+        node_id: String,
+        snapshot: SecuritySnapshot,
+    },
+    /// Phase 3: countdown for a pending firewall change (to every UI socket;
+    /// the hub rewrites `remaining_ms` when it replays a cached one).
+    FirewallPending {
+        node_id: String,
+        pending: PendingFirewallChange,
+    },
+    /// Phase 3: a pending firewall change ended (the countdown bar closes).
+    FirewallResolved {
+        node_id: String,
+        resolution: FirewallChangeResolution,
+    },
 }
 
 /// How long a `/ws/ui` ticket stays valid.

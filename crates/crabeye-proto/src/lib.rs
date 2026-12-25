@@ -5,11 +5,19 @@
 
 pub mod capabilities;
 pub mod docker;
+pub mod exposure;
+pub mod fail2ban;
+pub mod firewall;
 pub mod process;
 pub mod protocol;
+pub mod sec_helper;
+pub mod security;
 pub mod streams;
 pub mod systemd;
 pub mod vitals;
+
+#[cfg(test)]
+mod phase3_wire;
 
 pub use capabilities::{ModuleState, NodeCapabilities};
 pub use docker::{
@@ -43,6 +51,29 @@ pub use systemd::{
     MAX_UNITS_PER_SNAPSHOT, POWER_STATE_UNIT_PREFIXES, POWER_STATE_UNIT_STEMS,
     PROTECTED_UNIT_PREFIXES, PROTECTED_UNIT_STEMS, UNIT_NAME_MAX_LEN, UNIT_TYPE_SUFFIXES,
 };
+pub use exposure::{
+    classify_listener, effective_exposure, listeners, ExposureClass, ExposureEntry,
+    ExposureListener, ExposureSubject, DOCKER_PROXY_NAME, MAX_EXPOSURE_ENTRIES,
+};
+pub use fail2ban::{
+    whitelist_add_refusal, whitelist_remove_refusal, BanTimeSource, BannedIp, Fail2banJail,
+    Fail2banSnapshot, JailName, WhitelistEntry, WhitelistScope, FAIL2BAN_DB_PATH,
+    JAIL_NAME_MAX_LEN, MANAGED_WHITELIST_PATH, MAX_BANS_PER_JAIL, MAX_JAILS,
+    MAX_WHITELIST_ENTRIES, WHITELIST_MIN_PREFIX_V4, WHITELIST_MIN_PREFIX_V6,
+};
+pub use firewall::{
+    blocking_rule_refusal, firewall_change_refusal, ChangeId, FirewallBackend, FirewallChain,
+    FirewallChange, FirewallChangeOutcome, FirewallChangeResolution, FirewallPolicy,
+    FirewallRule, FirewallRuleSpec, FirewallStatus, InterfaceName, IpFamily,
+    PendingFirewallChange, PortRange, RuleAction, RuleProto, SshPortSource, DEFAULT_SSH_PORT,
+    FIREWALL_CONFIRM_TIMEOUT_MS, FIREWALL_PENDING_RESYNC_MS, LOOPBACK_INTERFACE,
+    NFT_MANAGED_FAMILY, NFT_MANAGED_TABLE, TAILSCALE_INTERFACE, UFW_MANAGED_COMMENT_PREFIX,
+};
+pub use security::{
+    canonical_ip, cidr_protection_reason, ip_protection_reason, is_private_ip, is_tailnet_ip,
+    Cidr, ProtectedIps, SecuritySnapshot, ValueError, MAX_PROTECTED_IPS, PRIVATE_RANGES,
+    PROTECTED_RANGES, SECURITY_SNAPSHOT_INTERVAL_MS, TAILNET_RANGES,
+};
 pub use vitals::{HostInfo, HostVitals, VitalsSample};
 
 /// Hard cap on inbound/outbound WebSocket frame size (4 MiB).
@@ -51,12 +82,19 @@ pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Protocol version advertised during Agent <-> Hub handshake.
 /// 1: Phase 1 (vitals, processes, `SignalProcess`).
 /// 2: Phase 2 (`SetStream` topics, unit/container/stack actions).
+/// 3: Phase 3 (Fail2ban/firewall actions with `protected_ips`, the `Security`
+///    topic, `FirewallPending`/`FirewallResolved`/`FirewallResolvedAck`).
 pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Lowest agent `protocol_version` the hub may send `SetStream` or a Phase 2
 /// `ExecuteAction` to. An older agent cannot decode them and would drop the
 /// session, so the hub audits such an action as failed without dispatching it.
 pub const MIN_PROTOCOL_PHASE2: u32 = 2;
+
+/// Lowest agent `protocol_version` the hub may send a Phase 3 action, the
+/// `Security` topic or `FirewallResolvedAck` to (see [`ActionRequest::min_protocol`]
+/// and [`StreamTopic::min_protocol`]).
+pub const MIN_PROTOCOL_PHASE3: u32 = 3;
 
 #[cfg(test)]
 mod tests {
@@ -65,12 +103,13 @@ mod tests {
     #[test]
     fn frame_cap_is_four_mib() {
         assert_eq!(MAX_WS_FRAME_BYTES, 4_194_304);
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
     }
 
     #[test]
-    fn this_build_speaks_phase2() {
+    fn this_build_speaks_phase3() {
         assert_eq!(MIN_PROTOCOL_PHASE2, 2);
-        assert_eq!(PROTOCOL_VERSION, MIN_PROTOCOL_PHASE2);
+        assert_eq!(MIN_PROTOCOL_PHASE3, 3);
+        assert_eq!(PROTOCOL_VERSION, MIN_PROTOCOL_PHASE3);
     }
 }

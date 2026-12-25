@@ -10,7 +10,6 @@ use axum::Json;
 
 use crabeye_proto::{
     ActionReport, ActionRequest, ActionStatus, ActionSubmission, AuditEntry, UiServerMessage,
-    MIN_PROTOCOL_PHASE2,
 };
 
 use super::{AppState, UiActor};
@@ -104,12 +103,10 @@ pub async fn submit_action(
     };
     st.broker.publish(UiServerMessage::Audit(pending.clone()));
 
-    let phase2 = !matches!(request, ActionRequest::SignalProcess { .. });
-    let too_old = phase2
-        && st
-            .broker
-            .agent_protocol(&node_id)
-            .is_some_and(|v| v < MIN_PROTOCOL_PHASE2);
+    let too_old = st
+        .broker
+        .agent_protocol(&node_id)
+        .is_some_and(|v| v < request.min_protocol());
     let timeout = match &request {
         ActionRequest::DockerStackRestart(r) => super::stack_action_timeout(
             &st.opts,

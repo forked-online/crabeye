@@ -2,9 +2,12 @@
 import type { AuditEntry } from "./AuditEntry";
 import type { ContainerStats } from "./ContainerStats";
 import type { DockerSnapshot } from "./DockerSnapshot";
+import type { FirewallChangeResolution } from "./FirewallChangeResolution";
 import type { LogBatch } from "./LogBatch";
 import type { NodeSummary } from "./NodeSummary";
+import type { PendingFirewallChange } from "./PendingFirewallChange";
 import type { ProcessInfo } from "./ProcessInfo";
+import type { SecuritySnapshot } from "./SecuritySnapshot";
 import type { SocketVisibility } from "./SocketVisibility";
 import type { StreamTopic } from "./StreamTopic";
 import type { SystemdUnitsSnapshot } from "./SystemdUnitsSnapshot";
@@ -12,4 +15,4 @@ import type { SystemdUnitsSnapshot } from "./SystemdUnitsSnapshot";
 /**
  * Hub -> UI frames on `/ws/ui`.
  */
-export type UiServerMessage = { "type": "Fleet", "data": { nodes: Array<NodeSummary>, } } | { "type": "ProcessSnapshot", "data": { node_id: string, ts_unix_ms: number, socket_visibility: SocketVisibility, processes: Array<ProcessInfo>, } } | { "type": "Audit", "data": AuditEntry } | { "type": "SystemdUnits", "data": { node_id: string, snapshot: SystemdUnitsSnapshot, } } | { "type": "DockerSnapshot", "data": { node_id: string, snapshot: DockerSnapshot, } } | { "type": "LogBatch", "data": { node_id: string, batch: LogBatch, } } | { "type": "ContainerStats", "data": { node_id: string, stats: ContainerStats, } } | { "type": "StreamError", "data": { node_id: string, topic: StreamTopic, message: string, } } | { "type": "Heartbeat", "data": { ts_unix_ms: number, } };
+export type UiServerMessage = { "type": "Fleet", "data": { nodes: Array<NodeSummary>, } } | { "type": "ProcessSnapshot", "data": { node_id: string, ts_unix_ms: number, socket_visibility: SocketVisibility, processes: Array<ProcessInfo>, } } | { "type": "Audit", "data": AuditEntry } | { "type": "SystemdUnits", "data": { node_id: string, snapshot: SystemdUnitsSnapshot, } } | { "type": "DockerSnapshot", "data": { node_id: string, snapshot: DockerSnapshot, } } | { "type": "LogBatch", "data": { node_id: string, batch: LogBatch, } } | { "type": "ContainerStats", "data": { node_id: string, stats: ContainerStats, } } | { "type": "StreamError", "data": { node_id: string, topic: StreamTopic, message: string, } } | { "type": "Heartbeat", "data": { ts_unix_ms: number, } } | { "type": "SecuritySnapshot", "data": { node_id: string, snapshot: SecuritySnapshot, } } | { "type": "FirewallPending", "data": { node_id: string, pending: PendingFirewallChange, } } | { "type": "FirewallResolved", "data": { node_id: string, resolution: FirewallChangeResolution, } };

@@ -1033,6 +1033,7 @@ async fn full_stack_units_containers_stacks_and_logs() {
             assert_eq!(r.restarted.len(), 1);
             assert_eq!(r.skipped_protected[0].name, "demo-guard-1");
         }
+        Some(other) => panic!("not a stack report: {other:?}"),
         None => panic!("no report: {stack:?}"),
     }
 

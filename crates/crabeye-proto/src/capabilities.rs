@@ -35,6 +35,13 @@ pub struct NodeCapabilities {
     pub fail2ban: ModuleState,
     pub firewall: ModuleState,
     pub storage: ModuleState,
+    /// Phase 3: `crabeye-sec-helper` (Available: runs as root via sudo;
+    /// Restricted: no sudo rights or unprivileged; Unavailable: not installed).
+    /// `None` (absent on the wire) reads as Unavailable, so Phase 1/2 rows
+    /// and frames keep their shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sec_helper: Option<ModuleState>,
 }
 
 impl NodeCapabilities {
@@ -48,6 +55,7 @@ impl NodeCapabilities {
             fail2ban: ModuleState::Unavailable,
             firewall: ModuleState::Unavailable,
             storage: ModuleState::Unavailable,
+            sec_helper: None,
         }
     }
 
@@ -65,6 +73,16 @@ impl NodeCapabilities {
             docker,
             ..Self::phase1(processes)
         }
+    }
+
+    /// Phase 3 capability set: Phase 2 plus Fail2ban, the firewall and the helper.
+    pub fn phase3(phase2: NodeCapabilities, sec_helper: ModuleState, fail2ban: ModuleState, firewall: ModuleState) -> Self {
+        todo!("phase3")
+    }
+
+    /// The helper's state (`None` reads as Unavailable).
+    pub fn sec_helper_state(&self) -> ModuleState {
+        self.sec_helper.unwrap_or_default()
     }
 }
 
@@ -121,5 +139,39 @@ mod tests {
             text,
             r#"{"processes":"Available","systemd_system":"Unavailable","systemd_user":"Unavailable","docker":"Unavailable","fail2ban":"Unavailable","firewall":"Unavailable","storage":"Unavailable"}"#
         );
+    }
+
+    #[test]
+    fn phase3_adds_security_states() {
+        let p2 = NodeCapabilities::phase2(
+            ModuleState::Available,
+            ModuleState::Available,
+            ModuleState::Unavailable,
+            ModuleState::Restricted,
+        );
+        let caps = NodeCapabilities::phase3(
+            p2,
+            ModuleState::Restricted,
+            ModuleState::Restricted,
+            ModuleState::Unavailable,
+        );
+        assert_eq!(caps.docker, ModuleState::Restricted);
+        assert_eq!(caps.sec_helper_state(), ModuleState::Restricted);
+        assert_eq!(caps.fail2ban, ModuleState::Restricted);
+        assert_eq!(caps.firewall, ModuleState::Unavailable);
+        assert_eq!(caps.storage, ModuleState::Unavailable);
+        let text = serde_json::to_string(&caps).expect("encode");
+        assert!(text.ends_with(r#""storage":"Unavailable","sec_helper":"Restricted"}"#), "{text}");
+        let back: NodeCapabilities = serde_json::from_str(&text).expect("decode");
+        assert_eq!(back, caps);
+    }
+
+    #[test]
+    fn missing_sec_helper_reads_unavailable() {
+        assert_eq!(NodeCapabilities::phase1(ModuleState::Available).sec_helper_state(), ModuleState::Unavailable);
+        let old = r#"{"processes":"Available","systemd_system":"Available","systemd_user":"Unavailable","docker":"Available","fail2ban":"Unavailable","firewall":"Unavailable","storage":"Unavailable"}"#;
+        let caps: NodeCapabilities = serde_json::from_str(old).expect("decode");
+        assert_eq!(caps.sec_helper, None);
+        assert_eq!(serde_json::to_string(&caps).expect("encode"), old);
     }
 }

@@ -14,6 +14,7 @@ use crabeye_proto::{
     LogLine, LogSource, ProcessInfo, SocketVisibility, StreamTopic, SystemdUnitsSnapshot,
     UiServerMessage, LOG_INITIAL_TAIL_LINES, MIN_PROTOCOL_PHASE2, PROTOCOL_VERSION,
 };
+use crabeye_proto::ProtectedIps;
 
 /// Lines kept per active log topic for a UI that subscribes late.
 pub const LOG_REPLAY_LINES: usize = LOG_INITIAL_TAIL_LINES;
@@ -89,14 +90,16 @@ impl Inner {
             StreamTopic::Logs { source } => {
                 self.log_replay.remove(&(node_id.to_string(), source.clone()));
             }
-            StreamTopic::ContainerStats { .. } => {}
+            // The Security snapshot cache arrives with the hub wiring milestone.
+            StreamTopic::ContainerStats { .. } | StreamTopic::Security => {}
         }
     }
 
-    /// Phase 2 frames go only to agents that speak protocol 2.
+    /// A topic goes only to agents that speak its protocol (Phase 2 topics
+    /// to protocol >= 2, `Security` to protocol >= 3).
     fn send_topic(&self, node_id: &str, topic: &StreamTopic, enabled: bool) {
         if let Some(agent) = self.agents.get(node_id) {
-            if agent.protocol_version >= MIN_PROTOCOL_PHASE2 {
+            if agent.protocol_version >= topic.min_protocol() {
                 let _ = agent.tx.send(HubMessage::SetStream {
                     topic: topic.clone(),
                     enabled,
@@ -157,7 +160,9 @@ impl Broker {
             let mut topics: Vec<StreamTopic> = inner
                 .topic_subs
                 .iter()
-                .filter(|((n, _), c)| n == node_id && **c > 0)
+                .filter(|((n, t), c)| {
+                    n == node_id && **c > 0 && protocol_version >= t.min_protocol()
+                })
                 .map(|((_, t), _)| t.clone())
                 .collect();
             topics.sort_by_key(|t| serde_json::to_string(t).unwrap_or_default());
@@ -287,7 +292,7 @@ impl Broker {
                         notice: None,
                     },
                 }),
-            StreamTopic::ContainerStats { .. } => None,
+            StreamTopic::ContainerStats { .. } | StreamTopic::Security => None,
         }
     }
 
@@ -482,13 +487,21 @@ impl Broker {
         let agent = inner.agents.get(node_id).ok_or_else(not_connected)?;
         let conn_id = agent.conn_id;
         let (tx, rx) = oneshot::channel();
-        agent
-            .tx
-            .send(HubMessage::ExecuteAction {
+        // Security actions travel in their own frame (protocol >= 3). The hub
+        // wiring milestone fills in the hub and operator addresses.
+        let frame = if request.is_security() {
+            HubMessage::ExecuteSecurityAction {
                 action_id: action_id.to_string(),
                 request,
-            })
-            .map_err(|_| not_connected())?;
+                protected_ips: ProtectedIps::default(),
+            }
+        } else {
+            HubMessage::ExecuteAction {
+                action_id: action_id.to_string(),
+                request,
+            }
+        };
+        agent.tx.send(frame).map_err(|_| not_connected())?;
         inner.pending.insert(
             action_id.to_string(),
             Pending {

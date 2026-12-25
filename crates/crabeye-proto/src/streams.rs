@@ -48,6 +48,19 @@ pub enum StreamTopic {
     Docker,
     Logs { source: LogSource },
     ContainerStats { id: ContainerId },
+    /// Phase 3: Fail2ban, firewall and Effective Exposure (`SecuritySnapshot`).
+    Security,
+}
+
+impl StreamTopic {
+    /// Lowest agent protocol that understands this topic; the hub never sends
+    /// `SetStream` for it to an older agent.
+    pub fn min_protocol(&self) -> u32 {
+        match self {
+            StreamTopic::Security => crate::MIN_PROTOCOL_PHASE3,
+            _ => crate::MIN_PROTOCOL_PHASE2,
+        }
+    }
 }
 
 /// Which output a line came from.

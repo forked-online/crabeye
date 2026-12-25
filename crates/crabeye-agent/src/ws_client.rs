@@ -333,7 +333,10 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                             proc_tick = None;
                         }
                     }
-                    Ok(HubMessage::ExecuteAction { action_id, request }) => {
+                    // Phase 3 security actions run through the same runner; the
+                    // agent milestone adds their handler and uses protected_ips.
+                    Ok(HubMessage::ExecuteAction { action_id, request })
+                    | Ok(HubMessage::ExecuteSecurityAction { action_id, request, .. }) => {
                         let runner = rt.runner.clone();
                         let tx = out_tx.clone();
                         tokio::spawn(async move {
@@ -345,6 +348,9 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                         });
                     }
                     Ok(HubMessage::Welcome { .. }) => {}
+                    Ok(HubMessage::FirewallResolvedAck { change_id }) => {
+                        tracing::debug!(%change_id, "firewall resolution acknowledged");
+                    }
                     Ok(HubMessage::SetStream { topic, enabled }) => {
                         tracing::debug!(?topic, enabled, "stream topic");
                         topics.set(topic, enabled);

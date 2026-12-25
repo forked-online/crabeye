@@ -17,4 +17,11 @@ systemd_user: ModuleState,
 /**
  * `/var/run/docker.sock`.
  */
-docker: ModuleState, fail2ban: ModuleState, firewall: ModuleState, storage: ModuleState, };
+docker: ModuleState, fail2ban: ModuleState, firewall: ModuleState, storage: ModuleState, 
+/**
+ * Phase 3: `crabeye-sec-helper` (Available: runs as root via sudo;
+ * Restricted: no sudo rights or unprivileged; Unavailable: not installed).
+ * `None` (absent on the wire) reads as Unavailable, so Phase 1/2 rows
+ * and frames keep their shape.
+ */
+sec_helper?: ModuleState, };

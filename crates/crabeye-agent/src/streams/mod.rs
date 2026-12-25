@@ -290,6 +290,10 @@ impl TopicManager {
 
 async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, sink: SnapshotSink, topic: StreamTopic) {
     match topic.clone() {
+        // The agent milestone adds the Security snapshot producer.
+        StreamTopic::Security => {
+            stream_error(&lanes, topic, "the Security topic is not served by this agent yet");
+        }
         StreamTopic::SystemdUnits => {
             let Some(m) = ctx.systemd.clone() else {
                 stream_error(&lanes, topic, "systemd is not available on this agent");

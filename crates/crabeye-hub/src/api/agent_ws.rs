@@ -177,6 +177,13 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                     Ok(AgentMessage::StreamError { topic, message }) => {
                         st.broker.on_stream_error(&node.id, topic, message);
                     }
+                    // Phase 3 frames decode (protocol 3) but are routed by the
+                    // hub wiring milestone.
+                    Ok(AgentMessage::SecuritySnapshot(_))
+                    | Ok(AgentMessage::FirewallPending(_))
+                    | Ok(AgentMessage::FirewallResolved(_)) => {
+                        tracing::debug!(node = %node.name, "Phase 3 frame not routed yet");
+                    }
                     Err(e) => {
                         tracing::warn!(node = %node.name, "invalid agent frame: {e}");
                         break;

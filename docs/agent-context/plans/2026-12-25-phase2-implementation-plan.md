@@ -446,19 +446,19 @@ contract tests in this commit.
 | E20 | `NoSuchUnit` | A | failed | A done `polkit_access_denied_is_denied_and_no_such_unit_is_failed` |
 | E21 | job never finishes | A | failed "still running after 8 s" | A done (Q2) `tests/systemd.rs::a_job_that_never_finishes_is_failed_with_outcome_unknown` |
 | E22 | `UnitNew`/`UnitRemoved`/`PropertiesChanged` storm | A | ≤ 1 snapshot per 500 ms, final state correct | A done `tests/systemd.rs::change_storms_produce_at_most_one_snapshot_per_500ms` (paused time) + `change_signals_reach_the_change_stream` (real UnitNew) |
-| E23 | docker protected by name (`crabeye-*`, `/crabeye-hub`, `crabeye_hub_1`, case) | P,A | stop/restart denied | done `protected_by_name_prefix` |
-| E24 | docker protected by label `crabeye.protected=true`; `false/0/no/off` not; garbage value protected; `false` cannot unprotect `crabeye-*` | P,A | as stated | done `protected_by_label_and_fails_closed` |
+| E23 | docker protected by name (`crabeye-*`, `/crabeye-hub`, `crabeye_hub_1`, case) | P,A | stop/restart denied | P done `protected_by_name_prefix`; A done `tests/docker.rs::protected_containers_refuse_stop_and_restart_before_any_call` (zero Engine calls) |
+| E24 | docker protected by label `crabeye.protected=true`; `false/0/no/off` not; garbage value protected; `false` cannot unprotect `crabeye-*` | P,A | as stated | P done `protected_by_label_and_fails_closed`; A done `protected_containers_refuse_stop_and_restart_before_any_call`, `snapshot_maps_rows_ports_protection_and_stacks` (garbage label protected) |
 | E25 | container id not 64 lowercase hex, path injection `../../containers/create` | P,H | rejected at decode; hub 422 | done `container_id_accepts_full_lowercase_hex_only` |
-| E26 | container renamed between UI view and action | A | denied "container name changed" | A to do |
-| E27 | start on running (304) / stop on stopped (304) | A | succeeded "already ..." | A to do |
-| E28 | stack restart skips protected and reports which | P,A,H,U | `skipped_protected` lists them; status rule | P done `stack_report_status_rule`, `stack_report_summary_names_every_member`; rest to do |
-| E29 | stack where every member is protected | P,A | denied, nothing restarted | P done |
-| E30 | stack member restart fails mid-way | A | continues, `failed` lists it, status failed | A to do |
-| E31 | stack restart is sequential (no overlapping calls) | A | fake records strictly ordered start/finish | A to do |
-| E32 | unknown compose project / invalid project label | A,P | failed "no containers"; invalid label → no stack | P done `compose_project_names`; A to do |
-| E33 | docker socket missing / refused / EACCES | A | Unavailable / Unavailable / Restricted | A to do |
-| E34 | allowlist: no create/exec/rm/run reachable | P,A | no such verb decodes; fake fallback route never hit; source grep | P done `container_actions`, `requests_with_invalid_targets_do_not_decode` |
-| E35 | port exposure on bindings (0.0.0.0, ::, 127.0.0.1, ::1, 100.64/10, 192.168, garbage) | P | Public/Public/Loopback/Loopback/Tailscale/PrivateLan/Public | done `binding_exposure_reuses_phase1_classifier` |
+| E26 | container renamed between UI view and action | A | denied "container name changed" | A done `tests/docker.rs::a_renamed_container_is_refused` |
+| E27 | start on running (304) / stop on stopped (304) | A | succeeded "already ..." | A done `tests/docker.rs::start_stop_restart_and_not_modified` |
+| E28 | stack restart skips protected and reports which | P,A,H,U | `skipped_protected` lists them; status rule | P done `stack_report_status_rule`, `stack_report_summary_names_every_member`; A done `tests/docker.rs::stack_restart_skips_protected_members_and_reports_them`; H/U to do |
+| E29 | stack where every member is protected | P,A | denied, nothing restarted | P done; A done `tests/docker.rs::a_stack_of_only_protected_members_is_denied` |
+| E30 | stack member restart fails mid-way | A | continues, `failed` lists it, status failed | A done `tests/docker.rs::a_member_failing_mid_way_does_not_stop_the_rest` |
+| E31 | stack restart is sequential (no overlapping calls) | A | fake records strictly ordered start/finish | A done `tests/docker.rs::stack_restart_is_sequential` (60 ms per restart, strictly begin/end pairs) |
+| E32 | unknown compose project / invalid project label | A,P | failed "no containers"; invalid label → no stack | P done `compose_project_names`; A done `an_unknown_project_fails_with_no_containers`, invalid label in `snapshot_maps_rows_ports_protection_and_stacks` |
+| E33 | docker socket missing / refused / EACCES | A | Unavailable / Unavailable / Restricted | A done `tests/docker.rs::missing_and_refused_sockets_are_unavailable`, `eacces_on_the_docker_socket_is_restricted` (skips as root) |
+| E34 | allowlist: no create/exec/rm/run reachable | P,A | no such verb decodes; fake fallback route never hit; source grep | P done; A done `tests/docker.rs::only_allowlisted_docker_calls_exist_in_the_agent` (source scan) + every fake test asserts the fallback route was never hit |
+| E35 | port exposure on bindings (0.0.0.0, ::, 127.0.0.1, ::1, 100.64/10, 192.168, garbage) | P | Public/Public/Loopback/Loopback/Tailscale/PrivateLan/Public | done `binding_exposure_reuses_phase1_classifier`; A done `snapshot_maps_rows_ports_protection_and_stacks` (0.0.0.0, ::, 127.0.0.1, Tailscale, unpublished) |
 | E36 | log ring overflow | A | oldest dropped, `dropped_lines` exact, newest kept | A to do (`ring.rs`) |
 | E37 | ring byte cap with long lines | A | drops by bytes too | A to do |
 | E38 | line > 8 KiB, multibyte boundary | P | cut on char boundary, `truncated` | done `truncation_*` |

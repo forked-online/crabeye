@@ -396,6 +396,7 @@ dependencies = [
  "crabeye-proto",
  "futures-util",
  "nix",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "tokio",

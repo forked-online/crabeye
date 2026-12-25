@@ -5,7 +5,10 @@
 //!   owns `org.freedesktop.systemd1` and serves a small systemd Manager,
 //! - a Docker Engine API on a temp Unix socket,
 //! - a journalctl stand-in (`crabeye-sim-journalctl`) reading the journal
-//!   files this crate writes.
+//!   files this crate writes,
+//! - Phase 3: stateful `fail2ban-client` / `ufw` / `nft` / `sshd` stand-ins
+//!   (`crabeye-sim-sectool`) under a fake root, so the REAL
+//!   `crabeye-sec-helper` runs unprivileged against them (see [`security`]).
 //!
 //! Services and containers that "run" are real idle helper processes with
 //! recognisable names, so a MainPID or `State.Pid` deep-link lands on a real
@@ -17,6 +20,7 @@ pub mod helpers;
 pub mod journal;
 pub mod machine;
 pub mod runtime;
+pub mod security;
 pub mod timefmt;
 
 mod docker_server;

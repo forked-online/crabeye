@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createHubApi, REQUEST_TIMEOUT_MS, STACK_RESTART_TIMEOUT_MS } from "./client";
+import { CONTAINER_ACTION_TIMEOUT_MS, createHubApi, REQUEST_TIMEOUT_MS, STACK_RESTART_TIMEOUT_MS } from "./client";
 
 describe("createHubApi", () => {
   afterEach(() => {
@@ -173,5 +173,45 @@ describe("live connection (ws-ticket)", () => {
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(STACK_RESTART_TIMEOUT_MS);
     expect(((await outcome) as Error).message).toMatch(/no answer within 65 s/);
+  });
+
+  it("gives a single container action longer than the hub's 25 s container wait (Docker's 10 s grace)", async () => {
+    expect(CONTAINER_ACTION_TIMEOUT_MS).toBeGreaterThan(25_000);
+    expect(CONTAINER_ACTION_TIMEOUT_MS).toBeLessThan(STACK_RESTART_TIMEOUT_MS);
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => new Promise((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError"))))),
+    );
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    const outcome = api
+      .submitAction("n-1", { request: { kind: "DockerContainer", id: "a".repeat(64), name: "web", action: "stop" }, reason: "r" })
+      .then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+    let settled = false;
+    void outcome.then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(CONTAINER_ACTION_TIMEOUT_MS);
+    expect(((await outcome) as Error).message).toMatch(new RegExp(`no answer within ${CONTAINER_ACTION_TIMEOUT_MS / 1000} s`));
+  });
+
+  it("keeps the short timeout for unit actions", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => new Promise((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError"))))),
+    );
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    const outcome = api
+      .submitAction("n-1", { request: { kind: "SystemdUnit", unit: { scope: { kind: "System" }, name: "nginx.service" }, action: "restart" }, reason: "r" })
+      .then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 10);
+    expect(((await outcome) as Error).message).toMatch(/no answer within 15 s/);
   });
 });

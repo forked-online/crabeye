@@ -33,6 +33,8 @@ pub struct HubOptions {
     pub heartbeat_timeout: Duration,
     pub hello_timeout: Duration,
     pub action_timeout: Duration,
+    /// Single Docker container start/stop/restart.
+    pub action_timeout_container: Duration,
     /// Stack restarts run one container at a time (open question Q3).
     pub action_timeout_stack: Duration,
     pub ws_ticket_ttl: Duration,
@@ -51,6 +53,7 @@ impl Default for HubOptions {
             heartbeat_timeout: Duration::from_secs(30),
             hello_timeout: Duration::from_secs(10),
             action_timeout: Duration::from_secs(10),
+            action_timeout_container: Duration::from_secs(10),
             action_timeout_stack: Duration::from_secs(60),
             ws_ticket_ttl: Duration::from_millis(WS_TICKET_TTL_MS),
             ws_ticket_cap: 1024,

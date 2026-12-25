@@ -658,12 +658,13 @@ async fn invalid_targets_are_rejected_with_422_and_never_audited() {
 async fn a_stack_restart_report_is_persisted_and_stack_restarts_get_a_longer_wait() {
     let hub = start_hub_with(HubOptions {
         action_timeout: Duration::from_millis(300),
+        action_timeout_container: Duration::from_millis(300),
         action_timeout_stack: Duration::from_secs(5),
         ..HubOptions::default()
     })
     .await;
     let mut agent = fake_agent(&hub).await;
-    // A container action answered after 800 ms times out at 300 ms.
+    // A container action answered after 800 ms times out at its 300 ms wait.
     let slow = |request: ActionRequest| {
         let hub_url = hub.http("");
         let token = hub.ui_token.clone();
@@ -715,6 +716,78 @@ async fn a_stack_restart_report_is_persisted_and_stack_restarts_get_a_longer_wai
         reopened.audit_get(&action_id).expect("db").expect("row").report,
         Some(ActionReport::StackRestart(report))
     );
+}
+
+#[test]
+fn single_container_actions_wait_comfortably_above_dockers_stop_grace() {
+    // The agent asks Docker for STOP_GRACE_SECS before SIGKILL on stop/restart;
+    // the hub must outwait that grace (plus the inspect and the call itself),
+    // or a stop that needs the whole grace is audited "timed out" although it
+    // succeeds. Other single actions keep the 10 s wait; stacks keep 60 s.
+    let d = HubOptions::default();
+    let grace = Duration::from_secs(
+        u64::try_from(crabeye_agent::docker::engine::STOP_GRACE_SECS).expect("grace"),
+    );
+    assert!(d.action_timeout_container >= grace * 2, "{:?} vs grace {grace:?}", d.action_timeout_container);
+    assert_eq!(d.action_timeout, Duration::from_secs(10));
+    assert!(d.action_timeout_stack > d.action_timeout_container);
+}
+
+#[tokio::test]
+async fn a_single_container_action_gets_the_container_wait_and_other_actions_do_not() {
+    let hub = start_hub_with(HubOptions {
+        action_timeout: Duration::from_millis(300),
+        action_timeout_container: Duration::from_secs(5),
+        action_timeout_stack: Duration::from_secs(5),
+        ..HubOptions::default()
+    })
+    .await;
+    let mut agent = fake_agent(&hub).await;
+    let post = |request: ActionRequest| {
+        let hub_url = hub.http("");
+        let token = hub.ui_token.clone();
+        let node = hub.node_id.clone();
+        tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("{hub_url}/api/nodes/{node}/actions"))
+                .bearer_auth(token)
+                .json(&ActionSubmission { request, reason: "grace".into() })
+                .send()
+                .await
+                .expect("post")
+                .json::<AuditEntry>()
+                .await
+                .expect("json")
+        })
+    };
+    // A container stop that takes 800 ms (Docker's grace running out) is
+    // still waited for: its real verdict is audited.
+    let stop = post(ActionRequest::DockerContainer { id: cid(1), name: "web".into(), action: DockerContainerAction::Stop });
+    let Some(HubMessage::ExecuteAction { action_id, .. }) = recv(&mut agent, Duration::from_secs(5)).await else { panic!() };
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    send(&mut agent, &AgentMessage::ActionResult(ActionResult {
+        action_id,
+        status: ActionStatus::Succeeded,
+        message: "stopped web".into(),
+        finished_at_ms: 4,
+        report: None,
+    }))
+    .await;
+    let e = stop.await.expect("join");
+    assert_eq!(e.status, ActionStatus::Succeeded, "{e:?}");
+    assert_eq!(e.result_message.as_deref(), Some("stopped web"));
+
+    // A unit restart keeps the short single-action wait.
+    let unit_restart = post(ActionRequest::SystemdUnit {
+        unit: unit(UnitScope::System, "nginx.service"),
+        action: SystemdUnitAction::Restart,
+    });
+    let Some(HubMessage::ExecuteAction { .. }) = recv(&mut agent, Duration::from_secs(5)).await else { panic!() };
+    let started = Instant::now();
+    let e = unit_restart.await.expect("join");
+    assert_eq!(e.status, ActionStatus::Failed);
+    assert!(e.result_message.as_deref().unwrap_or("").contains("timed out"), "{e:?}");
+    assert!(started.elapsed() < Duration::from_secs(3), "unit actions keep the short wait");
 }
 
 // ---- carry-over 3: the async runtime never waits on SQLite (E57) ----------------

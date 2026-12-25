@@ -36,6 +36,9 @@ export const REQUEST_TIMEOUT_MS = 15_000;
  */
 export const STACK_RESTART_TIMEOUT_MS = 65_000;
 
+/** Single Docker container actions (see the hub's container wait). */
+export const CONTAINER_ACTION_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
+
 export class HubError extends Error {
   constructor(
     readonly status: number,

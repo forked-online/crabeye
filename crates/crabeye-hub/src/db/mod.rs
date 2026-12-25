@@ -98,16 +98,10 @@ impl Db {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self, DbError> {
+    fn init(mut conn: Connection) -> Result<Self, DbError> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        let start = usize::try_from(current).unwrap_or(usize::MAX);
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(start) {
-            conn.execute_batch(&format!("BEGIN;{sql}COMMIT;"))?;
-            let version = i64::try_from(i + 1).unwrap_or(i64::MAX);
-            conn.pragma_update(None, "user_version", version)?;
-        }
+        migrate(&mut conn, MIGRATIONS)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -131,6 +125,21 @@ impl Db {
             .conn()
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
+}
+
+/// Apply `migrations[user_version..]`, each in one transaction together with
+/// its `user_version` bump: a migration is either fully applied and counted,
+/// or (on any error, the transaction rolls back) not at all.
+pub fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<(), DbError> {
+    let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let start = usize::try_from(current).unwrap_or(usize::MAX);
+    // Red: the old two-step form (the version bump outside the transaction).
+    for (i, sql) in migrations.iter().enumerate().skip(start) {
+        conn.execute_batch(&format!("BEGIN;{sql}COMMIT;"))?;
+        let version = i64::try_from(i + 1).unwrap_or(i64::MAX);
+        conn.pragma_update(None, "user_version", version)?;
+    }
+    Ok(())
 }
 
 /// SHA-256 of a token. Plaintext tokens are never stored.

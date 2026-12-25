@@ -185,7 +185,8 @@ describe("App tab shell", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
     const outcome = await screen.findByTestId("modal-outcome");
     expect(within(outcome).getByTestId("stack-report")).toHaveTextContent("Skipped, protected (1)monitoring-node-exporter-1");
-    expect(api.submitAction).toHaveBeenCalledWith("n-1", { request: { kind: "DockerStackRestart", project: "monitoring" }, reason: "dashboards" });
+    // The wait scales with the members it restarts (protected ones are skipped).
+    expect(api.submitAction).toHaveBeenCalledWith("n-1", { request: { kind: "DockerStackRestart", project: "monitoring" }, reason: "dashboards" }, { stackMembers: 1 });
   });
 
   it("opens a log panel from a unit, which holds the log topic until Escape closes it", async () => {

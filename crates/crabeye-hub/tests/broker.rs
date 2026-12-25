@@ -144,6 +144,58 @@ async fn snapshots_fan_out_and_are_dropped_when_unwatched() {
 
 // ---- Phase 2 topics (E43, E45, E46, protocol gate) --------------------------
 
+#[tokio::test]
+async fn an_agent_going_away_fails_its_pending_actions_at_once() {
+    let b = Broker::new(2000);
+    let req = ActionRequest::SignalProcess {
+        pid: 10,
+        start_time_ticks: 20,
+        signal: Signal::SigTerm,
+    };
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let conn = b.register_agent("n1", tx);
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    b.register_agent("n2", tx2);
+    let w1 = b.dispatch("n1", "a1", req.clone()).expect("dispatch");
+    let w2 = b.dispatch("n2", "a2", req.clone()).expect("dispatch");
+    assert!(b.unregister_agent("n1", conn));
+    // The waiter learns now (Err = sender dropped), not after the action timeout.
+    let got = tokio::time::timeout(std::time::Duration::from_millis(200), w1).await;
+    assert!(matches!(got, Ok(Err(_))), "{got:?}");
+    // Another node's pending action is untouched.
+    assert!(b.on_action_result(ActionResult {
+        action_id: "a2".into(),
+        status: ActionStatus::Succeeded,
+        message: "ok".into(),
+        finished_at_ms: 1,
+        report: None,
+    }));
+    assert_eq!(w2.await.expect("result").status, ActionStatus::Succeeded);
+    // A stale connection id going away fails nothing of the live one.
+    let (tx3, _rx3) = mpsc::unbounded_channel();
+    let old = b.register_agent("n3", tx3);
+    let (tx4, _rx4) = mpsc::unbounded_channel();
+    b.register_agent("n3", tx4);
+    let w3 = b.dispatch("n3", "a3", req).expect("dispatch");
+    assert!(!b.unregister_agent("n3", old));
+    let still = tokio::time::timeout(std::time::Duration::from_millis(100), w3).await;
+    assert!(still.is_err(), "still pending on the live connection");
+}
+
+#[tokio::test]
+async fn a_lagging_ui_socket_pins_at_most_256_frames() {
+    // A slow UI socket keeps at most 256 frames alive (a snapshot can be
+    // ~1 MB); past that it lags (and the socket logs it) instead.
+    use tokio::sync::broadcast::error::TryRecvError;
+    let b = Broker::new(2000);
+    let mut slow = b.ui_events();
+    for _ in 0..300 {
+        b.publish(UiServerMessage::Fleet { nodes: vec![] });
+    }
+    assert_eq!(slow.try_recv().err(), Some(TryRecvError::Lagged(44)));
+    assert_eq!(crabeye_hub::broker::UI_BROADCAST_CAPACITY, 256);
+}
+
 mod topics {
     use super::drain;
     use crabeye_hub::broker::Broker;
@@ -301,6 +353,33 @@ mod topics {
         b.unsubscribe_topic("n1", &logs());
         assert!(b.subscribe_topic("n1", &logs()).is_none());
         assert!(b.subscribe_topic("n1", &logs()).is_none(), "replay was dropped at 0");
+    }
+
+    #[tokio::test]
+    async fn stack_restart_members_come_from_the_cached_docker_snapshot() {
+        use crabeye_proto::{ComposeProjectName, ComposeStack, DockerSnapshot};
+        let b = Broker::new(2000);
+        let snap = DockerSnapshot {
+            ts_unix_ms: 1,
+            state: ModuleState::Available,
+            detail: None,
+            engine_version: None,
+            containers: vec![],
+            stacks: vec![ComposeStack {
+                project: ComposeProjectName::parse("demo").expect("p"),
+                services: vec![],
+                container_ids: vec![],
+                running: 5,
+                total: 5,
+                protected_count: 1,
+            }],
+        };
+        assert_eq!(b.stack_restart_members("n1", "demo"), None, "no snapshot");
+        b.subscribe_topic("n1", &StreamTopic::Docker);
+        b.on_docker("n1", snap);
+        assert_eq!(b.stack_restart_members("n1", "demo"), Some(4), "non-protected members");
+        assert_eq!(b.stack_restart_members("n1", "other"), None);
+        assert_eq!(b.stack_restart_members("n2", "demo"), None);
     }
 
     #[tokio::test]

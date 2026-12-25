@@ -36,8 +36,14 @@ pub struct HubOptions {
     /// Single Docker container start/stop/restart: above the agent's 10 s
     /// Docker stop grace (`t=10`) plus the inspect and the call itself.
     pub action_timeout_container: Duration,
-    /// Stack restarts run one container at a time (open question Q3).
+    /// Stack restarts run one container at a time (open question Q3): the
+    /// wait when the hub does not know the stack's size, and the minimum.
     pub action_timeout_stack: Duration,
+    /// Per container the stack restart will restart (its non-protected
+    /// members, from the cached Docker snapshot).
+    pub action_timeout_stack_per_member: Duration,
+    /// The longest stack restart wait, however many members.
+    pub action_timeout_stack_max: Duration,
     pub ws_ticket_ttl: Duration,
     pub ws_ticket_cap: usize,
     pub vitals_interval_ms: u64,
@@ -56,6 +62,8 @@ impl Default for HubOptions {
             action_timeout: Duration::from_secs(10),
             action_timeout_container: Duration::from_secs(25),
             action_timeout_stack: Duration::from_secs(60),
+            action_timeout_stack_per_member: Duration::from_secs(25),
+            action_timeout_stack_max: Duration::from_secs(300),
             ws_ticket_ttl: Duration::from_millis(WS_TICKET_TTL_MS),
             ws_ticket_cap: 1024,
             vitals_interval_ms: 2000,
@@ -65,6 +73,16 @@ impl Default for HubOptions {
             vitals_retention_ms: 7 * 24 * 60 * 60 * 1000,
         }
     }
+}
+
+/// How long the hub waits for a stack restart's verdict: `members` (the
+/// containers it will restart) times the per-member wait, at least
+/// `action_timeout_stack` and at most `action_timeout_stack_max`; with an
+/// unknown size, `action_timeout_stack`.
+pub fn stack_action_timeout(opts: &HubOptions, members: Option<usize>) -> Duration {
+    // Red: not scaled yet.
+    let _ = members;
+    opts.action_timeout_stack
 }
 
 #[derive(Clone)]

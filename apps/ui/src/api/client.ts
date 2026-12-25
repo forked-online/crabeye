@@ -31,7 +31,8 @@ export interface LiveConnection {
 export interface HubApi {
   listNodes(): Promise<NodeSummary[]>;
   listAudit(): Promise<AuditEntry[]>;
-  submitAction(nodeId: string, submission: ActionSubmission): Promise<AuditEntry>;
+  /** `stackMembers`: how many containers a stack restart will restart (scales the wait). */
+  submitAction(nodeId: string, submission: ActionSubmission, opts?: { stackMembers?: number }): Promise<AuditEntry>;
   connect(handlers: LiveHandlers): LiveConnection;
 }
 
@@ -42,10 +43,19 @@ export interface HubApi {
 export const REQUEST_TIMEOUT_MS = 15_000;
 
 /**
- * A stack restart restarts containers one at a time; the hub waits up to 60 s
- * for its verdict, so the request may take that long.
+ * A stack restart restarts containers one at a time; when it does not know the
+ * stack's size the hub waits 60 s for its verdict, so the request may take that long.
  */
 export const STACK_RESTART_TIMEOUT_MS = 65_000;
+
+/** The hub's stack wait (mirrors crabeye-hub `stack_action_timeout`): 25 s per container it restarts, 60 s at least, 300 s at most. */
+export const HUB_STACK_WAIT_MIN_MS = 60_000;
+export const HUB_STACK_WAIT_PER_MEMBER_MS = 25_000;
+export const HUB_STACK_WAIT_MAX_MS = 300_000;
+
+export function hubStackWaitMs(members: number): number {
+  return Math.min(HUB_STACK_WAIT_MAX_MS, Math.max(HUB_STACK_WAIT_MIN_MS, HUB_STACK_WAIT_PER_MEMBER_MS * Math.max(0, members)));
+}
 
 /**
  * A single container stop/restart: Docker waits up to 10 s before SIGKILL and
@@ -53,10 +63,12 @@ export const STACK_RESTART_TIMEOUT_MS = 65_000;
  */
 export const CONTAINER_ACTION_TIMEOUT_MS = 30_000;
 
-/** How long to wait for the hub's answer to an action. */
-export function actionTimeoutMs(request: ActionSubmission["request"]): number {
+/** How long to wait for the hub's answer to an action (5 s above the hub's own wait). */
+export function actionTimeoutMs(request: ActionSubmission["request"], opts: { stackMembers?: number } = {}): number {
   switch (request.kind) {
     case "DockerStackRestart":
+      // Red: not scaled yet.
+      void opts;
       return STACK_RESTART_TIMEOUT_MS;
     case "DockerContainer":
       return CONTAINER_ACTION_TIMEOUT_MS;
@@ -114,7 +126,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
   return {
     listNodes: () => json<NodeSummary[]>("/api/nodes"),
     listAudit: () => json<AuditEntry[]>("/api/audit?limit=200"),
-    submitAction: (nodeId, submission) =>
+    submitAction: (nodeId, submission, opts) =>
       json<AuditEntry>(
         `/api/nodes/${encodeURIComponent(nodeId)}/actions`,
         {
@@ -122,7 +134,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(submission),
         },
-        actionTimeoutMs(submission.request),
+        actionTimeoutMs(submission.request, opts),
       ),
     connect(handlers) {
       const wanted = new Set<string>();

@@ -722,6 +722,129 @@ async fn a_stack_restart_report_is_persisted_and_stack_restarts_get_a_longer_wai
 }
 
 #[test]
+fn the_stack_wait_scales_with_the_members_it_restarts() {
+    use crabeye_hub::api::stack_action_timeout;
+    let d = HubOptions::default();
+    assert_eq!(stack_action_timeout(&d, None), Duration::from_secs(60), "unknown size");
+    assert_eq!(stack_action_timeout(&d, Some(0)), Duration::from_secs(60));
+    assert_eq!(stack_action_timeout(&d, Some(2)), Duration::from_secs(60), "never below 60 s");
+    assert_eq!(stack_action_timeout(&d, Some(5)), Duration::from_secs(125));
+    assert_eq!(stack_action_timeout(&d, Some(12)), Duration::from_secs(300), "capped");
+    assert_eq!(stack_action_timeout(&d, Some(usize::MAX)), Duration::from_secs(300));
+}
+
+#[tokio::test]
+async fn a_large_stack_gets_a_longer_wait_from_the_cached_snapshot() {
+    use crabeye_proto::{ComposeStack, DockerSnapshot};
+    let hub = start_hub_with(HubOptions {
+        action_timeout_stack: Duration::from_millis(300),
+        action_timeout_stack_per_member: Duration::from_millis(1000),
+        action_timeout_stack_max: Duration::from_secs(10),
+        ..HubOptions::default()
+    })
+    .await;
+    let mut agent = fake_agent(&hub).await;
+    let mut ui = ui_connect(&hub).await;
+    send(&mut ui, &UiClientMessage::Subscribe { node_id: hub.node_id.clone(), topic: StreamTopic::Docker }).await;
+    let _ = recv_until::<HubMessage, _>(&mut agent, Duration::from_secs(5), |m| matches!(m, HubMessage::SetStream { .. })).await;
+    let stack = |p: &str, total| ComposeStack {
+        project: ComposeProjectName::parse(p).expect("p"),
+        services: vec![],
+        container_ids: vec![],
+        running: total,
+        total,
+        protected_count: 0,
+    };
+    send(&mut agent, &AgentMessage::DockerSnapshot(DockerSnapshot {
+        ts_unix_ms: 1,
+        state: ModuleState::Available,
+        detail: None,
+        engine_version: None,
+        containers: vec![],
+        stacks: vec![stack("big", 3)],
+    }))
+    .await;
+    let _ = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(5), |m| matches!(m, UiServerMessage::DockerSnapshot { .. })).await;
+    let post = |project: &'static str| {
+        let hub_url = hub.http("");
+        let token = hub.ui_token.clone();
+        let node = hub.node_id.clone();
+        tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("{hub_url}/api/nodes/{node}/actions"))
+                .bearer_auth(token)
+                .json(&ActionSubmission {
+                    request: ActionRequest::DockerStackRestart(DockerStackRestart { project: ComposeProjectName::parse(project).expect("p") }),
+                    reason: "big".into(),
+                })
+                .send()
+                .await
+                .expect("post")
+                .json::<AuditEntry>()
+                .await
+                .expect("json")
+        })
+    };
+    // 3 members x 1 s: an answer after 1.5 s still counts.
+    let big = post("big");
+    let Some(HubMessage::ExecuteAction { action_id, .. }) = recv_until(&mut agent, Duration::from_secs(5), |m| matches!(m, HubMessage::ExecuteAction { .. })).await else { panic!() };
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    send(&mut agent, &AgentMessage::ActionResult(ActionResult {
+        action_id,
+        status: ActionStatus::Succeeded,
+        message: "restarted 3".into(),
+        finished_at_ms: 2,
+        report: None,
+    }))
+    .await;
+    let e = big.await.expect("join");
+    assert_eq!(e.status, ActionStatus::Succeeded, "{e:?}");
+    // A stack the hub has no snapshot of keeps the base wait.
+    let unknown = post("unknown");
+    let _ = recv_until::<HubMessage, _>(&mut agent, Duration::from_secs(5), |m| matches!(m, HubMessage::ExecuteAction { .. })).await;
+    let e = unknown.await.expect("join");
+    assert_eq!(e.status, ActionStatus::Failed);
+    assert!(e.result_message.as_deref().unwrap_or("").contains("timed out"), "{e:?}");
+}
+
+#[tokio::test]
+async fn an_agent_disconnecting_mid_action_is_audited_at_once() {
+    let hub = start_hub_with(HubOptions {
+        action_timeout: Duration::from_secs(30),
+        ..HubOptions::default()
+    })
+    .await;
+    let mut agent = fake_agent(&hub).await;
+    let started = Instant::now();
+    let post = {
+        let hub_url = hub.http("");
+        let token = hub.ui_token.clone();
+        let node = hub.node_id.clone();
+        tokio::spawn(async move {
+            reqwest::Client::new()
+                .post(format!("{hub_url}/api/nodes/{node}/actions"))
+                .bearer_auth(token)
+                .json(&ActionSubmission {
+                    request: ActionRequest::SystemdUnit { unit: unit(UnitScope::System, "nginx.service"), action: SystemdUnitAction::Restart },
+                    reason: "bye".into(),
+                })
+                .send()
+                .await
+                .expect("post")
+                .json::<AuditEntry>()
+                .await
+                .expect("json")
+        })
+    };
+    let _ = recv_until::<HubMessage, _>(&mut agent, Duration::from_secs(5), |m| matches!(m, HubMessage::ExecuteAction { .. })).await;
+    drop(agent);
+    let e = post.await.expect("join");
+    assert_eq!(e.status, ActionStatus::Failed);
+    assert!(e.result_message.as_deref().unwrap_or("").contains("agent disconnected before replying"), "{e:?}");
+    assert!(started.elapsed() < Duration::from_secs(10), "not the 30 s timeout: {:?}", started.elapsed());
+}
+
+#[test]
 fn single_container_actions_wait_comfortably_above_dockers_stop_grace() {
     // The agent asks Docker for STOP_GRACE_SECS before SIGKILL on stop/restart;
     // the hub must outwait that grace (plus the inspect and the call itself),

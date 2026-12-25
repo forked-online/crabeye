@@ -332,6 +332,7 @@ fn missing_systemd(dir: &std::path::Path) -> Arc<SystemdModule> {
         agent_uid: nix::unistd::geteuid().as_raw(),
         job_timeout: Duration::from_secs(1),
         connect_timeout: Duration::from_secs(1),
+        call_timeout: Duration::from_secs(1),
     }))
 }
 

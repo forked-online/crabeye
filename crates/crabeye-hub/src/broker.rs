@@ -18,6 +18,11 @@ use crabeye_proto::{
 /// Lines kept per active log topic for a UI that subscribes late.
 pub const LOG_REPLAY_LINES: usize = LOG_INITIAL_TAIL_LINES;
 /// Capacity of the hub -> UI broadcast (log batches are the busiest frames).
+/// A frame stays in the ring until every UI socket has read it, so this bounds
+/// what a slow socket can pin: at most this many frames (a unit or Docker
+/// snapshot can be ~1 MB, so a few hundred MB at worst, not a GB). A socket
+/// that falls further behind gets `Lagged` (logged; log batches then show a
+/// `seq` gap, snapshots recover on the next one) instead.
 pub const UI_BROADCAST_CAPACITY: usize = 1024;
 
 /// The last lines of one active log topic.
@@ -30,6 +35,13 @@ struct Replay {
 }
 
 type TopicKey = (String, StreamTopic);
+
+/// An action waiting for its verdict, and the agent connection it went to.
+struct Pending {
+    node_id: String,
+    conn_id: u64,
+    tx: oneshot::Sender<ActionResult>,
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum BrokerError {
@@ -50,7 +62,7 @@ struct Inner {
     subscribers: HashMap<String, usize>,
     vitals: HashMap<String, HostVitals>,
     snapshots: HashMap<String, UiServerMessage>,
-    pending: HashMap<String, oneshot::Sender<ActionResult>>,
+    pending: HashMap<String, Pending>,
     topic_subs: HashMap<TopicKey, usize>,
     unit_cache: HashMap<String, SystemdUnitsSnapshot>,
     docker_cache: HashMap<String, DockerSnapshot>,
@@ -177,6 +189,10 @@ impl Broker {
         let mut inner = self.lock();
         if inner.agents.get(node_id).map(|a| a.conn_id) == Some(conn_id) {
             inner.agents.remove(node_id);
+            // Actions sent on this connection can no longer be answered: drop
+            // their waiters now (the REST call audits "agent disconnected
+            // before replying") instead of letting them run into the timeout.
+            // Red: pending actions wait for their timeout.
             inner.snapshots.remove(node_id);
             // Topic subscriptions stay (UIs still want them); stale data goes.
             inner.unit_cache.remove(node_id);
@@ -338,6 +354,15 @@ impl Broker {
         });
     }
 
+    /// How many containers a restart of `project` would restart (its
+    /// non-protected members), from the cached Docker snapshot; `None` when
+    /// the hub has no snapshot of the node or no such stack.
+    pub fn stack_restart_members(&self, node_id: &str, project: &str) -> Option<usize> {
+        // Red: not read yet.
+        let _ = (node_id, project);
+        None
+    }
+
     pub fn on_log_batch(&self, node_id: &str, batch: LogBatch) {
         {
             let mut inner = self.lock();
@@ -448,6 +473,7 @@ impl Broker {
         let mut inner = self.lock();
         let not_connected = || BrokerError::NotConnected(node_id.to_string());
         let agent = inner.agents.get(node_id).ok_or_else(not_connected)?;
+        let conn_id = agent.conn_id;
         let (tx, rx) = oneshot::channel();
         agent
             .tx
@@ -456,7 +482,14 @@ impl Broker {
                 request,
             })
             .map_err(|_| not_connected())?;
-        inner.pending.insert(action_id.to_string(), tx);
+        inner.pending.insert(
+            action_id.to_string(),
+            Pending {
+                node_id: node_id.to_string(),
+                conn_id,
+                tx,
+            },
+        );
         Ok(rx)
     }
 
@@ -464,7 +497,7 @@ impl Broker {
     pub fn on_action_result(&self, result: ActionResult) -> bool {
         let waiter = self.lock().pending.remove(&result.action_id);
         match waiter {
-            Some(tx) => tx.send(result).is_ok(),
+            Some(p) => p.tx.send(result).is_ok(),
             None => false,
         }
     }

@@ -47,7 +47,13 @@ pub struct SystemdSettings {
     pub agent_uid: u32,
     pub job_timeout: Duration,
     pub connect_timeout: Duration,
+    /// Longest a probe or list call may wait for the bus (a hung systemd or
+    /// bus must not block `Hello`, a snapshot or the next re-probe forever).
+    pub call_timeout: Duration,
 }
+
+/// Default for [`SystemdSettings::call_timeout`].
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl SystemdSettings {
     /// From the agent config plus `$XDG_RUNTIME_DIR/bus` when that is set.
@@ -66,6 +72,7 @@ impl SystemdSettings {
             agent_uid: nix::unistd::geteuid().as_raw(),
             job_timeout: DEFAULT_JOB_TIMEOUT,
             connect_timeout: Duration::from_secs(2),
+            call_timeout: DEFAULT_CALL_TIMEOUT,
         }
     }
 }
@@ -169,7 +176,7 @@ impl SystemdModule {
                 (status(scope, ModuleState::Unavailable, Some(d)), None)
             }
             Ok(conn) => {
-                let (state, detail) = check_manager(&conn).await;
+                let (state, detail) = self.check_manager_bounded(&conn).await;
                 let keep = (state == ModuleState::Available).then_some(conn);
                 (status(scope, state, detail), keep)
             }
@@ -201,7 +208,7 @@ impl SystemdModule {
                 (status(scope, ModuleState::Unavailable, Some(d)), None, None)
             }
             Ok(conn) => {
-                let (state, detail) = check_manager(&conn).await;
+                let (state, detail) = self.check_manager_bounded(&conn).await;
                 match state {
                     ModuleState::Available if other => {
                         let why = format!(
@@ -225,6 +232,12 @@ impl SystemdModule {
             conn,
             read_only,
         })
+    }
+
+    async fn check_manager_bounded(&self, conn: &Connection) -> (ModuleState, Option<String>) {
+        // Red: unbounded.
+        let _ = self.settings.call_timeout;
+        check_manager(conn).await
     }
 
     /// `(systemd_system, systemd_user)` from the last probe (probing first if needed).
@@ -267,8 +280,12 @@ impl SystemdModule {
             .collect();
         let mut units = Vec::new();
         let mut skipped = 0u32;
+        let limit = self.settings.call_timeout;
         for (scope, conn) in targets {
-            match list_scope(&conn, scope, &self.settings.extra_protected_units).await {
+            // Red: unbounded.
+            let _ = limit;
+            let listed = list_scope(&conn, scope, &self.settings.extra_protected_units).await;
+            match listed {
                 Ok((mut rows, bad)) => {
                     skipped = skipped.saturating_add(bad);
                     units.append(&mut rows);
@@ -309,32 +326,11 @@ impl SystemdModule {
             .filter_map(|b| b.conn.clone())
             .collect();
         let mut streams: Vec<BoxStream<'static, ()>> = Vec::new();
+        let limit = self.settings.call_timeout;
         for conn in conns {
-            let Ok(mgr) = ManagerProxy::new(&conn).await else {
-                continue;
-            };
-            if let Err(e) = mgr.subscribe().await {
-                tracing::debug!("systemd Subscribe failed: {}", bus::describe(&e));
-            }
-            if let Ok(s) = mgr.receive_unit_new().await {
-                streams.push(s.map(|_| ()).boxed());
-            }
-            if let Ok(s) = mgr.receive_unit_removed().await {
-                streams.push(s.map(|_| ()).boxed());
-            }
-            if let Ok(s) = mgr.receive_job_removed().await {
-                streams.push(s.map(|_| ()).boxed());
-            }
-            let rule = zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .interface("org.freedesktop.DBus.Properties")
-                .member("PropertiesChanged")
-                .path_namespace("/org/freedesktop/systemd1/unit")
-                .build();
-            if let Ok(rule) = rule {
-                if let Ok(s) = zbus::MessageStream::for_match_rule(rule, &conn, None).await {
-                    streams.push(s.map(|_| ()).boxed());
-                }
+            match tokio::time::timeout(limit, change_streams(&conn)).await {
+                Ok(mut s) => streams.append(&mut s),
+                Err(_) => tracing::warn!("systemd change signals: the bus did not answer in time"),
             }
         }
         if streams.is_empty() {
@@ -386,6 +382,39 @@ impl SystemdModule {
         }
         run_job(&conn, unit, action, self.settings.job_timeout).await
     }
+}
+
+/// Change-signal streams of one bus (Subscribe, UnitNew, UnitRemoved,
+/// JobRemoved, PropertiesChanged on unit objects).
+async fn change_streams(conn: &Connection) -> Vec<BoxStream<'static, ()>> {
+    let mut streams: Vec<BoxStream<'static, ()>> = Vec::new();
+    let Ok(mgr) = ManagerProxy::new(conn).await else {
+        return streams;
+    };
+    if let Err(e) = mgr.subscribe().await {
+        tracing::debug!("systemd Subscribe failed: {}", bus::describe(&e));
+    }
+    if let Ok(s) = mgr.receive_unit_new().await {
+        streams.push(s.map(|_| ()).boxed());
+    }
+    if let Ok(s) = mgr.receive_unit_removed().await {
+        streams.push(s.map(|_| ()).boxed());
+    }
+    if let Ok(s) = mgr.receive_job_removed().await {
+        streams.push(s.map(|_| ()).boxed());
+    }
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.DBus.Properties")
+        .member("PropertiesChanged")
+        .path_namespace("/org/freedesktop/systemd1/unit")
+        .build();
+    if let Ok(rule) = rule {
+        if let Ok(s) = zbus::MessageStream::for_match_rule(rule, conn, None).await {
+            streams.push(s.map(|_| ()).boxed());
+        }
+    }
+    streams
 }
 
 async fn check_manager(conn: &Connection) -> (ModuleState, Option<String>) {

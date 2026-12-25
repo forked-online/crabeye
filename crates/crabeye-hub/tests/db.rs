@@ -1,7 +1,7 @@
 //! M4: SQLite store — migrations/WAL, token hashing + revocation, vitals
 //! retention and the audit lifecycle.
 
-use crabeye_hub::db::{generate_token, hash_token, Db};
+use crabeye_hub::db::{generate_token, hash_token, migrate, Db};
 use crabeye_proto::{
     ActionRequest, ActionStatus, HostInfo, HostVitals, ModuleState, NodeCapabilities, Signal,
 };
@@ -261,4 +261,34 @@ fn migration_2_adds_reports_and_keeps_phase1_rows() {
         db.audit_finalize_with_report(&pending.id, ActionStatus::Failed, "again", 10, None).is_err(),
         "still finalized exactly once"
     );
+}
+
+#[test]
+fn a_migration_and_its_version_bump_are_one_transaction() {
+    let mut conn = rusqlite::Connection::open_in_memory().expect("db");
+    let version = |c: &rusqlite::Connection| -> i64 {
+        c.query_row("PRAGMA user_version", [], |r| r.get(0)).expect("version")
+    };
+    let has = |c: &rusqlite::Connection, t: &str| -> bool {
+        c.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = ?1",
+            [t],
+            |r| r.get::<_, i64>(0),
+        )
+        .expect("count")
+            > 0
+    };
+    let broken = ["CREATE TABLE a(x);", "CREATE TABLE b(y); INSERT INTO no_such_table VALUES (1);"];
+    assert!(migrate(&mut conn, &broken).is_err());
+    // Migration 1 is applied and counted; migration 2 left nothing behind.
+    assert_eq!(version(&conn), 1);
+    assert!(has(&conn, "a"));
+    assert!(!has(&conn, "b"), "a failed migration is rolled back on this connection");
+    assert!(conn.is_autocommit(), "no transaction left open");
+    // Fixed, it applies once and is counted; re-running is a no-op.
+    let fixed = ["CREATE TABLE a(x);", "CREATE TABLE b(y);"];
+    migrate(&mut conn, &fixed).expect("migrate");
+    assert_eq!(version(&conn), 2);
+    migrate(&mut conn, &fixed).expect("again");
+    assert_eq!(version(&conn), 2);
 }

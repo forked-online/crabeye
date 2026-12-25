@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use crabeye_agent::actions::ActionRunner;
 use crabeye_agent::docker::model::{
-    cpu_percent, group_stacks, parse_rfc3339_ms, split_timestamp, LineSplitter,
+    canonical_name, container_protection_any, cpu_percent, group_stacks, parse_rfc3339_ms,
+    protected_label_value, split_timestamp, LineSplitter,
 };
 use crabeye_agent::docker::{DockerActionHandler, DockerModule, DockerSettings};
 use crabeye_proto::{
@@ -458,17 +459,36 @@ fn only_allowlisted_docker_calls_exist_in_the_agent() {
         "create_container",
         "create_exec",
         "start_exec",
+        "inspect_exec",
+        "resize_exec",
         "remove_container",
         "kill_container",
         "rename_container",
         "update_container",
         "pause_container",
-        "prune_containers",
+        "unpause_container",
+        "prune_",
         "commit_container",
         "upload_to_container",
+        "download_from_container",
+        "export_container",
         "attach_container",
         "create_image",
         "build_image",
+        "import_image",
+        "remove_image",
+        "push_image",
+        "tag_image",
+        "create_volume",
+        "remove_volume",
+        "create_network",
+        "remove_network",
+        "connect_network",
+        "disconnect_network",
+        "create_service",
+        "create_secret",
+        "init_swarm",
+        "join_swarm",
     ];
     for f in &files {
         let text = std::fs::read_to_string(f).expect("read");
@@ -485,4 +505,69 @@ fn only_allowlisted_docker_calls_exist_in_the_agent() {
         }
     }
     assert!(files.iter().any(|f| f.ends_with("docker/engine.rs")));
+}
+
+// ---- round 1: every name and the label key in any case (G2-L6) ------------------
+
+#[test]
+fn the_canonical_name_and_the_label_in_any_case() {
+    let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(canonical_name(&n(&["/web/db", "/postgres"])), "postgres");
+    assert_eq!(canonical_name(&n(&["/postgres", "/web/db"])), "postgres");
+    assert_eq!(canonical_name(&n(&["/a/b"])), "a/b");
+    assert_eq!(canonical_name(&[]), "");
+    let l = |pairs: &[(&str, &str)]| {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<std::collections::HashMap<_, _>>()
+    };
+    assert_eq!(protected_label_value(&l(&[("Crabeye.Protected", "true")])), Some("true"));
+    assert_eq!(protected_label_value(&l(&[("CRABEYE.PROTECTED", "false")])), Some("false"));
+    assert_eq!(
+        protected_label_value(&l(&[("crabeye.protected", "false"), ("Crabeye.Protected", "yes")])),
+        Some("yes"),
+        "a protective spelling wins"
+    );
+    assert_eq!(protected_label_value(&l(&[("crabeye.protectedx", "true")])), None);
+    // Any name, and the alias part of a link name, can protect.
+    assert!(container_protection_any(&n(&["/web/hub", "/crabeye-hub"]), &l(&[]), &[]).is_some());
+    assert!(container_protection_any(&n(&["/web/crabeye-x", "/app"]), &l(&[]), &[]).is_some());
+    assert!(container_protection_any(&n(&["/web/db", "/postgres"]), &l(&[]), &[]).is_none());
+    assert!(container_protection_any(&n(&["/postgres"]), &l(&[("Crabeye.Protected", "1")]), &[]).is_some());
+}
+
+#[tokio::test]
+async fn link_names_listed_first_and_label_case_do_not_hide_protection() {
+    let mut hub = container(1, "crabeye-hub", "running");
+    hub.aliases = vec!["/app/hub".into()];
+    let mut db = in_stack(container(2, "s-db-1", "running"), "s", "db");
+    db.aliases = vec!["/s-web-1/db".into()];
+    let mut proxy = in_stack(container(3, "crabeye-proxy", "running"), "s", "proxy");
+    proxy.aliases = vec!["/s-web-1/proxy".into()];
+    let mut cased = in_stack(container(4, "s-cache-1", "running"), "s", "cache");
+    cased.labels.insert("Crabeye.Protected".into(), "TRUE".into());
+    let mut off = container(5, "plain", "running");
+    off.labels.insert("CRABEYE.PROTECTED".into(), "false".into());
+    let fake = FakeDocker::start(vec![hub, db, proxy, cased, off]).await;
+    let m = module(&fake).await;
+    let snap = m.snapshot().await;
+    let row = |name: &str| {
+        snap.containers
+            .iter()
+            .find(|c| c.name == name)
+            .unwrap_or_else(|| panic!("{name} listed by its own name: {:?}", snap.containers.iter().map(|c| &c.name).collect::<Vec<_>>()))
+    };
+    assert!(row("crabeye-hub").protected_reason.is_some());
+    assert!(row("s-db-1").protected_reason.is_none());
+    assert!(row("crabeye-proxy").protected_reason.is_some());
+    assert!(row("s-cache-1").protected_reason.is_some(), "label key in another case");
+    assert!(row("plain").protected_reason.is_none());
+    // Actions: the label in another case refuses stop with no Engine call.
+    let v = m.execute_container(&cid(4), "s-cache-1", DockerContainerAction::Stop).await;
+    assert_eq!(v.status, ActionStatus::Denied, "{v:?}");
+    // The stack restart skips both protected members, whatever the name order.
+    let v = m.restart_stack(&project("s")).await;
+    let r = stack_report(&v);
+    let names = |ms: &[crabeye_proto::StackMember]| ms.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&r.restarted), vec!["s-db-1"]);
+    assert_eq!(names(&r.skipped_protected), vec!["crabeye-proxy", "s-cache-1"]);
+    assert!(fake.calls().iter().all(|c| !c.contains("crabeye-proxy") && !c.contains("s-cache-1")), "{:?}", fake.calls());
 }

@@ -37,6 +37,7 @@ fn settings(system: PathBuf, users: Vec<PathBuf>) -> SystemdSettings {
         agent_uid: my_uid(),
         job_timeout: Duration::from_secs(3),
         connect_timeout: Duration::from_secs(2),
+        call_timeout: Duration::from_secs(5),
     }
 }
 
@@ -816,6 +817,41 @@ async fn unit_rows_carry_the_blocked_actions() {
     assert!(
         rescue.protected_reason.as_deref().unwrap_or("").contains("power/run-state"),
         "{rescue:?}"
+    );
+}
+
+// ---- round 1: a hung bus is bounded (G2-L3) ----------------------------------
+
+#[tokio::test]
+async fn a_hung_manager_bounds_the_probe_and_the_unit_list() {
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let mut s = settings(bus.socket.clone(), vec![]);
+    s.call_timeout = Duration::from_millis(400);
+    let m = SystemdModule::new(s);
+    // Listing hangs after a good probe: the snapshot still comes back.
+    assert_eq!(m.probe().await[0].state, ModuleState::Available);
+    fake.set_hang(true);
+    let bounded = Duration::from_secs(10);
+    let started = std::time::Instant::now();
+    let snap = tokio::time::timeout(bounded, m.snapshot()).await.expect("the snapshot is bounded");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!(snap.scopes[0].state, ModuleState::Unavailable, "{:?}", snap.scopes);
+    assert!(snap.scopes[0].detail.as_deref().unwrap_or("").contains("timed out"), "{:?}", snap.scopes);
+    // A probe against the hung manager is bounded too (Hello is not blocked).
+    let started = std::time::Instant::now();
+    let st = tokio::time::timeout(bounded, m.probe()).await.expect("the probe is bounded");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!(st[0].state, ModuleState::Unavailable);
+    assert!(st[0].detail.as_deref().unwrap_or("").contains("did not answer"), "{st:?}");
+    // It answers again: the next probe is Available.
+    fake.set_hang(false);
+    assert_eq!(m.probe().await[0].state, ModuleState::Available);
+    assert_eq!(
+        SystemdSettings::from_config(&parse_config("hub_url = \"ws://h/ws/agent\"\ntoken = \"t\"\n").expect("cfg"))
+            .call_timeout,
+        crabeye_agent::systemd::DEFAULT_CALL_TIMEOUT
     );
 }
 

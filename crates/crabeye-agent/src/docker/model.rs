@@ -13,8 +13,12 @@ use crabeye_proto::{
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RawContainer {
     pub id: String,
-    /// First name, without the leading `/`.
+    /// The container's own name (the one without a `/` inside, else the
+    /// first), without the leading `/`.
     pub name: String,
+    /// Every name the Engine listed (legacy links add `other/alias` names, in
+    /// any order), without the leading `/`. Protection checks all of them.
+    pub names: Vec<String>,
     pub image: String,
     pub state: String,
     pub status: String,
@@ -49,17 +53,41 @@ pub fn bare_name(name: &str) -> String {
     name.strip_prefix('/').unwrap_or(name).to_string()
 }
 
+/// The container's own name among the Engine's `Names`: the first without a
+/// `/` inside (legacy link names look like `/other/alias`), else the first.
+pub fn canonical_name(names: &[String]) -> String {
+    // Red: the first name, as before.
+    names.first().map(|n| bare_name(n)).unwrap_or_default()
+}
+
+/// The value of the `crabeye.protected` label, matching the key without
+/// regard to case. Several spellings: a protective one wins (fail closed).
+pub fn protected_label_value(labels: &HashMap<String, String>) -> Option<&str> {
+    // Red: exact key only, as before.
+    labels.get(PROTECTED_CONTAINER_LABEL).map(String::as_str)
+}
+
+/// [`container_protection`] over every name of a container (and the alias
+/// part of a link name): protected if any of them is.
+pub fn container_protection_any(
+    names: &[String],
+    labels: &HashMap<String, String>,
+    extra: &[String],
+) -> Option<String> {
+    // Red: the first name only, as before.
+    container_protection(&canonical_name(names), labels, extra)
+}
+
 /// Why actions that take the container down are refused, or `None`:
-/// `crabeye-*` names, the `crabeye.protected` label (fails closed) and the
-/// agent's `extra_protected_containers` (exact names, case-insensitive).
+/// `crabeye-*` names, the `crabeye.protected` label (any key case; fails
+/// closed) and the agent's `extra_protected_containers` (exact names,
+/// case-insensitive).
 pub fn container_protection(
     name: &str,
     labels: &HashMap<String, String>,
     extra: &[String],
 ) -> Option<String> {
-    if let Some(r) =
-        container_protection_reason(name, labels.get(PROTECTED_CONTAINER_LABEL).map(String::as_str))
-    {
+    if let Some(r) = container_protection_reason(name, protected_label_value(labels)) {
         return Some(r);
     }
     let bare = name.strip_prefix('/').unwrap_or(name).to_ascii_lowercase();
@@ -132,7 +160,11 @@ pub fn to_info(
         compose_project,
         compose_service,
         ports: ports(&c.ports),
-        protected_reason: container_protection(&name, labels, extra),
+        protected_reason: container_protection_any(
+            if c.names.is_empty() { std::slice::from_ref(&c.name) } else { &c.names },
+            labels,
+            extra,
+        ),
         name,
     })
 }

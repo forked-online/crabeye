@@ -31,6 +31,9 @@ pub struct FakeContainer {
     pub health: Option<String>,
     /// (stderr, text)
     pub logs: Vec<(bool, String)>,
+    /// Extra `Names` the Engine lists BEFORE the container's own name (legacy
+    /// link names like `/web/db`), as `GET /containers/json` may order them.
+    pub aliases: Vec<String>,
 }
 
 pub fn hex_id(n: u8) -> String {
@@ -49,6 +52,7 @@ pub fn container(n: u8, name: &str, state: &str) -> FakeContainer {
         restart_count: 0,
         health: None,
         logs: Vec::new(),
+        aliases: Vec::new(),
     }
 }
 
@@ -104,7 +108,7 @@ fn not_found(what: &str) -> Response {
 fn list_row(c: &FakeContainer) -> serde_json::Value {
     serde_json::json!({
         "Id": c.id,
-        "Names": [format!("/{}", c.name)],
+        "Names": c.aliases.iter().cloned().chain(std::iter::once(format!("/{}", c.name))).collect::<Vec<_>>(),
         "Image": c.image,
         "State": c.state,
         "Status": if c.state == "running" { "Up 5 minutes".to_string() } else { "Exited (0) 1 minute ago".to_string() },

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CONTAINER_ACTION_TIMEOUT_MS, createHubApi, REQUEST_TIMEOUT_MS, STACK_RESTART_TIMEOUT_MS } from "./client";
+import { actionTimeoutMs, CONTAINER_ACTION_TIMEOUT_MS, createHubApi, hubStackWaitMs, REQUEST_TIMEOUT_MS, STACK_RESTART_TIMEOUT_MS } from "./client";
 
 describe("createHubApi", () => {
   afterEach(() => {
@@ -173,6 +173,37 @@ describe("live connection (ws-ticket)", () => {
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(STACK_RESTART_TIMEOUT_MS);
     expect(((await outcome) as Error).message).toMatch(/no answer within 65 s/);
+  });
+
+  it("scales a stack restart's wait with the containers it restarts, like the hub (25 s each, 60 s to 300 s), plus 5 s", () => {
+    const stack = { kind: "DockerStackRestart" as const, project: "demo" };
+    expect(actionTimeoutMs(stack)).toBe(STACK_RESTART_TIMEOUT_MS);
+    expect(actionTimeoutMs(stack, { stackMembers: 1 })).toBe(65_000);
+    expect(actionTimeoutMs(stack, { stackMembers: 5 })).toBe(130_000);
+    expect(actionTimeoutMs(stack, { stackMembers: 40 })).toBe(305_000);
+    expect(hubStackWaitMs(0)).toBe(60_000);
+    expect(actionTimeoutMs({ kind: "DockerContainer", id: "x", name: "web", action: "stop" } as never, { stackMembers: 9 })).toBe(CONTAINER_ACTION_TIMEOUT_MS);
+  });
+
+  it("waits for a large stack restart past the 65 s default", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => new Promise((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError"))))),
+    );
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    const outcome = api
+      .submitAction("n-1", { request: { kind: "DockerStackRestart", project: "demo" }, reason: "r" }, { stackMembers: 6 })
+      .then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+    let settled = false;
+    void outcome.then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(STACK_RESTART_TIMEOUT_MS + 10);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(155_000);
+    expect(((await outcome) as Error).message).toMatch(/no answer within 155 s/);
   });
 
   it("gives a single container action longer than the hub's 25 s container wait (Docker's 10 s grace)", async () => {

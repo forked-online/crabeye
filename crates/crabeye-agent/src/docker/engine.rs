@@ -14,7 +14,7 @@ use bollard::Docker;
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 
-use super::model::{bare_name, RawContainer, RawInspect, RawPort};
+use super::model::{bare_name, canonical_name, RawContainer, RawInspect, RawPort};
 
 /// Timeout for one Engine request (response headers; streams keep going).
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -143,13 +143,12 @@ impl Engine {
             .map_err(err)?;
         Ok(rows
             .into_iter()
-            .map(|c| RawContainer {
+            .map(|c| {
+                let names: Vec<String> = c.names.unwrap_or_default().iter().map(|n| bare_name(n)).collect();
+                RawContainer {
                 id: c.id.unwrap_or_default(),
-                name: c
-                    .names
-                    .and_then(|n| n.into_iter().next())
-                    .map(|n| bare_name(&n))
-                    .unwrap_or_default(),
+                name: canonical_name(&names),
+                names,
                 image: c.image.unwrap_or_default(),
                 state: c.state.as_ref().map(enum_str).unwrap_or_default(),
                 status: c.status.unwrap_or_default(),
@@ -166,7 +165,7 @@ impl Engine {
                         proto: p.typ.as_ref().map(enum_str).unwrap_or_else(|| "tcp".into()),
                     })
                     .collect(),
-            })
+            }})
             .collect())
     }
 

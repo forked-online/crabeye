@@ -21,7 +21,7 @@ use crabeye_proto::{
 use crate::actions::{now_unix_ms, AsyncActionHandler, BoxFuture, Verdict};
 use crate::config::AgentConfig;
 use engine::{Change, Engine, EngineError};
-use model::{container_protection, group_stacks, to_info};
+use model::{container_protection, container_protection_any, group_stacks, to_info};
 
 /// Where the Engine is and what to refuse.
 #[derive(Debug, Clone)]
@@ -298,7 +298,7 @@ impl DockerModule {
                 id: id.clone(),
                 name: row.name.clone(),
             };
-            if container_protection(&row.name, &row.labels, &self.settings.extra_protected_containers)
+            if container_protection_any(&row.names, &row.labels, &self.settings.extra_protected_containers)
                 .is_some()
             {
                 report.skipped_protected.push(member);

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AuditEntry } from "../types/generated/AuditEntry";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { Signal } from "../types/generated/Signal";
@@ -19,10 +19,29 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, onConfirm
   const [reason, setReason] = useState("Demo: stop disposable worker process");
   const blocked = process.protected;
   const canSend = !busy && !blocked && !outcome && reason.trim().length > 0;
+  const dialogRef = useRef<HTMLDivElement>(null);
+
+  // Escape closes (never while a dispatch is in flight); focus moves into the dialog on open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !busy) onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [busy, onClose]);
+  useEffect(() => {
+    dialogRef.current?.querySelector<HTMLElement>("select, input, button")?.focus();
+  }, []);
 
   return (
-    <div className="backdrop open">
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div
+      className="backdrop open"
+      data-testid="modal-backdrop"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
+    >
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" ref={dialogRef}>
         <h3 id="confirm-title">Confirm Process Signal</h3>
         <div className="modal-note">
           Agent enforces <code>(pid, start_time_ticks)</code> verification and protected-daemon guardrails before signaling. Hub records{" "}

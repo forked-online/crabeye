@@ -136,7 +136,8 @@ export function ProcessPermissionsTable({ processes, visibility, onStop }: Props
         </div>
         <input
           className="search"
-          placeholder="Filter PID, name, user, CAP_*, port, cgroup..."
+          placeholder="Filter PID, name, user, CAP_*…"
+          title="Matches PID, name, command, user, group, cgroup, risk tier, CAP_* and listening ports"
           aria-label="Search processes"
           value={query}
           onChange={(e) => setQuery(e.target.value)}

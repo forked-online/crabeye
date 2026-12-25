@@ -150,6 +150,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
 
   const node = nodes.find((n) => n.id === selectedId) ?? null;
   const online = nodes.filter((n) => n.online).length;
+  // Once the socket has dropped, everything below is the last snapshot, not live state.
+  const stale = everConnected && !connected;
   const nodeNames = Object.fromEntries(nodes.map((n) => [n.id, n.name]));
   const procs = snapshot && snapshot.nodeId === selectedId ? snapshot : null;
 
@@ -192,9 +194,9 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           </div>
         </div>
         <div className="hdr-right">
-          <span className={`pill-status ${online === 0 ? "warn" : ""}`}>
+          <span className={`pill-status ${online === 0 || stale ? "warn" : ""}`}>
             <span className="dot" />
-            {online}/{nodes.length} Nodes Online
+            {stale ? `Hub offline: last known ${online}/${nodes.length} online` : `${online}/${nodes.length} Nodes Online`}
           </span>
           <button type="button" className="btn" onClick={() => setDrawerOpen(true)}>
             Audit Log ({audit.length})
@@ -206,7 +208,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       </header>
 
       <div className="shell">
-        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} />
+        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} stale={stale} />
         <main>
           {error && (
             <div className="restricted-alert error" role="status">
@@ -223,7 +225,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                       node.host_info?.tailscale_ip ?? "no Tailscale IP",
                       node.host_info ? `${node.host_info.os_name} · kernel ${node.host_info.kernel}` : null,
                       v ? `Load ${v.load_1m.toFixed(2)} · ${v.load_5m.toFixed(2)} · ${v.load_15m.toFixed(2)}` : null,
-                      node.online ? "On-demand stream active (2s)" : "Node offline",
+                      stale ? "Hub disconnected: showing the last snapshot" : node.online ? "On-demand stream active (2s)" : "Node offline",
                     ]
                       .filter(Boolean)
                       .join(" · ")}

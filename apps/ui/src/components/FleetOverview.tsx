@@ -7,6 +7,8 @@ interface Props {
   nodes: NodeSummary[];
   selectedId: string | null;
   onSelect(id: string): void;
+  /** The hub socket is down: node state is last known, not live. */
+  stale?: boolean;
 }
 
 const MODULES: { label: string; key: keyof NodeCapabilities; name: string }[] = [
@@ -30,12 +32,12 @@ function Bar({ label, pct, text }: { label: string; pct: number; text: string })
   );
 }
 
-export function FleetOverview({ nodes, selectedId, onSelect }: Props) {
+export function FleetOverview({ nodes, selectedId, onSelect, stale = false }: Props) {
   return (
     <aside className="fleet" aria-label="Tailscale fleet">
       <div className="sec-lbl">
         <span>Tailscale Fleet</span>
-        <span>{nodes.length} nodes</span>
+        <span>{nodes.length === 1 ? "1 node" : `${nodes.length} nodes`}</span>
       </div>
       {nodes.length === 0 && <div className="empty">No nodes enrolled yet. Run `crabeye-hub token create` and start an agent.</div>}
       {nodes.map((n) => {
@@ -51,13 +53,18 @@ export function FleetOverview({ nodes, selectedId, onSelect }: Props) {
             tabIndex={0}
             onClick={() => onSelect(n.id)}
             onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && onSelect(n.id)}
+            title={stale ? `Hub unreachable; last known: ${n.online ? "online" : "offline"}` : undefined}
           >
             <div className="node-top">
               <div>
                 <div className="node-name">{n.name}</div>
                 <div className="node-ip">{info?.tailscale_ip ?? "no Tailscale IP"}</div>
               </div>
-              <span className={`badge ${n.online ? "t-Sandboxed" : "t-Standard"}`}>{n.online ? "ONLINE" : "OFFLINE"}</span>
+              {stale ? (
+                <span className="badge t-Root">UNKNOWN</span>
+              ) : (
+                <span className={`badge ${n.online ? "t-Sandboxed" : "t-Standard"}`}>{n.online ? "ONLINE" : "OFFLINE"}</span>
+              )}
             </div>
             <div className="node-meta">
               {info ? `${info.os_name} · kernel ${info.kernel}` : "awaiting first Hello"}

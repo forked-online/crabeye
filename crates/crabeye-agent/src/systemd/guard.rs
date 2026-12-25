@@ -216,20 +216,23 @@ impl From<Refusal> for Verdict {
 }
 
 /// Run every bus-side check for `action` on `unit`. `Ok(())` lets the job go.
+/// `limit` is [`GUARD_TIMEOUT`] or what is left of the action's deadline,
+/// whichever is shorter.
 pub async fn check(
     conn: &Connection,
     unit: &UnitRef,
     action: SystemdUnitAction,
     extra: &[String],
+    limit: Duration,
 ) -> Result<(), Refusal> {
-    match tokio::time::timeout(GUARD_TIMEOUT, check_inner(conn, unit, action, extra)).await {
+    match tokio::time::timeout(limit, check_inner(conn, unit, action, extra)).await {
         Ok(r) => r,
         Err(_) => Err(Refusal::Denied(format!(
             "{} refused for {}: the guardrail could not resolve the unit and what the job \
              would change within {} ms",
             action.as_str(),
             unit.name,
-            GUARD_TIMEOUT.as_millis()
+            limit.as_millis()
         ))),
     }
 }

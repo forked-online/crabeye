@@ -374,6 +374,9 @@ impl SystemdModule {
     /// bus-side guard ([`guard::check`]: aliases and what the job would start or
     /// stop), then the job.
     pub async fn execute(&self, unit: &UnitRef, action: SystemdUnitAction) -> Verdict {
+        // R4-L2: one deadline for the whole action (probe, guard, every call
+        // and the job wait), below the hub's wait.
+        let deadline = tokio::time::Instant::now() + self.settings.action_deadline;
         if let Some(reason) =
             unit_action_refusal(&unit.name, action, &self.settings.extra_protected_units)
         {
@@ -405,8 +408,9 @@ impl SystemdModule {
                 state.detail.unwrap_or_default()
             ));
         };
+        let guard_limit = guard::GUARD_TIMEOUT.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
         if let Err(refusal) =
-            guard::check(&conn, unit, action, &self.settings.extra_protected_units).await
+            guard::check(&conn, unit, action, &self.settings.extra_protected_units, guard_limit).await
         {
             return refusal.into();
         }
@@ -414,8 +418,12 @@ impl SystemdModule {
             &conn,
             unit,
             action,
-            self.settings.call_timeout,
-            self.settings.job_timeout,
+            JobLimits {
+                call_timeout: self.settings.call_timeout,
+                job_timeout: self.settings.job_timeout,
+                deadline,
+                deadline_ms: self.settings.action_deadline.as_millis(),
+            },
         )
         .await
     }
@@ -584,35 +592,70 @@ async fn unit_info(
 
 /// One job: Subscribe, JobRemoved stream, the job call (each bounded by
 /// `call_timeout`), then the JobRemoved wait (bounded by `timeout`).
+/// How long each step of [`run_job`] may take: every bus call at most
+/// `call_timeout`, the job wait at most `job_timeout`, and all of it before
+/// `deadline` (R4-L2: the action's one deadline, below the hub's wait).
+#[derive(Debug, Clone, Copy)]
+struct JobLimits {
+    call_timeout: Duration,
+    job_timeout: Duration,
+    deadline: tokio::time::Instant,
+    /// The whole deadline, for the verdict text.
+    deadline_ms: u128,
+}
+
+impl JobLimits {
+    /// When a step that may take `step` must be over, and whether the action
+    /// deadline (not the step's own limit) is what ends it.
+    fn until(&self, step: Duration) -> (tokio::time::Instant, bool) {
+        let own = tokio::time::Instant::now() + step;
+        if self.deadline < own {
+            (self.deadline, true)
+        } else {
+            (own, false)
+        }
+    }
+
+    fn describe(&self, by_deadline: bool) -> String {
+        if by_deadline {
+            format!("within the action's {} ms deadline", self.deadline_ms)
+        } else {
+            format!("within {} ms", self.call_timeout.as_millis())
+        }
+    }
+}
+
 async fn run_job(
     conn: &Connection,
     unit: &UnitRef,
     action: SystemdUnitAction,
-    call_timeout: Duration,
-    timeout: Duration,
+    limits: JobLimits,
 ) -> Verdict {
     let verb = action.as_str();
     let name = unit.name.as_str();
-    let hung = |what: &str| {
+    let hung = |what: &str, by_deadline: bool| {
         Verdict::failed(format!(
-            "{verb} {name}: systemd did not answer {what} within {} ms (hung bus or manager); \
+            "{verb} {name}: systemd did not answer {what} {} (hung or slow bus or manager); \
              nothing was started",
-            call_timeout.as_millis()
+            limits.describe(by_deadline)
         ))
     };
-    let mgr = match tokio::time::timeout(call_timeout, ManagerProxy::new(conn)).await {
+    let (at, late) = limits.until(limits.call_timeout);
+    let mgr = match tokio::time::timeout_at(at, ManagerProxy::new(conn)).await {
         Ok(Ok(m)) => m,
         Ok(Err(e)) => return Verdict::failed(format!("{verb} {name}: {}", bus::describe(&e))),
-        Err(_) => return hung("the manager proxy"),
+        Err(_) => return hung("the manager proxy", late),
     };
     // Subscribe before the call so the job's JobRemoved cannot slip past.
-    if tokio::time::timeout(call_timeout, mgr.subscribe()).await.is_err() {
-        return hung("Subscribe");
+    let (at, late) = limits.until(limits.call_timeout);
+    if tokio::time::timeout_at(at, mgr.subscribe()).await.is_err() {
+        return hung("Subscribe", late);
     }
-    let mut removed = match tokio::time::timeout(call_timeout, mgr.receive_job_removed()).await {
+    let (at, late) = limits.until(limits.call_timeout);
+    let mut removed = match tokio::time::timeout_at(at, mgr.receive_job_removed()).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Verdict::failed(format!("{verb} {name}: {}", bus::describe(&e))),
-        Err(_) => return hung("the JobRemoved subscription"),
+        Err(_) => return hung("the JobRemoved subscription", late),
     };
     let call = async {
         match action {
@@ -622,7 +665,8 @@ async fn run_job(
             SystemdUnitAction::Reload => mgr.reload_unit(name, "replace").await,
         }
     };
-    let job = match tokio::time::timeout(call_timeout, call).await {
+    let (at, late) = limits.until(limits.call_timeout);
+    let job = match tokio::time::timeout_at(at, call).await {
         Ok(Ok(job)) => job,
         Ok(Err(e)) if bus::is_access_denied(&e) => {
             return Verdict::denied(format!(
@@ -634,9 +678,9 @@ async fn run_job(
         // The call went out: systemd may have queued the job.
         Err(_) => {
             return Verdict::failed(format!(
-                "{verb} {unit}: systemd did not answer the job call within {} ms; \
+                "{verb} {unit}: systemd did not answer the job call {}; \
                  outcome unknown: the job may have been queued; check the unit's state",
-                call_timeout.as_millis()
+                limits.describe(late)
             ))
         }
     };
@@ -649,7 +693,8 @@ async fn run_job(
         }
         None
     };
-    match tokio::time::timeout(timeout, wait).await {
+    let (at, _) = limits.until(limits.job_timeout);
+    match tokio::time::timeout_at(at, wait).await {
         Ok(Some(result)) if result == "done" => Verdict::succeeded(format!("{verb} {unit}: done")),
         Ok(Some(result)) => Verdict::failed(format!("{verb} {unit}: job result '{result}'")),
         Ok(None) => Verdict::failed(format!(

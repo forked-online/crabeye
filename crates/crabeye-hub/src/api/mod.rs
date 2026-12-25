@@ -6,6 +6,7 @@ pub mod ticket;
 pub mod ui_ws;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::Router;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crabeye_proto::NodeSummary;
@@ -51,6 +52,10 @@ pub struct HubOptions {
     pub vitals_persist_every_ms: i64,
     pub fleet_push_every: Duration,
     pub vitals_retention_ms: i64,
+    /// How long a graceful stop waits for action tasks still finalizing
+    /// their audit rows (a client may have walked away); what is left is
+    /// failed by the startup sweep of the next start (R4-L1).
+    pub shutdown_grace: Duration,
 }
 
 impl Default for HubOptions {
@@ -71,6 +76,7 @@ impl Default for HubOptions {
             vitals_persist_every_ms: 10_000,
             fleet_push_every: Duration::from_secs(2),
             vitals_retention_ms: 7 * 24 * 60 * 60 * 1000,
+            shutdown_grace: Duration::from_secs(10),
         }
     }
 }
@@ -88,6 +94,56 @@ pub fn stack_action_timeout(opts: &HubOptions, members: Option<usize>) -> Durati
     scaled.max(floor).min(opts.action_timeout_stack_max.max(floor))
 }
 
+/// The audit message of a row the startup sweep finalizes (R4-L1).
+pub const STRANDED_AUDIT_MESSAGE: &str = "hub restarted before the verdict; outcome unknown";
+
+/// Action tasks still running (pending row, dispatch, wait, finalize), so a
+/// graceful stop can wait for them (R4-L1).
+#[derive(Default)]
+pub struct ActionTasks {
+    running: AtomicUsize,
+    idle: Notify,
+}
+
+/// Held by one action task; dropping it marks the task done.
+pub struct ActionTaskGuard(Arc<ActionTasks>);
+
+impl Drop for ActionTaskGuard {
+    fn drop(&mut self) {
+        if self.0.running.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+impl ActionTasks {
+    pub fn enter(self: &Arc<Self>) -> ActionTaskGuard {
+        self.running.fetch_add(1, Ordering::SeqCst);
+        ActionTaskGuard(self.clone())
+    }
+
+    pub fn running(&self) -> usize {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Wait until no action task runs, at most `limit`; true when idle.
+    pub async fn wait_idle(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, async {
+            loop {
+                let notified = self.idle.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.running() == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Arc<Db>,
@@ -95,6 +151,7 @@ pub struct AppState {
     pub opts: Arc<HubOptions>,
     pub shutdown: watch::Receiver<bool>,
     pub tickets: Arc<TicketStore>,
+    pub actions: Arc<ActionTasks>,
 }
 
 impl AppState {

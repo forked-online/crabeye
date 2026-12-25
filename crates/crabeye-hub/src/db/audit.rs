@@ -109,6 +109,17 @@ impl Db {
             .ok_or_else(|| DbError::NotFound(id.to_string()))
     }
 
+    /// Finalize every row still `pending` as `failed` with `message` (R4-L1:
+    /// at startup, rows a stopped or crashed hub left behind; no action task
+    /// of this process can own them). Returns how many rows it changed.
+    pub fn audit_fail_stranded(&self, message: &str, finished_at_ms: i64) -> Result<usize, DbError> {
+        Ok(self.conn().execute(
+            "UPDATE audit_log SET status = ?1, result_message = ?2, finished_at_ms = ?3
+             WHERE status = 'pending'",
+            params![ActionStatus::Failed.as_str(), message, finished_at_ms],
+        )?)
+    }
+
     pub fn audit_get(&self, id: &str) -> Result<Option<AuditEntry>, DbError> {
         Ok(self
             .conn()

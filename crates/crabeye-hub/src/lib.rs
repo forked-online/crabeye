@@ -12,7 +12,9 @@ pub use api::{AppState, HubOptions};
 pub use crabeye_proto::{MAX_WS_FRAME_BYTES, PROTOCOL_VERSION};
 
 /// Build state, start background tasks (vitals retention) and serve until
-/// `shutdown` resolves. Live WebSocket sessions are told to close on shutdown.
+/// `shutdown` resolves. Live WebSocket sessions are told to close on shutdown,
+/// then the stop waits up to `shutdown_grace` for action tasks. At start,
+/// audit rows a previous hub left pending are failed ("outcome unknown").
 pub async fn serve(
     listener: tokio::net::TcpListener,
     db: Arc<db::Db>,
@@ -22,6 +24,17 @@ pub async fn serve(
     api::run_db(db.clone(), |db| db.mark_all_offline())
         .await
         .map_err(std::io::Error::other)?;
+    // R4-L1: rows left pending by a hub that stopped or crashed before the
+    // verdict; nothing in this process owns them.
+    let stranded = api::run_db(db.clone(), |db| {
+        db.audit_fail_stranded(api::STRANDED_AUDIT_MESSAGE, db::now_ms())
+    })
+    .await
+    .map_err(std::io::Error::other)?;
+    if stranded > 0 {
+        tracing::warn!("finalized {stranded} audit row(s) left pending by the previous hub as failed (outcome unknown)");
+    }
+    let actions = Arc::new(api::ActionTasks::default());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let state = AppState {
         broker: Arc::new(broker::Broker::new(opts.process_interval_ms)),
@@ -32,7 +45,9 @@ pub async fn serve(
         opts: Arc::new(opts),
         db,
         shutdown: stop_rx.clone(),
+        actions: actions.clone(),
     };
+    let grace = state.opts.shutdown_grace;
 
     let retention_db = state.db.clone();
     let retention_ms = state.opts.vitals_retention_ms;
@@ -60,7 +75,18 @@ pub async fn serve(
             shutdown.await;
             let _ = stop_tx.send(true);
         })
-        .await
+        .await?;
+    // R4-L1: action tasks whose client walked away are not HTTP connections;
+    // wait (bounded) for them to finalize their audit rows. Agent sessions
+    // have closed, so their waits end at once ("agent disconnected").
+    if !actions.wait_idle(grace).await {
+        tracing::warn!(
+            "{} action task(s) still running after {} ms; their rows are failed at the next start",
+            actions.running(),
+            grace.as_millis()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

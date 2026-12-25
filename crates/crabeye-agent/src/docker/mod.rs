@@ -21,7 +21,7 @@ use crabeye_proto::{
 use crate::actions::{now_unix_ms, AsyncActionHandler, BoxFuture, Verdict};
 use crate::config::AgentConfig;
 use engine::{Change, Engine, EngineError};
-use model::{container_protection, container_protection_any, group_stacks, to_info};
+use model::{container_protection_any, group_stacks, to_info};
 
 /// Where the Engine is and what to refuse.
 #[derive(Debug, Clone)]
@@ -209,7 +209,8 @@ impl DockerModule {
     }
 
     /// Order: fresh inspect -> the name the UI showed must still be the name ->
-    /// protection (current name, label, extra list) for stop/restart -> call.
+    /// protection (every listed name and link alias, label, extra list) for
+    /// stop/restart -> call.
     pub async fn execute_container(
         &self,
         id: &ContainerId,
@@ -241,8 +242,29 @@ impl DockerModule {
             ));
         }
         if action.is_disruptive() {
-            if let Some(reason) = container_protection(
-                &current.name,
+            // Every name, like the snapshot and the stack restart (R4-L3): the
+            // inspect name plus every listed name, link aliases included.
+            // Names that cannot be read refuse the action (fail closed).
+            let mut names = vec![current.name.clone()];
+            match engine.names_of(&current.id).await {
+                Ok(Some(listed)) => names.extend(listed),
+                Ok(None) => {
+                    return Verdict::denied(format!(
+                        "{verb} refused for {}: Docker did not list the container, so its \
+                         names cannot all be checked",
+                        current.name
+                    ))
+                }
+                Err(e) => {
+                    return Verdict::denied(format!(
+                        "{verb} refused for {}: could not list the container's names to check \
+                         protection ({e})",
+                        current.name
+                    ))
+                }
+            }
+            if let Some(reason) = container_protection_any(
+                &names,
                 &current.labels,
                 &self.settings.extra_protected_containers,
             ) {

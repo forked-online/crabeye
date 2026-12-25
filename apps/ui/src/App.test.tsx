@@ -157,10 +157,11 @@ describe("App", () => {
     api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
     fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop the demo target" } });
+    const before = (api.listAudit as ReturnType<typeof vi.fn>).mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
     expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent("No reply from the hub (Failed to fetch). The signal may or may not have been sent; check the audit log before retrying.");
     // The audit log is re-read so the operator can see whether it went through.
-    await waitFor(() => expect((api.listAudit as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(1));
+    await waitFor(() => expect((api.listAudit as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(before));
     // Retry once the hub is back: the dialog error and any page banner go away.
     api.submitAction = ok;
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
@@ -227,6 +228,58 @@ describe("App", () => {
     // sign-out itself: the rejected token is dropped from storage.
     await waitFor(() => expect(localStorage.getItem("crabeye.uiToken")).toBeNull());
     expect(api.listNodes).toHaveBeenCalled();
+  });
+
+  it("clears a failed initial node load once the live Fleet arrives", async () => {
+    const api = fakeApi();
+    api.listNodes = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    render(<App api={api} />);
+    expect(await screen.findByText("Failed to fetch")).toBeInTheDocument();
+    api.push({ type: "Fleet", data: { nodes: NODES } });
+    await waitFor(() => expect(screen.queryByText("Failed to fetch")).toBeNull());
+  });
+
+  it("shows one banner per distinct message, without duplicate keys", async () => {
+    const api = fakeApi();
+    api.listNodes = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    api.listAudit = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<App api={api} />);
+    await screen.findAllByText("Failed to fetch");
+    expect(screen.getAllByText("Failed to fetch")).toHaveLength(1);
+    expect(err.mock.calls.some((c) => String(c[0]).includes("same key"))).toBe(false);
+    err.mockRestore();
+  });
+
+  it("hides page error banners while the hub is unreachable (the header already says so)", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    api.drop();
+    api.listAudit = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    api.push({ type: "Audit", data: audit({ id: "y", created_at_ms: 9 }) } as UiServerMessage);
+    await waitFor(() => expect(api.listAudit).toHaveBeenCalled());
+    expect(screen.queryByText("Failed to fetch")).toBeNull();
+  });
+
+  it("disables Stop and marks the table as the last snapshot when the node is offline", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    await screen.findByTestId("proc-row-6819");
+    api.push({ type: "Fleet", data: { nodes: NODES.map((n) => ({ ...n, online: false })) } });
+    const stop = within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" });
+    await waitFor(() => expect(stop).toBeDisabled());
+    expect(screen.getByText(/last snapshot before the node went offline/)).toBeInTheDocument();
   });
 
   it("re-subscribes when another node is selected", async () => {

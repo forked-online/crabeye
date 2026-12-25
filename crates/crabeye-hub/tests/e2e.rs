@@ -327,6 +327,42 @@ async fn rest_and_ui_socket_require_ui_bearer() {
 // ---- 2 + 3. hello/vitals, on-demand stream refcount -------------------------
 
 #[tokio::test]
+async fn database_fault_during_auth_is_503_not_401() {
+    // A broken database must not look like a revoked token: the UI signs out on
+    // 401 and the agent reports "token revoked or wrong".
+    let hub = start_hub().await;
+    let c = reqwest::Client::new();
+    // Wait until the hub is serving before breaking its schema under it.
+    let ok = c
+        .get(hub.http("/api/nodes"))
+        .bearer_auth(&hub.ui_token)
+        .send()
+        .await
+        .expect("send")
+        .status();
+    assert_eq!(ok.as_u16(), 200);
+    let raw = rusqlite::Connection::open(hub._dir.path().join("hub.db")).expect("raw db");
+    raw.execute_batch("DROP TABLE ui_tokens; DROP TABLE nodes;")
+        .expect("break schema");
+    let st = c
+        .get(hub.http("/api/nodes"))
+        .bearer_auth(&hub.ui_token)
+        .send()
+        .await
+        .expect("send")
+        .status();
+    assert_eq!(st.as_u16(), 503);
+    let ui_ws = format!("ws://{}/ws/ui?token={}", hub.addr, hub.ui_token);
+    let err = ws_connect(&ui_ws, None).await.err().expect("ui ws refused");
+    assert_eq!(http_status(err), 503);
+    let err = ws_connect(&hub.agent_url(), Some(&hub.agent_token))
+        .await
+        .err()
+        .expect("agent ws refused");
+    assert_eq!(http_status(err), 503);
+}
+
+#[tokio::test]
 async fn hello_vitals_and_refcounted_process_stream() {
     let hub = start_hub().await;
     let mut agent = fake_agent(&hub).await;

@@ -189,4 +189,9 @@ describe("ActionConfirmModal", () => {
     expect(document.activeElement).toBe(fallback);
     fallback.remove();
   });
+
+  it("disables Cancel while a dispatch is in flight (it could not abort it)", () => {
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+  });
 });

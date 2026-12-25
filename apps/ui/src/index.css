@@ -150,3 +150,13 @@ tr:hover td { background: rgba(56, 189, 248, 0.04); }
   .shell { grid-template-columns: 1fr; }
   .kpis { grid-template-columns: repeat(2, 1fr); }
 }
+
+/* Phones: keep the top bar on one tidy row and stop capability chips from
+   collapsing into a one-chip-wide column inside the scrollable table. */
+@media (max-width: 640px) {
+  header.topbar { padding: 10px 12px; gap: 8px; flex-wrap: wrap; }
+  .brand span { display: none; }
+  .hdr-right { gap: 6px; flex-wrap: wrap; }
+  .hdr-right .btn, .pill-status { white-space: nowrap; font-size: 11px; padding: 4px 8px; }
+  .cap-list { min-width: 210px; }
+}

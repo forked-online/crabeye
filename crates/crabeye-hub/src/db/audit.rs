@@ -121,6 +121,54 @@ impl Db {
             .ok_or_else(|| DbError::NotFound(id.to_string()))
     }
 
+    /// Finalize the rows a stopped or crashed hub left `pending` (R4-L1: at
+    /// startup no action task of this process can own them) as `failed` with
+    /// `message`. Returns how many rows it changed.
+    ///
+    /// Firewall change rows (`ActionRequest::FirewallChange`) are not the
+    /// hub's: the agent's dead-man's switch owns them and the agent re-sends
+    /// their `FirewallResolved` after every reconnect, so a row created after
+    /// `firewall_horizon_ms` stays pending for that resolution. An older one
+    /// (no confirmation window is that long) is failed with
+    /// `firewall_message`; a resolution that still arrives replaces it.
+    pub fn audit_fail_stranded(
+        &self,
+        message: &str,
+        finished_at_ms: i64,
+        firewall_message: &str,
+        firewall_horizon_ms: i64,
+    ) -> Result<usize, DbError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let rows: Vec<(String, String, i64)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, target_json, created_at_ms FROM audit_log WHERE status = 'pending'")?;
+            let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            it.collect::<Result<_, _>>()?
+        };
+        let mut changed = 0;
+        for (id, target, created) in rows {
+            let firewall_change = matches!(
+                serde_json::from_str::<ActionRequest>(&target),
+                Ok(ActionRequest::FirewallChange { .. })
+            );
+            let text = if !firewall_change {
+                message
+            } else if created < firewall_horizon_ms {
+                firewall_message
+            } else {
+                continue;
+            };
+            changed += tx.execute(
+                "UPDATE audit_log SET status = ?2, result_message = ?3, finished_at_ms = ?4
+                 WHERE id = ?1 AND status = 'pending'",
+                params![id, ActionStatus::Failed.as_str(), text, finished_at_ms],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     pub fn audit_get(&self, id: &str) -> Result<Option<AuditEntry>, DbError> {
         Ok(self
             .conn()

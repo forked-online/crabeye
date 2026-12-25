@@ -135,6 +135,9 @@ pub struct FakeUnit {
     pub actions: HashMap<String, String>,
     /// Register the unit with LoadUnit but serve no object at its path.
     pub hide_object: bool,
+    /// `LoadState` (default `loaded`); `not-found` models what real systemd
+    /// answers `LoadUnit` with for a name no unit file provides.
+    pub load_state: String,
 }
 
 pub fn unit(name: &str, active: &str, main_pid: u32) -> FakeUnit {
@@ -152,6 +155,7 @@ pub fn unit(name: &str, active: &str, main_pid: u32) -> FakeUnit {
         deps: HashMap::new(),
         actions: HashMap::new(),
         hide_object: false,
+        load_state: "loaded".into(),
     }
 }
 
@@ -167,6 +171,12 @@ impl FakeUnit {
 
     pub fn alias(mut self, name: &str) -> Self {
         self.aliases.push(name.to_string());
+        self
+    }
+
+    /// Set `LoadState` (`not-found`, `masked`, ...).
+    pub fn load(mut self, state: &str) -> Self {
+        self.load_state = state.to_string();
         self
     }
 
@@ -213,6 +223,8 @@ pub struct FakeState {
     pub hang: bool,
     /// `Subscribe` never answers.
     pub subscribe_hangs: bool,
+    /// `Subscribe` and every job call answer only after this long (slow, not hung).
+    pub call_delay: Duration,
 }
 
 #[derive(Clone)]
@@ -278,6 +290,15 @@ impl FakeManager {
     async fn maybe_hang_call(&self) {
         if self.state.lock().expect("lock").script == JobScript::HangCall {
             std::future::pending::<()>().await;
+        }
+        self.slow().await;
+    }
+
+    /// Answer late by `call_delay` (zero by default).
+    async fn slow(&self) {
+        let d = self.state.lock().expect("lock").call_delay;
+        if !d.is_zero() {
+            tokio::time::sleep(d).await;
         }
     }
 
@@ -371,6 +392,7 @@ impl FakeManager {
         while self.state.lock().expect("lock").subscribe_hangs {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        self.slow().await;
     }
 
     async fn start_unit(
@@ -444,6 +466,7 @@ struct FakeUnitIface {
     id: String,
     names: Vec<String>,
     active: String,
+    load_state: String,
     deps: HashMap<String, Vec<String>>,
     actions: HashMap<String, String>,
 }
@@ -482,7 +505,7 @@ impl FakeUnitIface {
 
     #[zbus(property)]
     fn load_state(&self) -> String {
-        "loaded".into()
+        self.load_state.clone()
     }
 
     #[zbus(property)]
@@ -610,6 +633,7 @@ impl FakeSystemd {
             lookup_fails: false,
             hang: false,
             subscribe_hangs: false,
+            call_delay: Duration::ZERO,
         }));
         let conn = zbus::connection::Builder::address(bus.address().as_str())
             .name("org.freedesktop.systemd1")
@@ -645,6 +669,7 @@ impl FakeSystemd {
                     id: u.id.clone().unwrap_or_else(|| u.name.clone()),
                     names: u.all_names(),
                     active: u.active.clone(),
+                    load_state: u.load_state.clone(),
                     deps: u.deps.clone(),
                     actions: u.actions.clone(),
                 },
@@ -695,6 +720,11 @@ impl FakeSystemd {
 
     pub fn set_subscribe_hangs(&self, hangs: bool) {
         self.state.lock().expect("lock").subscribe_hangs = hangs;
+    }
+
+    /// Make `Subscribe` and the job calls answer `d` late.
+    pub fn set_call_delay(&self, d: Duration) {
+        self.state.lock().expect("lock").call_delay = d;
     }
 
     pub fn set_lookup_fails(&self, fails: bool) {

@@ -536,6 +536,32 @@ fn the_canonical_name_and_the_label_in_any_case() {
 }
 
 #[tokio::test]
+async fn a_single_container_action_checks_every_name_like_the_snapshot_and_the_stack() {
+    // R4-L3: execute_container checked protection on the inspect name only,
+    // while the snapshot and the stack restart use every listed name and the
+    // alias part of link names. A container linked as `/web/crabeye-db`
+    // shows as protected but could still be stopped one by one.
+    let mut db = container(6, "s-db-1", "running");
+    db.aliases = vec!["/s-web-1/crabeye-db".into()];
+    let fake = FakeDocker::start(vec![db]).await;
+    let m = module(&fake).await;
+    let snap = m.snapshot().await;
+    assert!(
+        snap.containers.iter().any(|c| c.name == "s-db-1" && c.protected_reason.is_some()),
+        "the snapshot calls it protected"
+    );
+    for action in [DockerContainerAction::Stop, DockerContainerAction::Restart] {
+        let v = m.execute_container(&cid(6), "s-db-1", action).await;
+        assert_eq!(v.status, ActionStatus::Denied, "{action:?}: {v:?}");
+        assert!(v.message.contains("crabeye-"), "{v:?}");
+    }
+    assert!(fake.calls().is_empty(), "no Engine write: {:?}", fake.calls());
+    // Start stays allowed for protected containers.
+    let v = m.execute_container(&cid(6), "s-db-1", DockerContainerAction::Start).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+}
+
+#[tokio::test]
 async fn link_names_listed_first_and_label_case_do_not_hide_protection() {
     let mut hub = container(1, "crabeye-hub", "running");
     hub.aliases = vec!["/app/hub".into()];

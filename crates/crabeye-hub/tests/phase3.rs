@@ -40,9 +40,15 @@ struct Hub {
 }
 
 async fn start_hub_with(opts: HubOptions) -> Hub {
+    start_hub_seeded(opts, |_, _| {}).await
+}
+
+/// A hub whose database `seed` fills (node id given) before `serve` starts.
+async fn start_hub_seeded(opts: HubOptions, seed: impl FnOnce(&Db, &str)) -> Hub {
     let dir = tempfile::tempdir().expect("tmp");
     let db = Arc::new(Db::open(&dir.path().join("hub.db")).expect("db"));
     let (node, agent_token) = db.create_node("vps").expect("node");
+    seed(&db, &node.id);
     let (_, ui_token) = db.create_ui_token("ui").expect("ui token");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -553,6 +559,92 @@ async fn a_client_that_walks_away_mid_firewall_apply_still_gets_the_countdown_re
     let e = row_when(&hub, &id, Duration::from_secs(3), |e| e.status != ActionStatus::Pending)
         .await
         .expect("the row is finalized, not left pending");
+    assert_eq!(e.status, ActionStatus::RolledBack, "{e:?}");
+    assert_eq!(e.report, Some(ActionReport::FirewallResolution(res)));
+}
+
+#[tokio::test]
+async fn the_startup_sweep_leaves_live_firewall_changes_to_their_resolution() {
+    // Phase 2's startup sweep fails every row a previous hub left pending.
+    // A firewall change row is different: it stays pending while the agent's
+    // dead-man's switch runs (and the agent re-sends its resolution after a
+    // reconnect), so failing it at startup made the later FirewallResolved hit
+    // Conflict and be dropped. Only rows older than any possible switch
+    // window are failed, with a message of their own.
+    let ban = ActionRequest::BanIp { jail: sshd(), ip: "198.51.100.7".parse().expect("ip") };
+    let mut ids: Vec<String> = Vec::new();
+    let hub = start_hub_seeded(HubOptions::default(), |db, node| {
+        let live = db.audit_create_pending("ui-token:ui", node, &ActionRequest::FirewallChange { change: allow(8443) }, "live").expect("pending");
+        let p = pending(&live.id, allow(8443), 60_000);
+        db.audit_attach_report(&live.id, &ActionReport::FirewallPending(p)).expect("attach");
+        let undispatched = db.audit_create_pending("ui-token:ui", node, &ActionRequest::FirewallChange { change: allow(9443) }, "no report").expect("pending");
+        let old = db.audit_create_pending("ui-token:ui", node, &ActionRequest::FirewallChange { change: allow(7443) }, "old").expect("pending");
+        let confirm = db
+            .audit_create_pending("ui-token:ui", node, &ActionRequest::ConfirmFirewallChange { change_id: ChangeId::parse(&live.id).expect("id") }, "confirm")
+            .expect("pending");
+        let banned = db.audit_create_pending("ui-token:ui", node, &ban, "ban").expect("pending");
+        ids = vec![live.id, undispatched.id, old.id, confirm.id, banned.id];
+    })
+    .await;
+    // Age the old change row past every possible confirmation window.
+    {
+        let raw = rusqlite::Connection::open(hub._dir.path().join("hub.db")).expect("raw");
+        let _ = raw.busy_timeout(Duration::from_secs(5));
+        raw.execute(
+            "UPDATE audit_log SET created_at_ms = created_at_ms - 3600000 WHERE id = ?1",
+            [&ids[2]],
+        )
+        .expect("age");
+    }
+    // serve() swept at start, before the row was aged: start a second hub on
+    // the same database to see the sweep act on the aged row.
+    drop(hub._stop);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let db = hub.db.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve_db = db.clone();
+    tokio::spawn(async move {
+        crabeye_hub::serve(listener, serve_db, HubOptions::default(), async {
+            let _ = stopped.await;
+        })
+        .await
+        .expect("serve");
+    });
+    let hub = Hub { addr, db, agent_token: hub.agent_token, node_id: hub.node_id, ui_token: hub.ui_token, _stop: stop, _dir: hub._dir };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let rows = audit_rows(&hub).await;
+    let row = |id: &str| rows.iter().find(|r| r.id == id).cloned().expect("row");
+    assert_eq!(row(&ids[0]).status, ActionStatus::Pending, "a live change waits for its resolution: {:?}", row(&ids[0]));
+    assert!(matches!(row(&ids[0]).report, Some(ActionReport::FirewallPending(_))), "the countdown report is kept");
+    assert_eq!(row(&ids[1]).status, ActionStatus::Pending, "a recent change may have reached the agent: {:?}", row(&ids[1]));
+    let old = row(&ids[2]);
+    assert_eq!(old.status, ActionStatus::Failed, "{old:?}");
+    assert!(
+        old.result_message.as_deref().unwrap_or_default().contains("firewall change"),
+        "its own message: {old:?}"
+    );
+    for id in &ids[3..] {
+        let r = row(id);
+        assert_eq!(r.status, ActionStatus::Failed, "hub-owned rows are failed as in Phase 2: {r:?}");
+        assert_eq!(r.result_message.as_deref(), Some("hub restarted before the verdict; outcome unknown"));
+    }
+
+    // The agent reconnects and re-sends the resolution of the live change.
+    let mut agent = fake_agent(&hub).await;
+    let res = FirewallChangeResolution {
+        change_id: ChangeId::parse(&ids[0]).expect("id"),
+        change: allow(8443),
+        outcome: FirewallChangeOutcome::RolledBackHubLost,
+        message: "rolled back (the agent lost its hub connection); previous rules restored".into(),
+        finished_at_ms: 7_000,
+    };
+    send(&mut agent, &AgentMessage::FirewallResolved(res.clone())).await;
+    let e = row_when(&hub, &ids[0], Duration::from_secs(3), |e| e.status != ActionStatus::Pending)
+        .await
+        .expect("finalized by the resolution");
     assert_eq!(e.status, ActionStatus::RolledBack, "{e:?}");
     assert_eq!(e.report, Some(ActionReport::FirewallResolution(res)));
 }

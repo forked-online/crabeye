@@ -512,6 +512,42 @@ pub fn units() -> Vec<UnitSpec> {
             0,
         ),
         u(
+            System,
+            "systemd-poweroff.service",
+            "System Power Off",
+            Service,
+            Inactive,
+            "static",
+            None,
+            "systemd",
+            NO_LOG,
+            0,
+        ),
+        u(
+            System,
+            "systemd-reboot.service",
+            "System Reboot",
+            Service,
+            Inactive,
+            "static",
+            None,
+            "systemd",
+            NO_LOG,
+            0,
+        ),
+        u(
+            System,
+            "systemd-halt.service",
+            "System Halt",
+            Service,
+            Inactive,
+            "static",
+            None,
+            "systemd",
+            NO_LOG,
+            0,
+        ),
+        u(
             User,
             "syncthing.service",
             "Syncthing - Open Source Continuous File Synchronization",
@@ -551,6 +587,26 @@ pub fn units() -> Vec<UnitSpec> {
             0,
         ),
     ]
+}
+
+/// The services behind the power targets. Real systemd keeps them loaded
+/// (inactive) with `DefaultDependencies=no` and `Requires=shutdown.target`, so
+/// `shutdown.target` is `RequiredBy=` them (R4-M2: every default-dependency
+/// service `Conflicts=shutdown.target`, so a start's stop walk reaches them).
+pub const POWER_SERVICES: &[&str] = &[
+    "systemd-poweroff.service",
+    "systemd-reboot.service",
+    "systemd-halt.service",
+];
+
+/// True when the simulated Manager lists the unit (`ListUnits*`). Targets,
+/// the slice and the power services are graph-only: they answer `LoadUnit`
+/// and `GetAll` so the agent's guard sees the real shape, but stay out of the
+/// showcase's Services tab. (Real systemd lists loaded inactive units too; the
+/// agent refuses every verb on them by name.)
+pub fn is_listed(spec: &UnitSpec) -> bool {
+    !matches!(spec.kind, UnitKind::Target | UnitKind::Slice)
+        && !(spec.scope == SimScope::System && POWER_SERVICES.contains(&spec.name))
 }
 
 /// systemd aliases (`Names` beyond the `Id`), like the `Alias=` the real
@@ -593,7 +649,9 @@ pub fn unit_graph(all: &[UnitSpec], scope: SimScope, name: &str) -> UnitGraph {
         return g;
     };
     let sliced = |u: &UnitSpec| {
-        u.scope == SimScope::System && matches!(u.kind, UnitKind::Service | UnitKind::Oneshot)
+        u.scope == SimScope::System
+            && matches!(u.kind, UnitKind::Service | UnitKind::Oneshot)
+            && !POWER_SERVICES.contains(&u.name)
     };
     if sliced(spec) {
         g.requires.push("system.slice".into());
@@ -608,6 +666,12 @@ pub fn unit_graph(all: &[UnitSpec], scope: SimScope, name: &str) -> UnitGraph {
     }
     if scope == SimScope::System && name == "poweroff.target" {
         g.requires.push("systemd-poweroff.service".into());
+    }
+    if scope == SimScope::System && name == "shutdown.target" {
+        g.required_by = POWER_SERVICES.iter().map(|s| s.to_string()).collect();
+    }
+    if scope == SimScope::System && POWER_SERVICES.contains(&name) {
+        g.requires.push("shutdown.target".into());
     }
     // The packaged docker.service: Requires=docker.socket (a socket stop
     // cascades to the daemon) and Wants=containerd.service.

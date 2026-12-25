@@ -18,6 +18,8 @@ interface Props {
   streams: StreamHub;
   /** Node offline or hub unreachable: every action is disabled. */
   actionsDisabledReason: string | null;
+  /** Red: accepted, not shown yet. */
+  unavailable?: string | null;
   onAction(container: DockerContainerInfo, action: DockerContainerAction): void;
   onStackRestart(stack: ComposeStack, members: DockerContainerInfo[]): void;
   onOpenLogs(container: DockerContainerInfo): void;

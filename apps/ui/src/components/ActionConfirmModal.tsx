@@ -37,6 +37,8 @@ interface Props {
   unavailableReason?: string | null;
   /** Where focus goes on close when the element that opened the modal is gone (e.g. the stopped row). */
   focusFallback?: () => HTMLElement | null;
+  /** Red: accepted, not offered yet. */
+  onOpenLogs?: () => void;
   onConfirm(choice: { request: ActionRequest; reason: string }): void;
   onClose(): void;
 }

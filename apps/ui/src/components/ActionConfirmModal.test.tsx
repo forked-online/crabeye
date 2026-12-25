@@ -433,4 +433,33 @@ describe("ActionConfirmModal for Phase 2 targets", () => {
     expect(report).toHaveTextContent("Failed (1)");
     expect(report).toHaveTextContent("monitoring-prometheus-1: 404 no such container");
   });
+
+  // ---- round 1 (G3-L3, G3-L5) ----
+
+  it("after a failed unit action, offers the unit's logs", () => {
+    const onOpenLogs = vi.fn();
+    const target: ConfirmTarget = { kind: "unit", unit: UNITS.find((u) => u.name === "certbot.service")!, action: "start" };
+    const failed = audit({ id: "f", status: "failed", result_message: "start system/certbot.service: job result 'failed'", target: { kind: "SystemdUnit", unit: { scope: { kind: "System" }, name: "certbot.service" }, action: "start" } });
+    const { rerender } = render(<ActionConfirmModal nodeName="vps" target={target} busy={false} outcome={failed} onOpenLogs={onOpenLogs} onConfirm={() => {}} onClose={() => {}} />);
+    const hint = screen.getByTestId("outcome-logs-hint");
+    expect(hint).toHaveTextContent("Open the unit's logs for details.");
+    fireEvent.click(within(hint).getByRole("button", { name: "Open logs" }));
+    expect(onOpenLogs).toHaveBeenCalledTimes(1);
+    // Not on success, and not for a process.
+    rerender(<ActionConfirmModal nodeName="vps" target={target} busy={false} outcome={{ ...failed, status: "succeeded" }} onOpenLogs={onOpenLogs} onConfirm={() => {}} onClose={() => {}} />);
+    expect(screen.queryByTestId("outcome-logs-hint")).toBeNull();
+    rerender(<ActionConfirmModal nodeName="vps" target={P_SLEEP} busy={false} outcome={failed} onOpenLogs={onOpenLogs} onConfirm={() => {}} onClose={() => {}} />);
+    expect(screen.queryByTestId("outcome-logs-hint")).toBeNull();
+  });
+
+  it("keeps unit, container and stack reason placeholders short enough for a phone", () => {
+    const unit: ConfirmTarget = { kind: "unit", unit: UNITS[0]!, action: "restart" };
+    const { rerender } = render(<ActionConfirmModal nodeName="vps" target={unit} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    const ph = () => screen.getByLabelText(/Audit reason/).getAttribute("placeholder") ?? "";
+    expect(ph()).toBe("Why restart nginx.service?");
+    rerender(<ActionConfirmModal nodeName="vps" target={{ kind: "container", container: CONTAINERS[0]!, action: "stop" }} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    expect(ph().length).toBeLessThanOrEqual(36);
+    rerender(<ActionConfirmModal nodeName="vps" target={{ kind: "stack", stack: STACKS[0]!, members: [] }} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    expect(ph()).toMatch(/^Why restart the \S+ stack\?$/);
+  });
 });

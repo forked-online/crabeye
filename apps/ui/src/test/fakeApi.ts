@@ -16,6 +16,7 @@ export function fakeApi(nodes: NodeSummary[] = NODES) {
     push(m: UiServerMessage): void;
     drop(): void;
     reopen(): void;
+    silence(silent: boolean): void;
     subscribed: string[];
     topics: string[];
     holds(node: string, topic: StreamTopic): boolean;
@@ -49,6 +50,7 @@ export function fakeApi(nodes: NodeSummary[] = NODES) {
     push: (m) => act(() => handlers?.onMessage(m)),
     drop: () => act(() => handlers?.onClose?.()),
     reopen: () => act(() => handlers?.onOpen?.()),
+    silence: (silent) => act(() => handlers?.onSilence?.(silent)),
   };
   return api;
 }

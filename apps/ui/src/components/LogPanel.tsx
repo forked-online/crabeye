@@ -21,6 +21,8 @@ interface Props {
   subtitle?: string;
   /** The confirm modal is open on top: no focus, no clicks, no Escape. */
   blocked?: boolean;
+  /** Red: accepted, not shown yet. */
+  staleReason?: string | null;
   onClose(): void;
 }
 

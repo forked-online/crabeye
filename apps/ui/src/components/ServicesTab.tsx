@@ -19,6 +19,8 @@ interface Props {
   streams: StreamHub;
   /** Node offline or hub unreachable: every action is disabled. */
   actionsDisabledReason: string | null;
+  /** Red: accepted, not shown yet. */
+  unavailable?: string | null;
   onAction(unit: SystemdUnitInfo, action: SystemdUnitAction, readOnly: string | null): void;
   onOpenLogs(unit: SystemdUnitInfo): void;
   onPid(pid: number): void;

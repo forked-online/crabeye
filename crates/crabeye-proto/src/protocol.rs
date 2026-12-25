@@ -354,6 +354,10 @@ pub enum UiServerMessage {
         topic: StreamTopic,
         message: String,
     },
+    /// Sent on a fleet tick when the fleet cannot be read (database fault), so
+    /// a UI socket hears from a live hub at least every tick (2 s); the UI
+    /// marks the hub "not responding" after 8 s without any frame.
+    Heartbeat { ts_unix_ms: i64 },
 }
 
 /// How long a `/ws/ui` ticket stays valid.
@@ -895,6 +899,11 @@ mod tests {
             topic,
             message: "journalctl: permission denied".into(),
         });
+        round_trip(UiServerMessage::Heartbeat { ts_unix_ms: 5 });
+        assert_eq!(
+            encode(&UiServerMessage::Heartbeat { ts_unix_ms: 5 }).expect("encode"),
+            r#"{"type":"Heartbeat","data":{"ts_unix_ms":5}}"#
+        );
         round_trip(UiServerMessage::SystemdUnits {
             node_id: "n".into(),
             snapshot: SystemdUnitsSnapshot {

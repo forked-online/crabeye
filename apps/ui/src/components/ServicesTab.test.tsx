@@ -162,4 +162,23 @@ describe("ServicesTab", () => {
     expect(within(r).getByRole("button", { name: "Restart sshd.service" })).toBeDisabled();
     expect(within(r).getByRole("button", { name: "Start sshd.service" })).toBeEnabled();
   });
+
+  // ---- round 1 (G3-L5, G3-L8, G2-L12) ----
+
+  it("hides the filter chips and search when no scope is available and nothing is listed", () => {
+    const { push } = setup({ unavailable: "systemd is not available to this node's agent" });
+    expect(screen.getByTestId("services-waiting")).toHaveTextContent("systemd is not available to this node's agent");
+    push({
+      type: "SystemdUnits",
+      data: {
+        node_id: "n-1",
+        snapshot: unitsSnapshot({ scopes: [{ scope: { kind: "System" }, state: "Unavailable", detail: "no /run/dbus/system_bus_socket" }], units: [] }),
+      },
+    });
+    expect(screen.queryByRole("searchbox", { name: "Search units" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Failed" })).toBeNull();
+    push({ type: "SystemdUnits", data: { node_id: "n-1", snapshot: unitsSnapshot() } });
+    expect(screen.getByRole("searchbox", { name: "Search units" })).toHaveAttribute("placeholder", "Filter units…");
+    expect(screen.getByRole("button", { name: "Failed" })).toBeVisible();
+  });
 });

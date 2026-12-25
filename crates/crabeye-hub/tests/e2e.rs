@@ -448,6 +448,34 @@ async fn fleet_database_fault_never_pushes_an_empty_fleet_to_ui_sockets() {
 }
 
 #[tokio::test]
+async fn a_ui_socket_hears_a_heartbeat_every_tick_while_the_fleet_cannot_be_read() {
+    let hub = start_hub_with(HubOptions {
+        fleet_push_every: Duration::from_millis(100),
+        ..HubOptions::default()
+    })
+    .await;
+    let mut ui = ui_connect(&hub).await;
+    let first: UiServerMessage = recv(&mut ui, Duration::from_secs(5)).await.expect("fleet");
+    assert!(matches!(first, UiServerMessage::Fleet { .. }));
+    let raw = rusqlite::Connection::open(hub._dir.path().join("hub.db")).expect("raw db");
+    raw.execute_batch("DROP TABLE vitals_samples; DROP TABLE audit_log; DROP TABLE nodes;")
+        .expect("break schema");
+    let mut beats = 0;
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match recv::<UiServerMessage>(&mut ui, left).await {
+            Some(UiServerMessage::Heartbeat { ts_unix_ms }) => {
+                assert!(ts_unix_ms > 0);
+                beats += 1;
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert!(beats >= 5, "{beats} heartbeats in 1.2 s at a 100 ms tick");
+}
+
+#[tokio::test]
 async fn revoked_nodes_are_left_out_of_the_fleet() {
     let hub = start_hub().await;
     assert_eq!(nodes(&hub).await.len(), 1);

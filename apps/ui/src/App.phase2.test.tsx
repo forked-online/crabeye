@@ -108,7 +108,8 @@ describe("App tab shell", () => {
   it("keeps the selected tab in the URL hash across a reload, without disturbing the #token= hand-off", async () => {
     const first = await boot();
     fireEvent.click(tab("Docker Stacks"));
-    expect(window.location.hash).toBe("#tab=docker");
+    // The selected node goes along (round 1, G3-L1).
+    expect(window.location.hash).toBe("#tab=docker&node=n-1");
     first.unmount();
     await boot();
     expect(tab("Docker Stacks")).toHaveAttribute("aria-selected", "true");
@@ -275,5 +276,132 @@ describe("PID deep-link", () => {
     api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 2, socket_visibility: "Full", processes: [...PROCESSES, proc({ pid: 77 })] } });
     expect(await screen.findByTestId("proc-row-2310")).toHaveAttribute("aria-current", "true");
     expect(screen.queryByTestId("pid-notice")).toBeNull();
+  });
+
+  // ---- round 1 (G3-M2, G2-L12, G3-L1, G3-L3, G3-L4, G3-L7) ----
+
+  it("marks a silent hub as not responding: banners, pills and disabled actions, until a frame arrives", async () => {
+    const api = fakeApi(NODES.map((n) => ({ ...n, online: true })));
+    await boot(api);
+    api.push(processes());
+    expect(screen.getByTestId("hub-conn")).toHaveTextContent("Hub Connected");
+    api.silence(true);
+    expect(screen.getByTestId("hub-conn")).toHaveTextContent("Hub not responding");
+    expect(screen.getByText(/Hub not responding: last known/)).toBeInTheDocument();
+    expect(screen.getByText(/Hub not responding: showing the last snapshot/)).toBeInTheDocument();
+    const stop = screen.getAllByRole("button", { name: "Stop" })[0]!;
+    expect(stop).toBeDisabled();
+    expect(stop).toHaveAttribute("title", "Hub not responding");
+    api.silence(false);
+    expect(screen.getByTestId("hub-conn")).toHaveTextContent("Hub Connected");
+    expect(screen.queryByText(/Hub not responding/)).toBeNull();
+  });
+
+  it("restores the tab and the node from the hash on reload, and a node click writes both", async () => {
+    window.location.hash = "#tab=services&node=n-2";
+    const api = fakeApi(NODES.map((n) => ({ ...n, online: true })));
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    await waitFor(() => expect(api.subscribed).toEqual(["n-2"]));
+    expect(tab("Services")).toHaveAttribute("aria-selected", "true");
+    expect(api.holds("n-2", { kind: "SystemdUnits" })).toBe(true);
+    fireEvent.click(screen.getByTestId("node-card-n-1"));
+    expect(window.location.hash).toBe("#tab=services&node=n-1");
+  });
+
+  it("falls back to the first online node when the hashed node is gone", async () => {
+    window.location.hash = "#tab=docker&node=gone";
+    const api = fakeApi();
+    render(<App api={api} />);
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    expect(tab("Docker Stacks")).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("points aria-controls only at panels that are rendered", async () => {
+    await boot();
+    expect(tab("Processes & Permissions")).toHaveAttribute("aria-controls", "panel-processes");
+    expect(document.getElementById("panel-processes")).not.toBeNull();
+    for (const name of ["Services", "Docker Stacks", "Security", "Storage & SMART"]) {
+      expect(tab(name)).not.toHaveAttribute("aria-controls");
+    }
+    fireEvent.click(tab("Services"));
+    expect(tab("Services")).toHaveAttribute("aria-controls", "panel-services");
+    expect(document.getElementById("panel-services")).not.toBeNull();
+  });
+
+  it("says why Services and Docker stay empty for an offline node or an agent without systemd/Docker instead of waiting forever", async () => {
+    const api = fakeApi();
+    await boot(api);
+    fireEvent.click(tab("Services"));
+    expect(screen.getByTestId("services-waiting")).toHaveTextContent(/systemd is not available to this node's agent/);
+    fireEvent.click(tab("Docker Stacks"));
+    expect(screen.getByTestId("docker-waiting")).toHaveTextContent(/Docker is not available to this node's agent/);
+    fireEvent.click(screen.getByTestId("node-card-n-2"));
+    expect(screen.getByTestId("docker-waiting")).toHaveTextContent(/This node is offline/);
+    fireEvent.click(tab("Services"));
+    expect(screen.getByTestId("services-waiting")).toHaveTextContent(/This node is offline/);
+  });
+
+  it("offers the unit's logs after a failed start, and opens them", async () => {
+    const api = fakeApi(NODES.map((n) => ({ ...n, online: true })));
+    api.submitAction = vi.fn(async (nodeId, submission) => ({
+      id: "f1",
+      created_at_ms: 9,
+      finished_at_ms: 10,
+      actor: "ui-token:demo-ui",
+      node_id: nodeId,
+      action_type: "SystemdUnit(start)",
+      target: submission.request,
+      reason: submission.reason,
+      status: "failed" as const,
+      result_message: "start system/certbot.service: job result 'failed'",
+    }));
+    await boot(api);
+    fireEvent.click(tab("Services"));
+    api.push({ type: "SystemdUnits", data: { node_id: "n-1", snapshot: unitsSnapshot() } });
+    fireEvent.click(screen.getByRole("button", { name: "Start certbot.service" }));
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "renew" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+    const hint = await screen.findByTestId("outcome-logs-hint");
+    expect(hint).toHaveTextContent("Open the unit's logs for details.");
+    fireEvent.click(within(hint).getByRole("button", { name: "Open logs" }));
+    expect(screen.queryByRole("dialog", { name: /Confirm/ })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "Logs: certbot.service" })).toBeInTheDocument();
+    expect(api.holds("n-1", { kind: "Logs", source: { kind: "Unit", unit: { scope: { kind: "System" }, name: "certbot.service" } } })).toBe(true);
+  });
+
+  it("tells the open log panel when the hub is down or silent", async () => {
+    const api = fakeApi(NODES.map((n) => ({ ...n, online: true })));
+    await boot(api);
+    fireEvent.click(tab("Services"));
+    api.push({ type: "SystemdUnits", data: { node_id: "n-1", snapshot: unitsSnapshot() } });
+    fireEvent.click(screen.getAllByRole("button", { name: /^nginx\.service/ })[0]!);
+    expect(screen.queryByTestId("log-stale")).toBeNull();
+    api.silence(true);
+    expect(screen.getByTestId("log-stale")).toHaveTextContent(/Hub not responding: no new lines arrive/);
+    api.silence(false);
+    api.drop();
+    expect(screen.getByTestId("log-stale")).toHaveTextContent(/Hub unreachable/);
+  });
+
+  it("on phones, brings the tab content into view after a tab or node change", async () => {
+    const mm = vi.fn((q: string) => ({ matches: q.includes("960px"), media: q, addEventListener() {}, removeEventListener() {} }));
+    vi.stubGlobal("matchMedia", mm);
+    const spy = vi.fn();
+    const orig = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = spy;
+    try {
+      await boot();
+      expect(spy).not.toHaveBeenCalled(); // never on page load: the fleet list comes first
+      fireEvent.click(tab("Services"));
+      expect(spy).toHaveBeenCalled();
+      expect((spy.mock.contexts[0] as Element).id).toBe("node-views");
+      spy.mockClear();
+      fireEvent.click(screen.getByTestId("node-card-n-2"));
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      Element.prototype.scrollIntoView = orig;
+      vi.unstubAllGlobals();
+    }
   });
 });

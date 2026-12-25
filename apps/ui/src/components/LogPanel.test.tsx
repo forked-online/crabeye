@@ -210,4 +210,11 @@ describe("LogPanel", () => {
     expect(body.scrollTop).toBe(1000);
     expect(screen.queryByText(/Autoscroll paused/)).toBeNull();
   });
+
+  it("says when the hub is down or silent (no new lines can arrive)", () => {
+    const { rerender, props } = setup();
+    expect(screen.queryByTestId("log-stale")).toBeNull();
+    rerender(<LogPanel {...props} staleReason="Hub not responding" />);
+    expect(screen.getByTestId("log-stale")).toHaveTextContent("Hub not responding: no new lines arrive until it answers");
+  });
 });

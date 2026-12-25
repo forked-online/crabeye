@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { actionTimeoutMs, CONTAINER_ACTION_TIMEOUT_MS, createHubApi, hubStackWaitMs, REQUEST_TIMEOUT_MS, STACK_RESTART_TIMEOUT_MS } from "./client";
+import {
+  actionTimeoutMs,
+  CONTAINER_ACTION_TIMEOUT_MS,
+  createHubApi,
+  HUB_RECONNECT_AFTER_MS,
+  HUB_SILENT_AFTER_MS,
+  hubStackWaitMs,
+  REQUEST_TIMEOUT_MS,
+  STACK_RESTART_TIMEOUT_MS,
+} from "./client";
 
 describe("createHubApi", () => {
   afterEach(() => {
@@ -120,6 +129,45 @@ describe("live connection (ws-ticket)", () => {
     expect(ws.url).not.toContain("ce_ui_secret");
     expect(ws.url).not.toContain("token=");
     conn.close();
+  });
+
+  it("marks a quiet socket silent after 8 s, clears it on the next frame, and reconnects after 20 s of silence", async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ticket: `ce_wst_${++n}`, expires_in_ms: 30000 }), { status: 200 })));
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    const onSilence = vi.fn();
+    const onClose = vi.fn();
+    const onMessage = vi.fn();
+    const conn = api.connect({ onMessage, onClose, onSilence });
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0]!;
+    ws.readyState = 1;
+    ws.onopen?.();
+    // Frames every 2 s: never silent.
+    for (let i = 0; i < 5; i++) {
+      await vi.advanceTimersByTimeAsync(2000);
+      ws.onmessage?.({ data: JSON.stringify({ type: "Fleet", data: { nodes: [] } }) });
+    }
+    expect(onSilence).not.toHaveBeenCalled();
+    // A hung hub (SIGSTOP): nothing for 8 s.
+    await vi.advanceTimersByTimeAsync(HUB_SILENT_AFTER_MS + 1000);
+    expect(onSilence).toHaveBeenLastCalledWith(true);
+    expect(onClose).not.toHaveBeenCalled();
+    // It wakes up: one frame clears the flag.
+    ws.onmessage?.({ data: JSON.stringify({ type: "Heartbeat", data: { ts_unix_ms: 1 } }) });
+    expect(onSilence).toHaveBeenLastCalledWith(false);
+    expect(onMessage).toHaveBeenLastCalledWith({ type: "Heartbeat", data: { ts_unix_ms: 1 } });
+    // Hung for good: after 20 s the socket is dropped and a new one opens.
+    await vi.advanceTimersByTimeAsync(HUB_RECONNECT_AFTER_MS + 1000);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(ws.readyState).toBe(3);
+    expect(ws.onmessage).toBeNull();
+    await vi.advanceTimersByTimeAsync(2100);
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    conn.close();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("gets a fresh ticket for every reconnect", async () => {

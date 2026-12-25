@@ -11,7 +11,19 @@ export interface LiveHandlers {
   onMessage(msg: UiServerMessage): void;
   onOpen?(): void;
   onClose?(): void;
+  /**
+   * The open socket went quiet for {@link HUB_SILENT_AFTER_MS} (true) or a
+   * frame arrived again (false). The hub sends a Fleet frame (or a Heartbeat
+   * when the fleet cannot be read) every 2 s, so silence means a hung hub or a
+   * half-open connection.
+   */
+  onSilence?(silent: boolean): void;
 }
+
+/** No frame for this long on an open socket: the hub is "not responding". */
+export const HUB_SILENT_AFTER_MS = 8_000;
+/** No frame for this long: drop the socket and reconnect. */
+export const HUB_RECONNECT_AFTER_MS = 20_000;
 
 export interface LiveConnection {
   /** Phase 1 process stream of one node. */
@@ -148,6 +160,9 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
       const send = (msg: UiClientMessage) => {
         if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
       };
+      // Red: no silence watchdog yet.
+      const heard = () => {};
+      const watchdog = setInterval(() => {}, 60_000);
       const reconnect = () => {
         if (!closed) retry = setTimeout(() => void open(), 2000);
       };
@@ -167,11 +182,13 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
         const sock = new WebSocket(`${wsBase}?ticket=${encodeURIComponent(ticket)}`);
         ws = sock;
         sock.onopen = () => {
+          heard();
           for (const id of wanted) send({ type: "SubscribeNode", data: { node_id: id } });
           for (const t of topics.values()) send({ type: "Subscribe", data: { node_id: t.nodeId, topic: t.topic } });
           handlers.onOpen?.();
         };
         sock.onmessage = (ev) => {
+          heard();
           try {
             handlers.onMessage(JSON.parse(String(ev.data)) as UiServerMessage);
           } catch {
@@ -216,6 +233,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
         close() {
           closed = true;
           if (retry) clearTimeout(retry);
+          clearInterval(watchdog);
           ws?.close();
         },
       };

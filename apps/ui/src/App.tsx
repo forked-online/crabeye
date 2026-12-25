@@ -72,6 +72,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [connected, setConnected] = useState(false);
+  const [everConnected, setEverConnected] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [target, setTarget] = useState<ProcessInfo | null>(null);
   const [busy, setBusy] = useState(false);
@@ -103,7 +104,10 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     }, fail);
     refreshAudit();
     const conn = api.connect({
-      onOpen: () => setConnected(true),
+      onOpen: () => {
+        setConnected(true);
+        setEverConnected(true);
+      },
       onClose: () => setConnected(false),
       onMessage: (msg) => {
         switch (msg.type) {
@@ -183,7 +187,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
             <h1>Crabeye</h1>
             <span className="tagline">Tailscale Fleet Command Center · </span>
             <span data-testid="hub-conn" role="status" className={`hub-conn ${connected ? "" : "warn"}`}>
-              {connected ? "Hub Connected" : "Hub Reconnecting…"} ({hubLabel})
+              {connected ? "Hub Connected" : everConnected ? "Hub Reconnecting…" : "Connecting to hub…"} ({hubLabel})
             </span>
           </div>
         </div>

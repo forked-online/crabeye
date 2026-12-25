@@ -142,7 +142,13 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentMessage>();
     let writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            let Ok(frame) = text(&msg) else { continue };
+            let frame = match text(&msg) {
+                Ok(frame) => frame,
+                Err(e) => {
+                    tracing::warn!("could not encode agent frame: {e}");
+                    continue;
+                }
+            };
             if sink.send(frame).await.is_err() {
                 break;
             }
@@ -212,7 +218,9 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                         tokio::task::spawn_blocking(move || {
                             let result = runner.execute(&action_id, &request);
                             tracing::info!(action_id = %result.action_id, status = ?result.status, "{}", result.message);
-                            let _ = tx.send(AgentMessage::ActionResult(result));
+                            if tx.send(AgentMessage::ActionResult(result)).is_err() {
+                                tracing::warn!("hub connection closed before the action result could be sent; the hub times the action out");
+                            }
                         });
                     }
                     Ok(HubMessage::Welcome { .. }) => {}

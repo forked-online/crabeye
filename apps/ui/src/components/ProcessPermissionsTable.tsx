@@ -7,16 +7,21 @@ import { cgroupLabel, commandLine, formatRss, hasPublicListener, HIGH_PRIVILEGE_
 /** Chips shown before the "+N more" toggle, so full-capability root rows stay one line tall. */
 export const MAX_CAP_CHIPS = 4;
 
-function CapChips({ caps, query }: { caps: string[]; query: string }) {
+/** Capabilities that sit behind the "+N more" toggle (never just one). */
+export function hiddenCaps(caps: string[]): string[] {
+  const ordered = orderCaps(caps);
+  return ordered.length > MAX_CAP_CHIPS + 1 ? ordered.slice(MAX_CAP_CHIPS) : [];
+}
+
+function CapChips({ caps, reveal }: { caps: string[]; reveal: boolean }) {
   const [open, setOpen] = useState(false);
   if (caps.length === 0) return <span className="dim mono">none</span>;
   const ordered = orderCaps(caps);
   // Never hide a single chip behind "+1 more": it takes the same room as the toggle.
   const collapsible = ordered.length > MAX_CAP_CHIPS + 1;
-  const hiddenCaps = collapsible ? ordered.slice(MAX_CAP_CHIPS) : [];
-  // A search that matches a hidden capability reveals the row's chips, so the match is visible.
-  const searchHit = query !== "" && hiddenCaps.some((c) => c.toLowerCase().includes(query));
-  const expanded = open || searchHit || !collapsible;
+  const hidden = collapsible ? ordered.slice(MAX_CAP_CHIPS) : [];
+  // `reveal`: the search only matches thanks to hidden capabilities, so show them.
+  const expanded = open || reveal || !collapsible;
   const shown = expanded ? ordered : ordered.slice(0, MAX_CAP_CHIPS);
   return (
     <>
@@ -25,16 +30,16 @@ function CapChips({ caps, query }: { caps: string[]; query: string }) {
           {c}
         </span>
       ))}
-      {collapsible && !searchHit && (
+      {collapsible && !reveal && (
         <button
           type="button"
           className="cap-more"
           aria-expanded={open}
-          aria-label={open ? "Show fewer capabilities" : `Show ${hiddenCaps.length} more capabilities`}
-          title={open ? undefined : hiddenCaps.join(" ")}
+          title={open ? undefined : hidden.join(" ")}
           onClick={() => setOpen((o) => !o)}
         >
-          {open ? "Show less" : `+${hiddenCaps.length} more`}
+          {open ? "Show less" : `+${hidden.length} more`}
+          <span className="sr-only"> capabilities</span>
         </button>
       )}
     </>
@@ -50,7 +55,7 @@ interface Props {
   onStop(p: ProcessInfo): void;
 }
 
-function haystack(p: ProcessInfo): string {
+function haystack(p: ProcessInfo, skipCaps: string[] = []): string {
   return [
     p.pid,
     p.name,
@@ -59,7 +64,7 @@ function haystack(p: ProcessInfo): string {
     p.group,
     cgroupLabel(p.cgroup_owner),
     p.risk_tier,
-    ...p.cap_eff,
+    ...p.cap_eff.filter((c) => !skipCaps.includes(c)),
     ...p.listening_ports.map((l) => `${l.bind_addr}:${l.port} ${l.exposure}`),
   ]
     .join(" ")
@@ -172,7 +177,7 @@ export function ProcessPermissionsTable({ processes, visibility, onStop }: Props
                   </td>
                   <td>
                     <div className="cap-list">
-                      <CapChips caps={p.cap_eff} query={q} />
+                      <CapChips caps={p.cap_eff} reveal={q !== "" && !haystack(p, hiddenCaps(p.cap_eff)).includes(q)} />
                     </div>
                     <div className={`sbx ${sandboxOn ? "" : "off"}`}>{`Seccomp: ${p.seccomp} · NNP: ${p.no_new_privs ? "on" : "off"}`}</div>
                   </td>

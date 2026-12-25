@@ -4,8 +4,8 @@ import "@testing-library/jest-dom";
  * Node 25+ defines its own global `localStorage`/`sessionStorage` (Web Storage).
  * Without `--localstorage-file` the getter returns `undefined` (Node 26) or
  * throws (Node 22 with `--experimental-webstorage`), and it shadows jsdom's
- * Storage inside Vitest. Install an in-memory Storage whenever the one we see
- * is unusable, so tests behave the same on every Node version.
+ * Storage inside Vitest. Install an in-memory Storage so tests behave the same
+ * on every Node version.
  */
 class MemoryStorage implements Storage {
   #data = new Map<string, string>();
@@ -29,17 +29,10 @@ class MemoryStorage implements Storage {
   }
 }
 
-function usable(name: "localStorage" | "sessionStorage"): boolean {
-  try {
-    const s = (globalThis as Record<string, unknown>)[name] as Storage | undefined;
-    return typeof s?.getItem === "function";
-  } catch {
-    return false;
-  }
-}
-
+// Always use a fresh in-memory Storage per test file. Checking for a usable
+// global is not enough: with `--localstorage-file`, Node's storage is usable
+// but file-backed, shared by every worker and kept between runs.
 for (const name of ["localStorage", "sessionStorage"] as const) {
-  if (usable(name)) continue;
   const storage = new MemoryStorage();
   for (const target of new Set<object>([globalThis, window])) {
     Object.defineProperty(target, name, { value: storage, configurable: true, writable: true });

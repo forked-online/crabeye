@@ -36,7 +36,13 @@ pub async fn handler(
 }
 
 fn frame(msg: &UiServerMessage) -> Option<Message> {
-    encode(msg).ok().map(|t| Message::Text(t.into()))
+    match encode(msg) {
+        Ok(t) => Some(Message::Text(t.into())),
+        Err(e) => {
+            tracing::warn!("could not encode UI frame: {e}");
+            None
+        }
+    }
 }
 
 async fn session(st: AppState, socket: WebSocket) {

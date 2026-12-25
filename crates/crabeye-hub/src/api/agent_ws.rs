@@ -35,7 +35,21 @@ pub async fn handler(
 }
 
 fn text(msg: &HubMessage) -> Option<Message> {
-    encode(msg).ok().map(|t| Message::Text(t.into()))
+    match encode(msg) {
+        Ok(t) => Some(Message::Text(t.into())),
+        Err(e) => {
+            tracing::warn!("could not encode hub frame: {e}");
+            None
+        }
+    }
+}
+
+/// Persisting vitals/online state is best effort (the live stream goes on),
+/// but a failure must be visible in the hub log.
+fn log_db_err<T>(what: &str, node: &str, r: Result<T, crate::db::DbError>) {
+    if let Err(e) = r {
+        tracing::warn!(node, "could not {what}: {e}");
+    }
 }
 
 async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
@@ -77,7 +91,11 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
         return;
     };
     if sink.send(welcome).await.is_err() {
-        let _ = st.db.set_online(&node.id, false, now_ms());
+        log_db_err(
+            "mark node offline",
+            &node.name,
+            st.db.set_online(&node.id, false, now_ms()),
+        );
         return;
     }
 
@@ -128,8 +146,8 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                     Ok(AgentMessage::Vitals(v)) => {
                         if v.ts_unix_ms.saturating_sub(last_persist_ms) >= st.opts.vitals_persist_every_ms {
                             last_persist_ms = v.ts_unix_ms;
-                            let _ = st.db.insert_vitals(&node.id, &v);
-                            let _ = st.db.set_online(&node.id, true, now_ms());
+                            log_db_err("persist vitals", &node.name, st.db.insert_vitals(&node.id, &v));
+                            log_db_err("mark node online", &node.name, st.db.set_online(&node.id, true, now_ms()));
                         }
                         st.broker.on_vitals(&node.id, v);
                     }
@@ -149,7 +167,11 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
     }
 
     if st.broker.unregister_agent(&node.id, conn_id) {
-        let _ = st.db.set_online(&node.id, false, now_ms());
+        log_db_err(
+            "mark node offline",
+            &node.name,
+            st.db.set_online(&node.id, false, now_ms()),
+        );
         st.broker
             .publish(UiServerMessage::Fleet { nodes: st.fleet() });
         tracing::info!(node = %node.name, "agent offline");

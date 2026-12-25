@@ -181,8 +181,9 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           <div className="logo">CE</div>
           <div>
             <h1>Crabeye</h1>
-            <span>
-              Tailscale Fleet Command Center · {connected ? "Hub Connected" : "Hub Reconnecting…"} ({hubLabel})
+            <span className="tagline">Tailscale Fleet Command Center · </span>
+            <span data-testid="hub-conn" role="status" className={`hub-conn ${connected ? "" : "warn"}`}>
+              {connected ? "Hub Connected" : "Hub Reconnecting…"} ({hubLabel})
             </span>
           </div>
         </div>

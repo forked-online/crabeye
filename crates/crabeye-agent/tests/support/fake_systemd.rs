@@ -195,6 +195,8 @@ pub enum JobScript {
     AccessDenied,
     /// The call fails with `org.freedesktop.systemd1.NoSuchUnit`.
     NoSuchUnit,
+    /// The job method is recorded but never answers (a manager that hangs mid-call).
+    HangCall,
 }
 
 pub struct FakeState {
@@ -209,6 +211,8 @@ pub struct FakeState {
     pub lookup_fails: bool,
     /// `Version` and the unit lists never answer (a hung manager).
     pub hang: bool,
+    /// `Subscribe` never answers.
+    pub subscribe_hangs: bool,
 }
 
 #[derive(Clone)]
@@ -270,6 +274,13 @@ struct FakeManager {
 }
 
 impl FakeManager {
+    /// A job call under [`JobScript::HangCall`] never answers.
+    async fn maybe_hang_call(&self) {
+        if self.state.lock().expect("lock").script == JobScript::HangCall {
+            std::future::pending::<()>().await;
+        }
+    }
+
     /// Wait forever while `hang` is set (the bus itself keeps working).
     async fn maybe_hang(&self) {
         while self.state.lock().expect("lock").hang {
@@ -290,7 +301,7 @@ impl FakeManager {
                 zbus::fdo::Error::AccessDenied("Interactive authentication required.".into()),
             )))),
             JobScript::NoSuchUnit => Err(SdError::NoSuchUnit(format!("Unit {name} not found."))),
-            JobScript::Never => Ok(OwnedObjectPath::try_from(path).expect("path")),
+            JobScript::Never | JobScript::HangCall => Ok(OwnedObjectPath::try_from(path).expect("path")),
             JobScript::Result(result) => {
                 let conn = conn.clone();
                 let job = OwnedObjectPath::try_from(path.clone()).expect("path");
@@ -335,8 +346,6 @@ impl FakeManager {
             .collect()
     }
 
-    fn subscribe(&self) {}
-
     fn load_unit(&self, name: String) -> Result<OwnedObjectPath, SdError> {
         let mut st = self.state.lock().expect("lock");
         st.lookups.push(format!("LoadUnit({name})"));
@@ -358,40 +367,54 @@ impl FakeManager {
         }
     }
 
-    fn start_unit(
-        &self,
-        name: String,
-        _mode: String,
-        #[zbus(connection)] conn: &Connection,
-    ) -> Result<OwnedObjectPath, SdError> {
-        self.job("StartUnit", &name, conn)
+    async fn subscribe(&self) {
+        while self.state.lock().expect("lock").subscribe_hangs {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
-    fn stop_unit(
+    async fn start_unit(
         &self,
         name: String,
         _mode: String,
         #[zbus(connection)] conn: &Connection,
     ) -> Result<OwnedObjectPath, SdError> {
-        self.job("StopUnit", &name, conn)
+        let r = self.job("StartUnit", &name, conn);
+        self.maybe_hang_call().await;
+        r
     }
 
-    fn restart_unit(
+    async fn stop_unit(
         &self,
         name: String,
         _mode: String,
         #[zbus(connection)] conn: &Connection,
     ) -> Result<OwnedObjectPath, SdError> {
-        self.job("RestartUnit", &name, conn)
+        let r = self.job("StopUnit", &name, conn);
+        self.maybe_hang_call().await;
+        r
     }
 
-    fn reload_unit(
+    async fn restart_unit(
         &self,
         name: String,
         _mode: String,
         #[zbus(connection)] conn: &Connection,
     ) -> Result<OwnedObjectPath, SdError> {
-        self.job("ReloadUnit", &name, conn)
+        let r = self.job("RestartUnit", &name, conn);
+        self.maybe_hang_call().await;
+        r
+    }
+
+    async fn reload_unit(
+        &self,
+        name: String,
+        _mode: String,
+        #[zbus(connection)] conn: &Connection,
+    ) -> Result<OwnedObjectPath, SdError> {
+        let r = self.job("ReloadUnit", &name, conn);
+        self.maybe_hang_call().await;
+        r
     }
 
     #[zbus(signal)]
@@ -586,6 +609,7 @@ impl FakeSystemd {
             lookups: Vec::new(),
             lookup_fails: false,
             hang: false,
+            subscribe_hangs: false,
         }));
         let conn = zbus::connection::Builder::address(bus.address().as_str())
             .name("org.freedesktop.systemd1")
@@ -667,6 +691,10 @@ impl FakeSystemd {
 
     pub fn set_hang(&self, hang: bool) {
         self.state.lock().expect("lock").hang = hang;
+    }
+
+    pub fn set_subscribe_hangs(&self, hangs: bool) {
+        self.state.lock().expect("lock").subscribe_hangs = hangs;
     }
 
     pub fn set_lookup_fails(&self, fails: bool) {

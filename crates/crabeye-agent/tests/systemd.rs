@@ -302,6 +302,42 @@ async fn polkit_access_denied_is_denied_and_no_such_unit_is_failed() {
 }
 
 #[tokio::test]
+async fn a_manager_that_hangs_on_the_job_calls_is_bounded() {
+    // G2A-L2 (round 3): Subscribe and the job call itself are bounded by
+    // call_timeout, not only the JobRemoved wait.
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let mut s = settings(bus.socket.clone(), vec![]);
+    s.call_timeout = Duration::from_millis(400);
+    s.job_timeout = Duration::from_secs(30);
+    let m = SystemdModule::new(s);
+    let bounded = Duration::from_secs(10);
+
+    fake.set_subscribe_hangs(true);
+    let started = std::time::Instant::now();
+    let v = tokio::time::timeout(bounded, m.execute(&sys("nginx.service"), SystemdUnitAction::Restart))
+        .await
+        .expect("a hung Subscribe is bounded");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(v.message.contains("did not answer"), "{v:?}");
+    assert!(fake.calls().is_empty(), "no job after a hung Subscribe: {:?}", fake.calls());
+    fake.set_subscribe_hangs(false);
+
+    fake.set_script(JobScript::HangCall);
+    let started = std::time::Instant::now();
+    let v = tokio::time::timeout(bounded, m.execute(&sys("nginx.service"), SystemdUnitAction::Restart))
+        .await
+        .expect("a hung job call is bounded");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    // The call may have reached systemd: the outcome is unknown, not "not run".
+    assert!(v.message.contains("outcome unknown"), "{v:?}");
+    assert_eq!(fake.calls(), vec!["RestartUnit(nginx.service)"]);
+}
+
+#[tokio::test]
 async fn a_job_that_never_finishes_is_failed_with_outcome_unknown() {
     let Some((bus, fake)) = fake_system().await else {
         return;

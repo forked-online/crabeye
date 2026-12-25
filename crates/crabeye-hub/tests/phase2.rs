@@ -650,6 +650,8 @@ async fn invalid_targets_are_rejected_with_422_and_never_audited() {
         r#"{"request":{"kind":"DockerContainer","id":"../../containers/create","name":"x","action":"stop"},"reason":"x"}"#,
         r#"{"request":{"kind":"DockerContainer","id":"abc","name":"x","action":"exec"},"reason":"x"}"#,
         r#"{"request":{"kind":"DockerStackRestart","project":"-bad"},"reason":"x"}"#,
+        // G2B-L3 (round 3): the container name is validated too.
+        r#"{"request":{"kind":"DockerContainer","id":"0000000000000000000000000000000000000000000000000000000000000001","name":"web; rm -rf /","action":"stop"},"reason":"x"}"#,
     ] {
         let (code, text) = post_status(&hub, body.to_string()).await;
         assert_eq!(code, 422, "{body}: {text}");

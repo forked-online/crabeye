@@ -53,6 +53,8 @@ pub const STATS_EVERY: Duration = Duration::from_secs(2);
 /// Most log topics (journalctl children / Docker log streams) one agent runs
 /// at once; past this a new one gets a `StreamError`.
 pub const MAX_LOG_TOPICS: usize = 32;
+/// Most container stats topics one agent runs at once (round 3, G2A-L4).
+pub const MAX_STATS_TOPICS: usize = 32;
 /// How often a stopped container is checked before its log stream re-attaches.
 pub const REATTACH_POLL: Duration = Duration::from_secs(1);
 

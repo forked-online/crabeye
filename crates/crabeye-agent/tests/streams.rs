@@ -13,7 +13,7 @@ use crabeye_agent::streams::batcher::Batcher;
 use crabeye_agent::streams::ring::LogRing;
 use crabeye_agent::streams::{
     journal_log_stream, pump_logs, spawn_log_command, Lanes, LatestLane, LineParser, LogEvent,
-    PumpEnd, StreamContext, TopicManager, MAX_LOG_TOPICS,
+    PumpEnd, StreamContext, TopicManager, MAX_LOG_TOPICS, MAX_STATS_TOPICS,
 };
 use crabeye_agent::systemd::{SystemdModule, SystemdSettings};
 use crabeye_proto::{
@@ -638,6 +638,39 @@ async fn log_topics_are_capped_per_agent() {
     // Other topics are not capped by the log limit.
     tm.set(StreamTopic::Docker, true);
     assert_eq!(tm.active().len(), MAX_LOG_TOPICS + 1);
+}
+
+#[tokio::test]
+async fn stats_topics_are_capped_per_agent() {
+    // G2A-L4 (round 3): like log topics, each stats topic is a Docker stream.
+    let n = u8::try_from(MAX_STATS_TOPICS + 1).expect("small");
+    let containers = (1..=n).map(|i| container(i, &format!("c{i}"), "running")).collect();
+    let fake = FakeDocker::start(containers).await;
+    let c = StreamContext::new(None, Some(docker_at(fake.socket.clone())));
+    let (l, mut out, _rx) = lanes(8);
+    let mut tm = TopicManager::new(Arc::new(c), l);
+    let stats = |i: u8| StreamTopic::ContainerStats { id: ContainerId::parse(&hex_id(i)).expect("id") };
+    for i in 1..=n {
+        tm.set(stats(i), true);
+    }
+    assert_eq!(tm.active().len(), MAX_STATS_TOPICS);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::time::timeout_at(deadline, next_out(&mut out)).await.expect("a StreamError for the extra topic") {
+            AgentMessage::StreamError { topic, message } => {
+                assert_eq!(topic, stats(n));
+                assert!(message.contains(&MAX_STATS_TOPICS.to_string()), "{message}");
+                break;
+            }
+            _ => continue,
+        }
+    }
+    // Stopping one frees a slot; log topics are counted apart.
+    tm.set(stats(1), false);
+    tm.set(stats(n), true);
+    assert_eq!(tm.active().len(), MAX_STATS_TOPICS);
+    tm.set(container_logs(&ContainerId::parse(&hex_id(1)).expect("id")), true);
+    assert_eq!(tm.active().len(), MAX_STATS_TOPICS + 1);
 }
 
 #[tokio::test]

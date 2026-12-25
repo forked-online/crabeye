@@ -1,0 +1,38 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { describe, expect, it } from "vitest";
+
+// jsdom does no layout, so these pin the CSS rules the live 390/360/1280/1500
+// measurements depend on (round 3). Live verification is in the PR's QA notes.
+// Vitest runs from apps/ui (vitest.config root); css imports are stubbed to "" there.
+const css = readFileSync(resolve(process.cwd(), "src/index.css"), "utf8").replace(/\s+/g, " ");
+const rule = (selector: string) => {
+  const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = new RegExp(`(?:^|[}\\s,])${esc}\\s*(?:,[^{]*)?\\{([^}]*)\\}`).exec(css);
+  return m ? m[1]! : "";
+};
+
+describe("layout CSS contract", () => {
+  it("opts live lists out of browser scroll anchoring (R3-M3)", () => {
+    expect(rule(".no-anchor")).toMatch(/overflow-anchor:\s*none/);
+  });
+
+  it("fixed-column Docker/Services tables with ellipsized status text and same-width Stats (R3-M5)", () => {
+    expect(rule("table.tbl-fixed")).toMatch(/table-layout:\s*fixed/);
+    expect(rule(".ellip")).toMatch(/text-overflow:\s*ellipsis/);
+    expect(rule(".ellip")).toMatch(/white-space:\s*nowrap/);
+    expect(rule(".btn-stats")).toMatch(/min-width/);
+    expect(rule(".tbl-fixed .col-actions")).toMatch(/width/);
+  });
+
+  it("modal: long tokens wrap and it scrolls within the viewport (G3B-L2, G3B-L5)", () => {
+    expect(rule(".modal")).toMatch(/overflow-wrap:\s*anywhere/);
+    expect(rule(".modal")).toMatch(/max-height/);
+    expect(rule(".modal")).toMatch(/overflow(-y)?:\s*auto/);
+  });
+
+  it("phones: port chips never break mid-word; touch chips are at least 44 px wide (G3B-L3, G3B-L4)", () => {
+    expect(rule(".cards-sm .port")).toMatch(/white-space:\s*nowrap/);
+    expect(css).toMatch(/@media \(pointer: coarse\) \{[^@]*\.chip[^{]*\{[^}]*min-width:\s*44px/);
+  });
+});

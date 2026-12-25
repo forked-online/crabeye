@@ -54,6 +54,37 @@ pub const PROTECTED_UNIT_PREFIXES: &[&str] = &[
     "crabeye_",
 ];
 
+/// Container runtime unit stems, protected for stop/restart like
+/// [`PROTECTED_UNIT_STEMS`] (R3-M1): stopping the runtime stops every
+/// container, the protected `crabeye-*` and `crabeye.protected=true` ones
+/// included (Docker's `live-restore` is off by default), and the agent's own
+/// Docker view goes with it. Start and Reload stay allowed.
+///
+/// - `docker`: `docker.service` and `docker.socket` from Docker CE, Debian's
+///   and Ubuntu's `docker.io`, Fedora's `moby-engine`, Arch and NixOS
+///   (`docker.service` `Requires=docker.socket`, so a socket stop cascades),
+///   and rootless Docker's user unit of the same name.
+/// - `containerd`: `containerd.service` (runs every container's shim).
+/// - `snap.docker.dockerd`: the snap's `snap.docker.dockerd.service` (the snap
+///   installs no `docker.service` alias).
+/// - `docker-desktop`: Docker Desktop for Linux's user unit (its VM holds
+///   every container).
+/// - `podman`, `podman-restart`: the Docker-compatible API socket/service the
+///   agent can be pointed at, and the unit whose stop stops containers that
+///   have a restart policy.
+///
+/// Compared case-insensitively to the stem and the template base, like
+/// [`PROTECTED_UNIT_STEMS`]; a unit whose stop cascades to one of these
+/// (`RequiredBy=`, `BoundBy=`, ...) is refused by the agent's bus-side walk.
+pub const CONTAINER_RUNTIME_UNIT_STEMS: &[&str] = &[
+    "docker",
+    "containerd",
+    "snap.docker.dockerd",
+    "docker-desktop",
+    "podman",
+    "podman-restart",
+];
+
 /// Why a name was rejected by [`UnitName::parse`], [`crate::ContainerId::parse`]
 /// or [`crate::ComposeProjectName::parse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +100,8 @@ pub enum NameError {
     BadContainerId,
     /// A compose project name must start with a letter or digit.
     BadProjectStart,
+    /// A container name must start with a letter or digit.
+    BadContainerName,
 }
 
 impl fmt::Display for NameError {
@@ -88,6 +121,9 @@ impl fmt::Display for NameError {
             }
             NameError::BadProjectStart => {
                 write!(f, "compose project name must start with a letter or digit")
+            }
+            NameError::BadContainerName => {
+                write!(f, "container name must start with a letter or digit")
             }
         }
     }
@@ -432,6 +468,15 @@ pub fn name_protection_reason(name: &str, extra: &[String]) -> Option<String> {
             "protected unit: '{s}' keeps remote access, the system bus, networking or Crabeye running"
         ));
     }
+    if let Some(s) = CONTAINER_RUNTIME_UNIT_STEMS
+        .iter()
+        .find(|s| stem == **s || base == **s)
+    {
+        return Some(format!(
+            "protected unit: '{s}' is a container runtime; stopping it stops every container, \
+             protected ones included"
+        ));
+    }
     extra
         .iter()
         .map(|e| e.trim().to_ascii_lowercase())
@@ -682,10 +727,58 @@ mod tests {
         for name in [
             "nginx.service",
             "orca.service",
-            "docker.service",
+            // Round 3 (R3-M1): docker.service is no longer ordinary; the
+            // container runtime units are protected (see the test below).
             "sshd-keygen-helper.service",
             "postgresql@16-main.service",
             "crabeyes.service",
+        ] {
+            assert!(!is_protected_unit(&unit(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn container_runtime_units_are_protected_for_stop_and_restart() {
+        // R3-M1: stopping the runtime stops every container, the protected
+        // `crabeye-*` / `crabeye.protected=true` ones included; docker.socket
+        // takes docker.service down with it (Requires=docker.socket).
+        for name in [
+            "docker.service",
+            "docker.socket",
+            "containerd.service",
+            "DOCKER.service",
+            "snap.docker.dockerd.service",
+            "docker-desktop.service",
+            "podman.service",
+            "podman.socket",
+            "podman-restart.service",
+        ] {
+            let n = unit(name);
+            for a in [SystemdUnitAction::Stop, SystemdUnitAction::Restart] {
+                let r = unit_action_refusal(&n, a, &[])
+                    .unwrap_or_else(|| panic!("{} of {name} must be refused", a.as_str()));
+                assert!(r.contains("protected unit"), "{r}");
+                assert!(r.contains("container runtime"), "{name}: {r}");
+            }
+            // Bringing the runtime (back) up stays allowed, and so does a reload.
+            assert!(unit_action_refusal(&n, SystemdUnitAction::Start, &[]).is_none(), "{name}");
+            assert!(unit_action_refusal(&n, SystemdUnitAction::Reload, &[]).is_none(), "{name}");
+            assert_eq!(
+                blocked_unit_actions(&n, &[]),
+                vec![SystemdUnitAction::Stop, SystemdUnitAction::Restart],
+                "{name}"
+            );
+        }
+        // Raw names from the bus (aliases, reverse dependencies) count too.
+        assert!(name_protection_reason("docker.service", &[]).is_some());
+        assert!(name_protection_reason("containerd.service", &[]).is_some());
+        // Lookalikes stay ordinary.
+        for name in [
+            "dockerize.service",
+            "docker-compose@blog.service",
+            "my-docker-backup.service",
+            "containerd-exporter.service",
+            "podman-auto-update.timer",
         ] {
             assert!(!is_protected_unit(&unit(name)), "{name}");
         }

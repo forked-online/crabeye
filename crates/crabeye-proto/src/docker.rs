@@ -22,6 +22,48 @@ pub const COMPOSE_SERVICE_LABEL: &str = "com.docker.compose.service";
 /// Longest compose project name accepted.
 pub const COMPOSE_PROJECT_MAX_LEN: usize = 255;
 
+/// Longest container name accepted in a request (without the leading '/').
+pub const CONTAINER_NAME_MAX_LEN: usize = 255;
+
+/// Check a container name as a request carries it: an optional leading `/`
+/// (the Engine reports names that way), then Docker's name charset
+/// `[a-zA-Z0-9][a-zA-Z0-9_.-]*`, at most [`CONTAINER_NAME_MAX_LEN`] characters.
+pub fn validate_container_name(name: &str) -> Result<(), NameError> {
+    let bare = name.strip_prefix('/').unwrap_or(name);
+    if bare.is_empty() {
+        return Err(NameError::Empty);
+    }
+    if bare.len() > CONTAINER_NAME_MAX_LEN {
+        return Err(NameError::TooLong {
+            len: bare.len(),
+            max: CONTAINER_NAME_MAX_LEN,
+        });
+    }
+    if bare.starts_with('-') {
+        return Err(NameError::LeadingDash);
+    }
+    if let Some(c) = bare
+        .chars()
+        .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+    {
+        return Err(NameError::InvalidChar(c));
+    }
+    if !bare.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return Err(NameError::BadContainerName);
+    }
+    Ok(())
+}
+
+/// serde `deserialize_with` for a request's container name.
+pub(crate) fn de_container_name<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = String::deserialize(d)?;
+    validate_container_name(&name).map_err(serde::de::Error::custom)?;
+    Ok(name)
+}
+
 /// A full Docker container id: exactly 64 lowercase hex characters. Docker's
 /// API also accepts names and id prefixes in the same URL slot; requiring the
 /// full id rules out ambiguity and any path characters.

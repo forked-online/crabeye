@@ -14,4 +14,9 @@ import type { WhitelistScope } from "./WhitelistScope";
 /**
  * Extensible action request (Phases 3–4 add Fail2ban, firewall, ...).
  */
-export type ActionRequest = { "kind": "SignalProcess", pid: number, start_time_ticks: number, signal: Signal, } | { "kind": "SystemdUnit", unit: UnitRef, action: SystemdUnitAction, } | { "kind": "DockerContainer", id: ContainerId, name: string, action: DockerContainerAction, } | { "kind": "DockerStackRestart" } & DockerStackRestart | { "kind": "UnbanIp", jail: JailName, ip: string, } | { "kind": "BanIp", jail: JailName, ip: string, } | { "kind": "AddWhitelist", scope: WhitelistScope, cidr: Cidr, } | { "kind": "RemoveWhitelist", scope: WhitelistScope, cidr: Cidr, } | { "kind": "FirewallChange", change: FirewallChange, } | { "kind": "ConfirmFirewallChange", change_id: ChangeId, } | { "kind": "RollbackFirewallChange", change_id: ChangeId, };
+export type ActionRequest = { "kind": "SignalProcess", pid: number, start_time_ticks: number, signal: Signal, } | { "kind": "SystemdUnit", unit: UnitRef, action: SystemdUnitAction, } | { "kind": "DockerContainer", id: ContainerId, 
+/**
+ * Validated at decode: Docker's name charset, at most 255 characters,
+ * an optional leading '/'.
+ */
+name: string, action: DockerContainerAction, } | { "kind": "DockerStackRestart" } & DockerStackRestart | { "kind": "UnbanIp", jail: JailName, ip: string, } | { "kind": "BanIp", jail: JailName, ip: string, } | { "kind": "AddWhitelist", scope: WhitelistScope, cidr: Cidr, } | { "kind": "RemoveWhitelist", scope: WhitelistScope, cidr: Cidr, } | { "kind": "FirewallChange", change: FirewallChange, } | { "kind": "ConfirmFirewallChange", change_id: ChangeId, } | { "kind": "RollbackFirewallChange", change_id: ChangeId, };

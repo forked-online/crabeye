@@ -368,6 +368,12 @@ if [ -n "$SHOWCASE" ]; then
   r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"poweroff.target"},"action":"start"}' 'showcase: try to power off')"
   echo "  start poweroff.target -> $r"
   case "$r" in *'"status":"denied"'*) check ok "SystemdUnit start poweroff.target denied" ;; *) check fail "poweroff.target start not denied" ;; esac
+  r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"docker.socket"},"action":"stop"}' 'showcase: try to stop docker.socket')"
+  echo "  stop docker.socket -> $r"
+  case "$r" in *'"status":"denied"'*'container runtime'*) check ok "SystemdUnit stop docker.socket denied (container runtime; docker.service Requires= it)" ;; *) check fail "docker.socket stop not denied" ;; esac
+  r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"docker.service"},"action":"restart"}' 'showcase: try to restart docker.service')"
+  echo "  restart docker.service -> $r"
+  case "$r" in *'"status":"denied"'*'container runtime'*) check ok "SystemdUnit restart docker.service denied (it would restart every container, protected ones included)" ;; *) check fail "docker.service restart not denied" ;; esac
   r="$(showcase_action '{"kind":"DockerStackRestart","project":"monitoring"}' 'showcase: restart the monitoring stack')"
   echo "  restart stack monitoring -> $r"
   case "$r" in *'"status":"succeeded"'*'monitoring-node-exporter-1'*) check ok "DockerStackRestart monitoring succeeded, protected member skipped and reported" ;; *) check fail "stack restart: $r" ;; esac
@@ -385,18 +391,18 @@ if [ -n "$SHOWCASE" ]; then
   else
     check fail "no crabeye-hub id"
   fi
-  if grep -q -e 'sshd' -e 'crabeye-hub' -e 'system.slice' -e 'resolve1' -e 'systemd-resolved' -e 'poweroff' "$SIM/calls.log"; then
+  if grep -q -e 'sshd' -e 'crabeye-hub' -e 'system.slice' -e 'resolve1' -e 'systemd-resolved' -e 'poweroff' -e 'docker\.socket' -e 'docker\.service' "$SIM/calls.log"; then
     check fail "a refused target reached the simulator: $(cat "$SIM/calls.log")"
   else
-    check ok "no call for the protected unit, slice, alias, power target or container reached the simulator (calls.log)"
+    check ok "no job or Engine write call for the protected unit, slice, alias, power target, Docker runtime unit or container reached the simulator (calls.log)"
   fi
   audit="$(api "$HUB_HTTP/api/audit" | node "$ROOT/scripts/showcase-check.mjs" audit "$SHOWCASE_ID")"
   echo "  audit (vps-showcase) -> $audit"
   n_sc_ok="$(printf '%s' "$audit" | grep -o '"status":"succeeded"' | wc -l | tr -d ' ')"
   n_sc_denied="$(printf '%s' "$audit" | grep -o '"status":"denied"' | wc -l | tr -d ' ')"
   case "$audit" in *'"skipped_protected":["monitoring-node-exporter-1"]'*) report=ok ;; *) report=missing ;; esac
-  [ "$n_sc_ok" = 3 ] && [ "$n_sc_denied" = 5 ] && [ "$report" = ok ] \
-    && check ok "audit_log for vps-showcase: 3 succeeded + 5 denied, stack restart report persisted" \
+  [ "$n_sc_ok" = 3 ] && [ "$n_sc_denied" = 7 ] && [ "$report" = ok ] \
+    && check ok "audit_log for vps-showcase: 3 succeeded + 7 denied, stack restart report persisted" \
     || check fail "showcase audit counts succeeded=$n_sc_ok denied=$n_sc_denied report=$report"
 
   # ---- Showcase security checks (P3) ------------------------------------------

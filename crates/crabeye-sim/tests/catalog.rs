@@ -220,3 +220,18 @@ fn the_unit_graph_models_an_alias_a_slice_and_a_power_target() {
     assert_eq!(off.requires, vec!["systemd-poweroff.service"]);
     assert!(unit_graph(&all, SimScope::User, "syncthing.service").requires.is_empty());
 }
+
+#[test]
+fn the_unit_graph_models_the_docker_socket_cascade_and_containerd() {
+    // R3-M1: like the packaged units, docker.service Requires=docker.socket
+    // (so docker.socket is RequiredBy=docker.service) and Wants=containerd.service.
+    let all = units();
+    let socket = unit_graph(&all, SimScope::System, "docker.socket");
+    assert_eq!(socket.required_by, vec!["docker.service"]);
+    let docker = unit_graph(&all, SimScope::System, "docker.service");
+    assert_eq!(docker.requires, vec!["system.slice", "docker.socket"]);
+    assert_eq!(docker.wants, vec!["containerd.service"]);
+    let containerd = unit_graph(&all, SimScope::System, "containerd.service");
+    assert_eq!(containerd.wanted_by, vec!["docker.service"]);
+    assert!(unit_graph(&all, SimScope::System, "nginx.service").wants.is_empty());
+}

@@ -46,6 +46,9 @@ pub enum ActionRequest {
     /// agent refuses when the container's current name differs.
     DockerContainer {
         id: ContainerId,
+        /// Validated at decode: Docker's name charset, at most 255 characters,
+        /// an optional leading '/'.
+        #[serde(deserialize_with = "crate::docker::de_container_name")]
         name: String,
         action: DockerContainerAction,
     },
@@ -794,6 +797,27 @@ mod tests {
         );
         for r in [unit, stack, ctr] {
             round_trip(r);
+        }
+    }
+
+    #[test]
+    fn container_action_names_are_validated_at_decode() {
+        // G2B-L3 (round 3): the name the UI showed is bounded and in Docker's
+        // name charset (an optional leading '/', as the Engine reports names).
+        let req = |name: &str| {
+            format!(r#"{{"kind":"DockerContainer","id":"{CID}","name":{},"action":"stop"}}"#, serde_json::to_string(name).expect("json"))
+        };
+        for good in ["blog-web-1", "/blog-web-1", "a", "web_1.prod", "A9"] {
+            let r: Result<ActionRequest, _> = serde_json::from_str(&req(good));
+            assert!(r.is_ok(), "{good}: {r:?}");
+        }
+        let long = "a".repeat(256);
+        let max = "b".repeat(255);
+        assert!(serde_json::from_str::<ActionRequest>(&req(&max)).is_ok());
+        assert!(serde_json::from_str::<ActionRequest>(&req(&format!("/{max}"))).is_ok());
+        for bad in ["", "/", "-web", ".web", "_web", "web 1", "web;rm", "we/b", "//web", "wéb", "web\n", long.as_str()] {
+            let r: Result<ActionRequest, _> = serde_json::from_str(&req(bad));
+            assert!(r.is_err(), "{bad:?} must not decode");
         }
     }
 

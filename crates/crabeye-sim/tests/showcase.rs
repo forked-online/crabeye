@@ -414,6 +414,40 @@ async fn slices_aliases_and_power_targets_never_reach_the_simulated_systemd() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_container_runtime_units_never_reach_the_simulated_systemd() {
+    // R3-M1: stopping docker.socket (RequiredBy=docker.service), docker.service
+    // or containerd.service would stop every container, protected crabeye-hub
+    // and the labelled node-exporter included.
+    let Some(sim) = start_sim() else { return };
+    let p = &sim.paths;
+    let sd = systemd(p);
+    for (name, action) in [
+        ("docker.socket", SystemdUnitAction::Stop),
+        ("docker.socket", SystemdUnitAction::Restart),
+        ("docker.service", SystemdUnitAction::Stop),
+        ("docker.service", SystemdUnitAction::Restart),
+        ("containerd.service", SystemdUnitAction::Stop),
+        ("containerd.service", SystemdUnitAction::Restart),
+    ] {
+        let v = sd.execute(&sys(name), action).await;
+        assert_eq!(v.status, ActionStatus::Denied, "{name} {action:?}: {}", v.message);
+        assert!(v.message.contains("container runtime"), "{name}: {}", v.message);
+    }
+    let log = calls(&p.calls_log);
+    for bad in ["docker.socket", "docker.service", "containerd"] {
+        assert!(!log.contains(bad), "{bad} reached the sim: {log}");
+    }
+    let snap = sd.snapshot().await;
+    for name in ["docker.service", "docker.socket", "containerd.service"] {
+        assert_eq!(
+            find(&snap, UnitScope::System, name).blocked_actions,
+            vec![SystemdUnitAction::Stop, SystemdUnitAction::Restart],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn container_actions_stack_restart_and_external_kills() {
     let Some(sim) = start_sim() else { return };
     let p = &sim.paths;

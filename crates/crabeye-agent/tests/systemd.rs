@@ -19,7 +19,7 @@ use crabeye_agent::systemd::{
 use crabeye_proto::{
     ActionRequest, ActionStatus, LogStream, ModuleState, SystemdUnitAction, UnitActiveState,
     UnitName, UnitRef, UnitScope, LOG_LINE_MAX_BYTES, PROTECTED_UNIT_PREFIXES,
-    PROTECTED_UNIT_STEMS, ACTIONABLE_UNIT_TYPES, POWER_STATE_UNIT_PREFIXES, POWER_STATE_UNIT_STEMS,
+    PROTECTED_UNIT_STEMS, ACTIONABLE_UNIT_TYPES, CONTAINER_RUNTIME_UNIT_STEMS, POWER_STATE_UNIT_PREFIXES, POWER_STATE_UNIT_STEMS,
     name_action_refusal,
 };
 use futures_util::StreamExt;
@@ -299,6 +299,42 @@ async fn polkit_access_denied_is_denied_and_no_such_unit_is_failed() {
     let v = m.execute(&sys("ghost.service"), SystemdUnitAction::Start).await;
     assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
     assert!(v.message.contains("NoSuchUnit"), "{v:?}");
+}
+
+#[tokio::test]
+async fn a_manager_that_hangs_on_the_job_calls_is_bounded() {
+    // G2A-L2 (round 3): Subscribe and the job call itself are bounded by
+    // call_timeout, not only the JobRemoved wait.
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let mut s = settings(bus.socket.clone(), vec![]);
+    s.call_timeout = Duration::from_millis(400);
+    s.job_timeout = Duration::from_secs(30);
+    let m = SystemdModule::new(s);
+    let bounded = Duration::from_secs(10);
+
+    fake.set_subscribe_hangs(true);
+    let started = std::time::Instant::now();
+    let v = tokio::time::timeout(bounded, m.execute(&sys("nginx.service"), SystemdUnitAction::Restart))
+        .await
+        .expect("a hung Subscribe is bounded");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(v.message.contains("did not answer"), "{v:?}");
+    assert!(fake.calls().is_empty(), "no job after a hung Subscribe: {:?}", fake.calls());
+    fake.set_subscribe_hangs(false);
+
+    fake.set_script(JobScript::HangCall);
+    let started = std::time::Instant::now();
+    let v = tokio::time::timeout(bounded, m.execute(&sys("nginx.service"), SystemdUnitAction::Restart))
+        .await
+        .expect("a hung job call is bounded");
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    // The call may have reached systemd: the outcome is unknown, not "not run".
+    assert!(v.message.contains("outcome unknown"), "{v:?}");
+    assert_eq!(fake.calls(), vec!["RestartUnit(nginx.service)"]);
 }
 
 #[tokio::test]
@@ -771,6 +807,51 @@ async fn a_stop_that_would_cascade_to_a_protected_unit_is_refused() {
 }
 
 #[tokio::test]
+async fn the_container_runtime_and_what_takes_it_down_are_never_stopped() {
+    // R3-M1: docker.service Requires=docker.socket, so a docker.socket stop
+    // cascades to docker.service and every container (protected ones too).
+    for user in [false, true] {
+        let Some((_bus, fake, m, scope)) = guard_bus(
+            vec![
+                unit("docker.service", "active", 700).dep("Requires", &["docker.socket"]),
+                unit("docker.socket", "active", 0).dep("RequiredBy", &["docker.service"]),
+                unit("containerd.service", "active", 701),
+                unit("dockerd-tls.service", "active", 702).dep("BoundBy", &["docker.service"]),
+                unit("podman.socket", "active", 0),
+                unit("web.service", "active", 703),
+            ],
+            user,
+        )
+        .await
+        else {
+            return;
+        };
+        for (name, why) in [
+            ("docker.service", "container runtime"),
+            ("docker.socket", "container runtime"),
+            ("containerd.service", "container runtime"),
+            ("podman.socket", "container runtime"),
+            ("dockerd-tls.service", "BoundBy=docker.service"),
+        ] {
+            for action in [SystemdUnitAction::Stop, SystemdUnitAction::Restart] {
+                let v = m.execute(&uref(scope, name), action).await;
+                assert_eq!(v.status, ActionStatus::Denied, "{scope:?} {name} {action:?}: {v:?}");
+                assert!(v.message.contains("protected unit"), "{v:?}");
+                assert!(v.message.contains(why), "{name}: {v:?}");
+            }
+        }
+        assert!(fake.calls().is_empty(), "{user}: {:?}", fake.calls());
+        // Start stays allowed (bringing the runtime back is the point), and an
+        // ordinary unit beside it still stops.
+        let v = m.execute(&uref(scope, "docker.service"), SystemdUnitAction::Start).await;
+        assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+        let v = m.execute(&uref(scope, "web.service"), SystemdUnitAction::Stop).await;
+        assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+        assert_eq!(fake.calls(), vec!["StartUnit(docker.service)", "StopUnit(web.service)"]);
+    }
+}
+
+#[tokio::test]
 async fn a_job_graph_too_large_to_check_is_refused() {
     let mut units = Vec::new();
     for i in 0..300 {
@@ -1021,6 +1102,7 @@ fn polkit_rule_lists_match_the_agent_guardrail() {
         ("ACTIONABLE_TYPES", ACTIONABLE_UNIT_TYPES),
         ("POWER_STEMS", POWER_STATE_UNIT_STEMS),
         ("POWER_PREFIXES", POWER_STATE_UNIT_PREFIXES),
+        ("RUNTIME_STEMS", CONTAINER_RUNTIME_UNIT_STEMS),
     ] {
         let mut got = js_array(&text, var);
         let mut want: Vec<String> = want.iter().map(|s| s.to_string()).collect();
@@ -1042,6 +1124,16 @@ fn polkit_rule_verdicts_match_the_agent_guardrail() {
         ("crabeye", "nginx.service", "start", "yes"),
         ("crabeye", "backup.timer", "stop", "yes"),
         ("crabeye", "docker.socket", "reload", "yes"),
+        // R3-M1: the container runtime is never stopped or restarted.
+        ("crabeye", "docker.service", "stop", "no"),
+        ("crabeye", "docker.service", "restart", "no"),
+        ("crabeye", "docker.socket", "stop", "no"),
+        ("crabeye", "containerd.service", "restart", "no"),
+        ("crabeye", "snap.docker.dockerd.service", "stop", "no"),
+        ("crabeye", "podman.socket", "stop", "no"),
+        ("crabeye", "docker.service", "start", "yes"),
+        ("crabeye", "docker.service", "reload", "yes"),
+        ("crabeye", "dockerize.service", "stop", "yes"),
         ("crabeye", "sshd.service", "start", "yes"),
         ("crabeye", "sshd.service", "stop", "no"),
         ("crabeye", "sshd@1.service", "restart", "no"),

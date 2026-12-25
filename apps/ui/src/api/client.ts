@@ -180,29 +180,41 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
           handlers.onSilence?.(false);
         }
       };
+      // When the current socket was created (its connect deadline).
+      let openedAt = Date.now();
+      const drop = (sock: WebSocket) => {
+        // A hung peer may never finish the close handshake: forget the
+        // socket now and take the ordinary reconnect path.
+        sock.onopen = sock.onmessage = sock.onclose = null;
+        try {
+          sock.close();
+        } catch {
+          /* already closing */
+        }
+        ws = null;
+        if (silent) {
+          silent = false;
+          handlers.onSilence?.(false);
+        }
+        handlers.onClose?.();
+        reconnect();
+      };
       const watchdog = setInterval(() => {
         const sock = ws;
-        if (closed || !sock || sock.readyState !== WebSocket.OPEN) return;
+        if (closed || !sock) return;
+        // A socket stuck connecting (a hung proxy or hub) gets the same
+        // deadline as a silent one (round 3, G2A-L5).
+        if (sock.readyState === 0) {
+          if (Date.now() - openedAt >= HUB_RECONNECT_AFTER_MS) drop(sock);
+          return;
+        }
+        if (sock.readyState !== WebSocket.OPEN) return;
         const quiet = Date.now() - lastFrame;
         if (!silent && quiet >= HUB_SILENT_AFTER_MS) {
           silent = true;
           handlers.onSilence?.(true);
         }
-        if (quiet >= HUB_RECONNECT_AFTER_MS) {
-          // A hung peer may never finish the close handshake: forget the
-          // socket now and take the ordinary reconnect path.
-          sock.onopen = sock.onmessage = sock.onclose = null;
-          try {
-            sock.close();
-          } catch {
-            /* already closing */
-          }
-          ws = null;
-          silent = false;
-          handlers.onSilence?.(false);
-          handlers.onClose?.();
-          reconnect();
-        }
+        if (quiet >= HUB_RECONNECT_AFTER_MS) drop(sock);
       }, 1000);
       const reconnect = () => {
         if (!closed) retry = setTimeout(() => void open(), 2000);
@@ -222,6 +234,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
         if (closed) return;
         const sock = new WebSocket(`${wsBase}?ticket=${encodeURIComponent(ticket)}`);
         ws = sock;
+        openedAt = Date.now();
         sock.onopen = () => {
           heard();
           for (const id of wanted) send({ type: "SubscribeNode", data: { node_id: id } });

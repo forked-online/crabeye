@@ -25,7 +25,7 @@ pub use docker::{
     ComposeStack, ContainerId, ContainerPort, ContainerState, ContainerStats,
     DockerContainerAction, DockerContainerInfo, DockerSnapshot, DockerStackRestart,
     COMPOSE_PROJECT_LABEL, COMPOSE_PROJECT_MAX_LEN, COMPOSE_SERVICE_LABEL,
-    PROTECTED_CONTAINER_LABEL,
+    PROTECTED_CONTAINER_LABEL, CONTAINER_NAME_MAX_LEN, validate_container_name,
 };
 pub use process::{
     classify_exposure, classify_risk_tier, decode_caps, is_protected_name, CgroupOwner, Exposure,
@@ -48,6 +48,7 @@ pub use systemd::{
     name_protection_reason, power_state_reason, unit_action_refusal, unit_protection_reason,
     NameError, SystemdScopeStatus, SystemdUnitAction, SystemdUnitInfo, SystemdUnitsSnapshot,
     UnitActiveState, UnitName, UnitRef, UnitScope, ACTIONABLE_UNIT_TYPES, ALL_UNIT_ACTIONS,
+    CONTAINER_RUNTIME_UNIT_STEMS,
     MAX_UNITS_PER_SNAPSHOT, POWER_STATE_UNIT_PREFIXES, POWER_STATE_UNIT_STEMS,
     PROTECTED_UNIT_PREFIXES, PROTECTED_UNIT_STEMS, UNIT_NAME_MAX_LEN, UNIT_TYPE_SUFFIXES,
 };

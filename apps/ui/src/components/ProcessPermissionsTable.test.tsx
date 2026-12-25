@@ -188,3 +188,73 @@ describe("ProcessPermissionsTable", () => {
     expect(within(screen.getByTestId("proc-row-90")).getAllByText(/^CAP_/).map((c) => c.textContent)).toEqual(["CAP_SYS_ADMIN", "CAP_CHOWN"]);
   });
 });
+
+describe("PID deep-link on a live list (round 3, R3-M3/R3-M4)", () => {
+  /** Stub layout: the deep-linked row's viewport top is whatever `top.value` says. */
+  function stubRowTop(pid: number, top: { value: number }) {
+    const orig = HTMLElement.prototype.getBoundingClientRect;
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      const y = this.dataset.testid === `proc-row-${pid}` ? top.value : 0;
+      return { top: y, bottom: y + 40, left: 0, right: 100, width: 100, height: 40, x: 0, y, toJSON() {} } as DOMRect;
+    };
+    return () => {
+      HTMLElement.prototype.getBoundingClientRect = orig;
+    };
+  }
+
+  function scrolledBy(spy: ReturnType<typeof vi.fn>): number[] {
+    return spy.mock.calls.map((c) => (typeof c[0] === "object" && c[0] !== null ? (c[0] as ScrollToOptions).top ?? 0 : Number(c[1] ?? 0)));
+  }
+
+  it("keeps the highlighted row where it is on screen when the next snapshot re-sorts the list", () => {
+    const top = { value: 300 };
+    const restore = stubRowTop(2310, top);
+    const siv = vi.fn();
+    const scrollBy = vi.fn();
+    Element.prototype.scrollIntoView = siv;
+    vi.stubGlobal("scrollBy", scrollBy);
+    try {
+      const link = { pid: 2310, nonce: 1 };
+      const { rerender } = render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} deepLink={link} />);
+      expect(siv).toHaveBeenCalledTimes(1);
+      // The next 2 s snapshot: CPU changes re-sort the list and the row lands 600 px lower.
+      top.value = 900;
+      const resorted = PROCESSES.map((p) => (p.pid === 2310 ? p : { ...p, cpu_percent: p.cpu_percent + 50 }));
+      rerender(<ProcessPermissionsTable processes={resorted} visibility="Full" onStop={() => {}} deepLink={link} />);
+      expect(scrolledBy(scrollBy)).toEqual([600]);
+      // The view followed it (the row is back at 300); a snapshot that moves nothing scrolls nothing.
+      top.value = 300;
+      rerender(<ProcessPermissionsTable processes={[...resorted]} visibility="Full" onStop={() => {}} deepLink={link} />);
+      expect(scrolledBy(scrollBy)).toEqual([600]);
+      // Once the deep-link is over, the list moves freely again.
+      rerender(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} deepLink={null} />);
+      top.value = 50;
+      rerender(<ProcessPermissionsTable processes={[...PROCESSES]} visibility="Full" onStop={() => {}} deepLink={null} />);
+      expect(scrolledBy(scrollBy)).toEqual([600]);
+      // The first scroll to the row is instant, so no smooth scroll races the pinning.
+      expect(siv.mock.calls[0]?.[0]).not.toMatchObject({ behavior: "smooth" });
+    } finally {
+      restore();
+      vi.unstubAllGlobals();
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+
+  it("opts the list out of browser scroll anchoring, which follows re-sorted rows and jumps the page", () => {
+    const { container } = render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} />);
+    expect(container.querySelector(".tbl-wrap")).toHaveClass("no-anchor");
+  });
+
+  it("scrolls the 'not in the current process list' notice into view for a stale PID", () => {
+    const siv = vi.fn();
+    Element.prototype.scrollIntoView = siv;
+    try {
+      render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} deepLink={{ pid: 99999, nonce: 4 }} />);
+      const notice = screen.getByTestId("pid-notice");
+      expect(notice).toHaveTextContent("PID 99999 is not in the current process list");
+      expect(siv.mock.contexts).toContain(notice);
+    } finally {
+      delete (Element.prototype as Partial<Element>).scrollIntoView;
+    }
+  });
+});

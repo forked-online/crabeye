@@ -149,8 +149,17 @@ export function ServicesTab({ nodeId, streams, actionsDisabledReason, unavailabl
                 </h3>
                 <ScopeBanner status={status} />
                 {total > 0 && (
-                  <div className="tbl-wrap cards-sm">
-                    <table>
+                  <div className="tbl-wrap cards-sm no-anchor">
+                    {/* Fixed columns (R3-M5): the four actions never clip at 1280 px. */}
+                    <table className="tbl-fixed tbl-units">
+                      <colgroup>
+                        <col className="col-main" />
+                        <col className="col-state" />
+                        <col className="col-enabled" />
+                        <col className="col-pid" />
+                        <col className="col-since" />
+                        <col className="col-actions" />
+                      </colgroup>
                       <thead>
                         <tr>
                           <th>Unit</th>
@@ -235,7 +244,7 @@ function UnitRow({
         {u.active_enter_unix_ms ? sinceLabel(u.active_enter_unix_ms) : <span className="dim">—</span>}
       </td>
       <td className="cell-actions">
-        <div className="row-actions">
+        <div className="row-actions row-actions-grid">
           {VERBS.map((verb) => {
             // The agent's per-verb list (power/run-state units refuse Start too);
             // a protected row from an older agent has no list: Stop/Restart stay off.

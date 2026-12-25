@@ -21,7 +21,15 @@ fn internal(e: impl std::fmt::Display) -> Response {
 }
 
 pub async fn list_nodes(_actor: UiActor, State(st): State<AppState>) -> Response {
-    Json(st.fleet()).into_response()
+    match st.fleet() {
+        Ok(nodes) => Json(nodes).into_response(),
+        // Logged in fleet(); the client gets no database detail.
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read the fleet",
+        )
+            .into_response(),
+    }
 }
 
 pub async fn node_vitals(

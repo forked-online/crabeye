@@ -78,6 +78,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [drawerOpen, setDrawerOpen] = useState(false);
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
   const [target, setTarget] = useState<ProcessInfo | null>(null);
+  // The node the modal was opened for, kept so the modal never depends on the live fleet list.
+  const [targetNode, setTargetNode] = useState<{ id: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<AuditEntry | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -197,13 +199,15 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const stale = everConnected && !connected;
   const nodeNames = Object.fromEntries(nodes.map((n) => [n.id, n.name]));
   const procs = snapshot && snapshot.nodeId === selectedId ? snapshot : null;
+  const modalNodeLive = targetNode ? nodes.find((n) => n.id === targetNode.id) : undefined;
+  const modalUnavailable = stale ? "Hub unreachable" : !modalNodeLive ? "Node removed from the fleet" : modalNodeLive.online ? null : "Node offline";
 
   async function dispatch(choice: { signal: Signal; reason: string }) {
-    if (!target || !node) return;
+    if (!target || !targetNode) return;
     setBusy(true);
     setDispatchError(null);
     try {
-      const entry = await api.submitAction(node.id, {
+      const entry = await api.submitAction(targetNode.id, {
         request: { kind: "SignalProcess", pid: target.pid, start_time_ticks: target.start_time_ticks, signal: choice.signal },
         reason: choice.reason,
       });
@@ -298,6 +302,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                     onStop={(p) => {
                       // One modal at a time: never re-target it, above all mid-dispatch.
                       if (target || busy) return;
+                      setTargetNode({ id: node.id, name: node.name });
                       setOutcome(null);
                       setDispatchError(null);
                       setTarget(p);
@@ -314,25 +319,26 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         </main>
       </div>
 
-      {target && node && (
+      {target && targetNode && (
         <ActionConfirmModal
           key={`${target.pid}-${target.start_time_ticks}`}
-          nodeName={node.name}
+          nodeName={targetNode.name}
           process={target}
           busy={busy}
           outcome={outcome}
           error={dispatchError}
-          unavailableReason={stale ? "Hub unreachable" : node.online ? null : "Node offline"}
+          unavailableReason={modalUnavailable}
           focusFallback={() => document.getElementById("proc-search") ?? document.getElementById("audit-btn")}
           onConfirm={dispatch}
           onClose={() => {
             setTarget(null);
+            setTargetNode(null);
             setOutcome(null);
             setDispatchError(null);
           }}
         />
       )}
-      <AuditLogDrawer open={drawerOpen} entries={audit} nodeNames={nodeNames} onClose={closeDrawer} />
+      <AuditLogDrawer open={drawerOpen} blocked={!!target} entries={audit} nodeNames={nodeNames} onClose={closeDrawer} />
       {toast && (
         <div className="toast show" role="status">
           {toast}

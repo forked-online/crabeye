@@ -384,7 +384,10 @@ async fn fleet_database_fault_is_an_error_not_an_empty_fleet() {
         .expect("send");
     assert_eq!(res.status().as_u16(), 500);
     let body = res.text().await.expect("body");
-    assert!(!body.contains("no such table"), "database text must not leak: {body}");
+    assert!(
+        !body.contains("no such table"),
+        "database text must not leak: {body}"
+    );
 }
 
 #[tokio::test]

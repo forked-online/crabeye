@@ -30,8 +30,8 @@
 
 <h2>1. Verdict</h2>
 <div class="verdict">
-  <div class="kpi"><b>122 / 122</b>Rust tests pass, clippy clean</div>
-  <div class="kpi"><b>80 / 80</b>UI tests pass on Node 26.8.2 (1 env-gated live test skipped)</div>
+  <div class="kpi"><b>123 / 123</b>Rust tests pass, clippy clean</div>
+  <div class="kpi"><b>86 / 86</b>UI tests pass on Node 26.8.2 (1 env-gated live test skipped)</div>
   <div class="kpi"><b>10 / 10</b><code>scripts/demo.sh --check</code> live checks</div>
   <div class="kpi"><b>95 px</b>row height of a 41-capability root process (was about 900 px)</div>
 </div>
@@ -56,10 +56,10 @@
 
 <h2>4. Tests</h2>
 <pre>$ cargo clippy --workspace --all-targets -- -D warnings   # 0 warnings
-$ cargo test --workspace                                   # 122 passed, 0 failed
+$ cargo test --workspace                                   # 123 passed, 0 failed
 $ cd apps/ui &amp;&amp; node -v &amp;&amp; pnpm exec tsc --noEmit &amp;&amp; pnpm test
 v26.8.2
- Tests  80 passed | 1 skipped (81)
+ Tests  86 passed | 1 skipped (87)
 $ ./scripts/demo.sh --check
 ==&gt; All checks passed</pre>
 <p class="muted">UI tests live beside each component (<code>*.test.tsx</code>); Rust tests in each crate's <code>tests/</code> folder and modules.</p>

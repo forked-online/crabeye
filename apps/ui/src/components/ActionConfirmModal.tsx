@@ -51,7 +51,12 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
       }
       if (e.key !== "Tab" || !dialogRef.current) return;
       const items = [...dialogRef.current.querySelectorAll<HTMLElement>("select, input, textarea, button")].filter((el) => !el.hasAttribute("disabled"));
-      if (items.length === 0) return;
+      if (items.length === 0) {
+        // Every control is locked (dispatch in flight): hold focus on the dialog.
+        e.preventDefault();
+        dialogRef.current.focus();
+        return;
+      }
       const first = items[0]!;
       const last = items[items.length - 1]!;
       const active = document.activeElement;

@@ -56,7 +56,8 @@ async fn session(st: AppState, socket: WebSocket) {
     loop {
         let out: Option<UiServerMessage> = tokio::select! {
             _ = shutdown.changed() => break,
-            _ = ticker.tick() => Some(UiServerMessage::Fleet { nodes: st.fleet() }),
+            // A database error skips this tick (logged in fleet()) rather than sending an empty fleet.
+            _ = ticker.tick() => st.fleet().ok().map(|nodes| UiServerMessage::Fleet { nodes }),
             ev = events.recv() => match ev {
                 Ok(UiServerMessage::ProcessSnapshot { ref node_id, .. }) if !subs.contains(node_id) => None,
                 Ok(msg) => Some(msg),

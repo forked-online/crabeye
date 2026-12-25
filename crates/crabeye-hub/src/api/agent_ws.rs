@@ -10,9 +10,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crabeye_proto::{
-    decode, encode, AgentMessage, HubMessage, UiServerMessage, MAX_WS_FRAME_BYTES,
-};
+use crabeye_proto::{decode, encode, AgentMessage, HubMessage, MAX_WS_FRAME_BYTES};
 
 use super::{auth_unavailable, bearer, unauthorized, AppState};
 use crate::db::{now_ms, NodeRow};
@@ -108,8 +106,7 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
 
     let (tx, mut rx) = mpsc::unbounded_channel::<HubMessage>();
     let conn_id = st.broker.register_agent(&node.id, tx);
-    st.broker
-        .publish(UiServerMessage::Fleet { nodes: st.fleet() });
+    st.publish_fleet();
     tracing::info!(node = %node.name, "agent online");
 
     let mut shutdown = st.shutdown.clone();
@@ -179,8 +176,7 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
             &node.name,
             st.db.set_online(&node.id, false, now_ms()),
         );
-        st.broker
-            .publish(UiServerMessage::Fleet { nodes: st.fleet() });
+        st.publish_fleet();
         tracing::info!(node = %node.name, "agent offline");
     }
     let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;

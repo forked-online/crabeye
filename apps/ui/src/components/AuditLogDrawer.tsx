@@ -18,12 +18,14 @@ export function statusClass(s: ActionStatus): string {
 
 interface Props {
   open: boolean;
+  /** A modal is open on top: the drawer must not take focus or clicks. */
+  blocked?: boolean;
   entries: AuditEntry[];
   nodeNames: Record<string, string>;
   onClose(): void;
 }
 
-export function AuditLogDrawer({ open, entries, nodeNames, onClose }: Props) {
+export function AuditLogDrawer({ open, blocked = false, entries, nodeNames, onClose }: Props) {
   const sorted = [...entries].sort((a, b) => b.created_at_ms - a.created_at_ms);
   const closeBtn = useRef<HTMLButtonElement>(null);
   // Read onClose through a ref: the effect must run on open/close only, or a parent
@@ -46,7 +48,7 @@ export function AuditLogDrawer({ open, entries, nodeNames, onClose }: Props) {
     };
   }, [open]);
   return (
-    <div className={`drawer ${open ? "open" : ""}`} data-testid="audit-drawer" role="dialog" aria-label="Hub audit log" aria-hidden={!open} inert={!open}>
+    <div className={`drawer ${open ? "open" : ""}`} data-testid="audit-drawer" role="dialog" aria-label="Hub audit log" aria-hidden={!open} inert={!open || blocked}>
       <div className="drawer-hdr">
         <h3>Hub Audit Log (SQLite)</h3>
         <button type="button" className="btn" ref={closeBtn} onClick={onClose}>

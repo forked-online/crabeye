@@ -268,7 +268,17 @@ async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
     let mut term = match signal(SignalKind::terminate()) {
         Ok(s) => s,
-        Err(_) => return std::future::pending().await,
+        Err(e) => {
+            // Still stop on Ctrl-C rather than never.
+            tracing::warn!(
+                "could not install the SIGTERM handler ({e}); only Ctrl-C will stop this process"
+            );
+            if let Err(e) = tokio::signal::ctrl_c().await {
+                tracing::error!("could not listen for Ctrl-C either: {e}");
+                std::future::pending::<()>().await;
+            }
+            return;
+        }
     };
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {}

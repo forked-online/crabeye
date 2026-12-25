@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crabeye_proto::NodeSummary;
+use crabeye_proto::UiServerMessage;
 
 use crate::broker::Broker;
 use crate::db::Db;
@@ -61,11 +62,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Fleet rows: registered, non-revoked nodes with live vitals.
-    pub fn fleet(&self) -> Vec<NodeSummary> {
-        self.db
-            .list_nodes()
-            .unwrap_or_default()
+    /// Fleet rows: registered, non-revoked nodes with live vitals. A database
+    /// error is returned (and logged), never turned into an empty fleet, which
+    /// would tell every UI that all nodes vanished.
+    pub fn fleet(&self) -> Result<Vec<NodeSummary>, crate::db::DbError> {
+        let nodes = self.db.list_nodes().inspect_err(|e| {
+            tracing::error!("could not list nodes for the fleet view: {e}");
+        })?;
+        Ok(nodes
             .into_iter()
             .filter(|n| !n.revoked)
             .map(|n| {
@@ -80,7 +84,14 @@ impl AppState {
                     capabilities: n.capabilities,
                 }
             })
-            .collect()
+            .collect())
+    }
+
+    /// Push the current fleet to every UI; skipped (already logged) on a database error.
+    pub fn publish_fleet(&self) {
+        if let Ok(nodes) = self.fleet() {
+            self.broker.publish(UiServerMessage::Fleet { nodes });
+        }
     }
 }
 

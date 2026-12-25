@@ -201,11 +201,37 @@ describe("ActionConfirmModal", () => {
     expect(within(screen.getByRole("dialog")).getByText(/Node offline: nothing can be sent right now/)).toBeInTheDocument();
   });
 
-  it("keeps focus inside the dialog while a dispatch is in flight", () => {
+  it("wraps Shift+Tab to the last control even when focus is parked on the dialog itself", () => {
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    const dialog = screen.getByRole("dialog");
+    dialog.focus();
+    expect(document.activeElement).toBe(dialog);
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+    dialog.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(screen.getByLabelText("Signal"));
+  });
+
+  it("locks the form while a dispatch is in flight", () => {
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    expect(screen.getByLabelText("Signal")).toBeDisabled();
+    expect(screen.getByLabelText(/Audit reason/)).toBeDisabled();
+    expect(screen.getByRole("dialog")).toHaveAttribute("aria-busy", "true");
+  });
+
+  it("moves focus from the parked dialog back to Confirm after a failed dispatch", () => {
+    const { rerender } = render(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    screen.getByRole("dialog").focus();
+    rerender(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} error="No reply" onConfirm={() => {}} onClose={() => {}} />);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+  });
+
+  it("moves focus to Cancel when Confirm is disabled because the node went away", () => {
     const { rerender } = render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
     screen.getByRole("button", { name: "Confirm & Dispatch" }).focus();
-    rerender(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
-    expect(screen.getByRole("dialog")).toContainElement(document.activeElement as HTMLElement);
+    rerender(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} unavailableReason="Node offline" onConfirm={() => {}} onClose={() => {}} />);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Cancel" }));
   });
 
   it("falls back when the opener still exists but is disabled", () => {

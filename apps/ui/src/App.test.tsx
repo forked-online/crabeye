@@ -324,6 +324,41 @@ describe("App", () => {
     await waitFor(() => expect(stop).toBeDisabled());
   });
 
+  it("makes the page behind the modal inert and ignores a second Stop while one is in flight", async () => {
+    const api = fakeApi();
+    let release: (e: AuditEntry) => void = () => {};
+    api.submitAction = vi.fn(() => new Promise<AuditEntry>((r) => (release = r)));
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    expect(document.querySelector(".shell")).toHaveAttribute("inert");
+    expect(document.querySelector("header.topbar")).toHaveAttribute("inert");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+    // A click that still reaches another row's Stop must not re-target the open modal.
+    const other = PROCESSES.find((p) => p.pid !== 6819 && !p.protected)!;
+    fireEvent.click(within(screen.getByTestId(`proc-row-${other.pid}`)).getByRole("button", { name: "Stop" }));
+    expect(screen.getByTestId("modal-meta")).toHaveTextContent("PID: 6819");
+    await act(async () => release(audit({ id: "z", status: "succeeded", created_at_ms: 7 })));
+    expect(screen.getByTestId("modal-meta")).toHaveTextContent("PID: 6819");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(document.querySelector(".shell")).not.toHaveAttribute("inert");
+  });
+
+  it("does not show a banner for a network failure seen by the socket-close probe", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    api.listNodes = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    api.drop();
+    await waitFor(() => expect(api.listNodes).toHaveBeenCalled());
+    api.reopen();
+    expect(screen.queryByText("Failed to fetch")).toBeNull();
+  });
+
   it("re-subscribes when another node is selected", async () => {
     const api = fakeApi();
     render(<App api={api} />);

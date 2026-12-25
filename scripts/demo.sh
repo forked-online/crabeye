@@ -204,7 +204,7 @@ if [ -n "$SHOWCASE" ]; then
   │ Simulator     crabeye-sim PID $SIM_PID, state in $SIM
   │ Logs          $TMP/{sim,showcase-agent}.log, sim calls in $SIM/calls.log
   │
-  │  f. Services: 14 system + 3 user units (nginx, postgresql, sshd, ...);
+  │  f. Services: 15 system + 3 user units (nginx, postgresql, sshd, ...);
   │     sshd/tailscaled/crabeye-agent/systemd-* refuse Stop/Restart,
   │     certbot.service is failed, apache2 inactive. Restart nginx: new MainPID.
   │  g. Docker: stacks "blog" (web, db, cache) and "monitoring" (one member
@@ -330,7 +330,7 @@ if [ -n "$SHOWCASE" ]; then
   }
   r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"nginx.service"},"action":"restart"}' 'showcase: restart nginx')"
   echo "  restart nginx.service -> $r"
-  case "$r" in *'"status":"succeeded"'*) check ok "SystemdUnit restart nginx.service succeeded (D-Bus job + JobRemoved)" ;; *) check fail "nginx restart not succeeded" ;; esac
+  case "$r" in *'"status":"succeeded"'*) check ok "SystemdUnit restart nginx.service succeeded (D-Bus job + JobRemoved; Conflicts=shutdown.target, RequiredBy= the inactive power services)" ;; *) check fail "nginx restart not succeeded" ;; esac
   sleep 0.3
   [ -n "$nginx_pid" ] && ! kill -0 "$nginx_pid" 2>/dev/null && check ok "the old nginx MainPID $nginx_pid is gone after the restart" || check fail "old nginx MainPID still alive"
   r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"sshd.service"},"action":"stop"}' 'showcase: try to stop sshd')"

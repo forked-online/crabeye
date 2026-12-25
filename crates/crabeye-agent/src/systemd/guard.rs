@@ -20,12 +20,19 @@
 //! 3. walks what the job would stop (the unit itself for Stop/Restart, every
 //!    `Conflicts`/`ConflictedBy` unit of what would start) through reverse
 //!    dependencies (`RequiredBy`, `RequisiteOf`, `BoundBy`, `ConsistsOf`,
-//!    `PropagatesStopTo`) and refuses if any protected unit is in it.
+//!    `PropagatesStopTo`) and refuses if any protected unit in it is up
+//!    (any `ActiveState` but `inactive`/`failed`) or cannot be read.
 //!
 //! Active units are not expanded on the start side (their pull-ins and
 //! conflicts are already in effect; a power unit named directly as a pull-in
 //! is still refused). The stop side is expanded whatever each unit's state,
 //! because systemd propagates a stop job through an already-stopped unit.
+//! A protected unit that is already down, or that the bus does not know, is
+//! not stopped by the job, so it does not refuse it (round 4: chronyd
+//! `Conflicts=systemd-timesyncd.service` while timesyncd is inactive, and
+//! every service's `Conflicts=shutdown.target`, which is `RequiredBy=` the
+//! loaded, inactive `systemd-poweroff.service`); what requires it is still
+//! walked.
 //! Emergency actions are checked only on units whose state the job changes.
 //! The walk is capped
 //! at [`MAX_GUARD_UNITS`] units and [`GUARD_TIMEOUT`]; past either it refuses.
@@ -100,7 +107,10 @@ impl Facts {
         )
     }
 
-    /// True when a stop job of this unit is a no-op (already down).
+    /// True when a stop job of this unit is a no-op (already down). Every
+    /// other `ActiveState` (`deactivating`, `maintenance`, one a later
+    /// systemd adds) counts as up, whatever the `LoadState`: a unit whose file
+    /// was removed while it runs is `not-found` and still `active`.
     fn is_down(&self) -> bool {
         matches!(self.active_state.as_str(), "inactive" | "failed")
     }
@@ -188,6 +198,12 @@ async fn lookup(mgr: &ManagerProxy<'_>, conn: &Connection, name: &str) -> Result
 pub enum Refusal {
     Denied(String),
     Failed(String),
+}
+
+fn refusal_text(r: &Refusal) -> &str {
+    match r {
+        Refusal::Denied(m) | Refusal::Failed(m) => m,
+    }
 }
 
 impl From<Refusal> for Verdict {
@@ -338,18 +354,38 @@ impl Walk<'_> {
             }
         }
         while let Some((name, why)) = queue.pop_front() {
-            if let Some(r) = name_protection_reason(&name, self.extra) {
-                return Err(self.deny(format!("{why}, so it would stop {name}: {r}")));
-            }
-            let Some(f) = self.facts(&name).await? else {
+            // Read the unit before judging it (R4-M2): a stop job of a unit
+            // that is already down (or that systemd does not know) stops
+            // nothing, so a protected unit in that state does not refuse the
+            // job. A protected unit in any other state, an unknown one
+            // included, or whose state cannot be read, does (fail closed).
+            let found = match self.facts(&name).await {
+                Ok(found) => found,
+                Err(e) => {
+                    return Err(match name_protection_reason(&name, self.extra) {
+                        Some(r) => self.deny(format!(
+                            "{why}, so it may stop {name}, whose state could not be read \
+                             ({}): {r}",
+                            refusal_text(&e)
+                        )),
+                        None => e,
+                    })
+                }
+            };
+            let Some(f) = found else {
+                // NoSuchUnit: nothing to stop and nothing to propagate.
                 continue;
             };
-            for n in f.all_names() {
-                if let Some(r) = name_protection_reason(n, self.extra) {
-                    return Err(self.deny(format!("{why}, so it would stop {n}: {r}")));
-                }
-            }
             if !f.is_down() {
+                // The requested name too, should the bus leave it out of Names.
+                for n in std::iter::once(&name).chain(f.all_names()) {
+                    if let Some(r) = name_protection_reason(n, self.extra) {
+                        return Err(self.deny(format!(
+                            "{why}, so it would stop {n} (ActiveState={}): {r}",
+                            f.active_state
+                        )));
+                    }
+                }
                 self.check_triggers(&f)?;
             }
             // Expanded whatever its state: systemd propagates a stop job through

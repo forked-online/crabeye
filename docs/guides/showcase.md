@@ -47,9 +47,13 @@ tailscale_ip = "100.88.12.34"               # must be 100.64.0.0/10 or fd7a:115c
 
 ## What the node shows
 
-**Services** (15 system + 3 user units listed; `system.slice`, `poweroff.target`
-and `shutdown.target` are served on the bus for the guardrail's `LoadUnit` and
-dependency reads, never listed)
+**Services** (15 system + 3 user units listed; `system.slice`, `poweroff.target`,
+`shutdown.target` and the power services `systemd-poweroff/reboot/halt.service`
+are served on the bus for the guardrail's `LoadUnit` and dependency reads, never
+listed. Like real systemd's default dependencies, every system service
+`Conflicts=shutdown.target`, and `shutdown.target` is `RequiredBy=` the loaded,
+inactive power services: the guardrail lets ordinary starts through because
+those protected units are already down)
 
 | Unit | State | Notes |
 |---|---|---|

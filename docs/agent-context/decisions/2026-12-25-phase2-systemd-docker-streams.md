@@ -136,7 +136,8 @@ start `poweroff.target` / `systemd-reboot.service`. The polkit rule granted
   stop (and the stop half of a restart) walks reverse dependencies
   (`RequiredBy`, `RequisiteOf`, `BoundBy`, `ConsistsOf`, `PropagatesStopTo`)
   through stopped units too, and refuses if a protected unit (built-in or
-  `extra_protected_units`) is reached. At most 256 units and 1.5 s; past either
+  `extra_protected_units`) is reached while it is up or unreadable (round 4:
+  see the addendum below). At most 256 units and 1.5 s; past either
   the action is refused. Missing optional properties (older systemd) read as
   empty lists; a present property of the wrong type is refused.
 - **Same rules on the user scope**, where polkit does not apply at all.
@@ -185,3 +186,31 @@ broadcasts) in a spawned task that the handler awaits. A client that goes away
 drops only the handler: the row still ends with the agent's verdict, "timed
 out" or "agent disconnected", never pending. No other handler writes a
 pending row (the UI socket submits no actions).
+
+## Addendum (2026-12-25, review round 4): the stop walk judges protected units by state (R4-M2)
+Round 4 found the stop walk refusing a protected *name* before reading the
+unit, so a job that would stop nothing protected was denied: chronyd
+`Conflicts=ntpd.service systemd-timesyncd.service` (Arch, Fedora, RHEL)
+could not be restarted while timesyncd was inactive, and on a real host every
+start of a default-dependency service was denied, because each such service
+`Conflicts=shutdown.target` and `shutdown.target` is `RequiredBy=` the loaded,
+inactive `systemd-poweroff.service` (and reboot/halt).
+- The walk now reads each unit first. A protected unit (any name of it: the
+  requested one, `Id`, `Names`) refuses the job when its `ActiveState` is
+  anything but `inactive`/`failed` (`active`, `activating`, `deactivating`,
+  `reloading`, `refreshing`, `maintenance`, a state a later systemd adds),
+  whatever its `LoadState` (a unit whose file was removed while it runs is
+  `not-found` and `active`), or when it cannot be read (fail closed; the
+  reason names the protected unit). A protected unit that is down, or that
+  the bus answers `NoSuchUnit` for, stops nothing and does not refuse.
+- Down units, protected or not, are still expanded through `RequiredBy`/
+  `RequisiteOf`/`BoundBy`/`ConsistsOf`/`PropagatesStopTo`, so a cascade
+  through a stopped unit to an up protected unit stays refused.
+- Unchanged: the name rules (type allowlist, power units, protected
+  stop/restart of the requested unit and its aliases) run before any bus
+  call; the start side still refuses power pull-ins (`Requires=shutdown.target`
+  included) and emergency actions; same on the user scope.
+- `crabeye-sim` models `shutdown.target` `RequiredBy=systemd-poweroff/reboot/
+  halt.service` (graph-only, `DefaultDependencies=no`, `Requires=
+  shutdown.target`), so the showcase's nginx restart and every ordinary start
+  go through that shape.

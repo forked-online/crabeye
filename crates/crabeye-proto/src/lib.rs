@@ -84,7 +84,7 @@ pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// 2: Phase 2 (`SetStream` topics, unit/container/stack actions).
 /// 3: Phase 3 (Fail2ban/firewall actions with `protected_ips`, the `Security`
 ///    topic, `FirewallPending`/`FirewallResolved`/`FirewallResolvedAck`).
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Lowest agent `protocol_version` the hub may send `SetStream` or a Phase 2
 /// `ExecuteAction` to. An older agent cannot decode them and would drop the

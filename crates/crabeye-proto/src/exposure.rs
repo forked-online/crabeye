@@ -335,7 +335,87 @@ pub fn classify_listener(
     listener: &ExposureListener,
     firewall: Option<&FirewallStatus>,
 ) -> ExposureEntry {
-    todo!("classify_listener")
+    let (bind, parsed) = bind_of(&listener.bind_addr);
+    let what = format!("{}/{}", listener.port, proto_name(listener.proto));
+    let entry = |class, reason: String, certain, rule_ids| ExposureEntry {
+        subject: listener.subject.clone(),
+        proto: listener.proto,
+        bind_addr: listener.bind_addr.clone(),
+        port: listener.port,
+        class,
+        reason,
+        certain,
+        rule_ids,
+    };
+    let families = match bind {
+        Bind::Loopback => {
+            return entry(
+                ExposureClass::LocalhostOnly,
+                format!("{what} is bound to loopback"),
+                true,
+                vec![],
+            )
+        }
+        Bind::Tailnet => {
+            return entry(
+                ExposureClass::TailnetOnly,
+                format!("{what} is bound to a tailnet address"),
+                true,
+                vec![],
+            )
+        }
+        Bind::Private => {
+            return entry(
+                ExposureClass::PrivateNetworkOnly,
+                format!("{what} is bound to a private address"),
+                true,
+                vec![],
+            )
+        }
+        Bind::Open(f) => f,
+    };
+    let docker = matches!(listener.subject, ExposureSubject::Container { .. });
+    let Some(fw) = usable(firewall) else {
+        return entry(
+            ExposureClass::InternetReachable,
+            format!("{what} listens on every interface and the firewall state is unknown"),
+            false,
+            vec![],
+        );
+    };
+    if !fw.active {
+        return entry(
+            ExposureClass::InternetReachable,
+            format!("{what} listens on every interface and no firewall filters incoming traffic"),
+            parsed,
+            vec![],
+        );
+    }
+    let certain = parsed && fw.unparsed_rules == 0 && fw.default_incoming.is_some();
+    let v = firewall_verdict(fw, listener.proto, listener.port, &families);
+    if docker {
+        let would = if v.level == Level::Internet {
+            "would allow it anyway".to_string()
+        } else {
+            format!("would not ({})", v.reason)
+        };
+        return entry(
+            ExposureClass::DockerBypassesUfw,
+            format!(
+                "Docker publishes {what} through its own iptables rules (DNAT, FORWARD), past {}; {} {would}",
+                backend_name(fw),
+                backend_name(fw)
+            ),
+            certain,
+            v.rule_ids,
+        );
+    }
+    entry(
+        v.level.class(),
+        format!("{what}: {}", v.reason),
+        certain,
+        v.rule_ids,
+    )
 }
 
 fn proto_name(p: Proto) -> &'static str {
@@ -353,7 +433,55 @@ pub fn listeners(
     processes: &[ProcessInfo],
     docker: Option<&DockerSnapshot>,
 ) -> Vec<ExposureListener> {
-    todo!("listeners")
+    let mut out: Vec<ExposureListener> = Vec::new();
+    let mut published: Vec<(Proto, u16)> = Vec::new();
+    for c in docker.map(|d| d.containers.as_slice()).unwrap_or_default() {
+        for p in &c.ports {
+            let Some(host_port) = p.host_port else {
+                continue;
+            };
+            published.push((p.proto, host_port));
+            let l = ExposureListener {
+                subject: ExposureSubject::Container {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    container_port: p.container_port,
+                },
+                proto: p.proto,
+                bind_addr: p.host_ip.clone().unwrap_or_default(),
+                port: host_port,
+            };
+            let wildcard = |a: &str| matches!(a.trim(), "" | "0.0.0.0" | "::" | "[::]");
+            let dup = out.iter().any(|o| {
+                o.subject == l.subject
+                    && o.proto == l.proto
+                    && o.port == l.port
+                    && (o.bind_addr == l.bind_addr
+                        || (wildcard(&o.bind_addr) && wildcard(&l.bind_addr)))
+            });
+            if !dup {
+                out.push(l);
+            }
+        }
+    }
+    for p in processes {
+        for lp in &p.listening_ports {
+            if p.name == DOCKER_PROXY_NAME && published.contains(&(lp.proto, lp.port)) {
+                continue;
+            }
+            out.push(ExposureListener {
+                subject: ExposureSubject::Process {
+                    pid: p.pid,
+                    start_time_ticks: p.start_time_ticks,
+                    name: p.name.clone(),
+                },
+                proto: lp.proto,
+                bind_addr: lp.bind_addr.clone(),
+                port: lp.port,
+            });
+        }
+    }
+    out
 }
 
 /// Classify every listener, sorted by port, proto and bind, capped at
@@ -363,7 +491,20 @@ pub fn effective_exposure(
     docker: Option<&DockerSnapshot>,
     firewall: Option<&FirewallStatus>,
 ) -> (Vec<ExposureEntry>, u32) {
-    todo!("effective_exposure")
+    let mut all: Vec<ExposureEntry> = listeners(processes, docker)
+        .iter()
+        .map(|l| classify_listener(l, firewall))
+        .collect();
+    all.sort_by(|a, b| {
+        (a.port, proto_name(a.proto), &a.bind_addr).cmp(&(
+            b.port,
+            proto_name(b.proto),
+            &b.bind_addr,
+        ))
+    });
+    let dropped = all.len().saturating_sub(MAX_EXPOSURE_ENTRIES);
+    all.truncate(MAX_EXPOSURE_ENTRIES);
+    (all, u32::try_from(dropped).unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]

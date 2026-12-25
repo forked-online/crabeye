@@ -142,15 +142,18 @@ pub struct PortRange {
 
 impl PortRange {
     pub fn new(start: u16, end: u16) -> Result<Self, ValueError> {
-        todo!("new")
+        if start == 0 || end < start {
+            return Err(ValueError::BadPortRange { start, end });
+        }
+        Ok(Self { start, end })
     }
 
     pub fn single(port: u16) -> Result<Self, ValueError> {
-        todo!("single")
+        Self::new(port, port)
     }
 
     pub fn contains(&self, port: u16) -> bool {
-        todo!("contains")
+        (self.start..=self.end).contains(&port)
     }
 
     pub fn is_single(&self) -> bool {
@@ -183,7 +186,28 @@ pub struct InterfaceName(String);
 
 impl InterfaceName {
     pub fn parse(name: &str) -> Result<Self, ValueError> {
-        todo!("parse")
+        if name.is_empty() {
+            return Err(ValueError::Empty);
+        }
+        if name.len() > INTERFACE_NAME_MAX_LEN {
+            return Err(ValueError::TooLong {
+                len: name.len(),
+                max: INTERFACE_NAME_MAX_LEN,
+            });
+        }
+        if let Some(c) = name
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+        {
+            return Err(ValueError::InvalidChar(c));
+        }
+        if name.starts_with('-') {
+            return Err(ValueError::LeadingDash);
+        }
+        if name == "." || name == ".." {
+            return Err(ValueError::Reserved);
+        }
+        Ok(Self(name.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -238,7 +262,10 @@ pub struct FirewallRuleSpec {
 
 impl FirewallRuleSpec {
     pub fn validate(&self) -> Result<(), ValueError> {
-        todo!("validate")
+        if self.proto == RuleProto::Any && self.port.is_some_and(|p| !p.is_single()) {
+            return Err(ValueError::RangeNeedsProto);
+        }
+        Ok(())
     }
 
     /// Source anywhere: no source, or `0.0.0.0/0` / `::/0`.
@@ -257,7 +284,7 @@ impl FirewallRuleSpec {
 
     /// The rule reaches TCP traffic to `port`.
     pub fn covers_tcp_port(&self, port: u16) -> bool {
-        todo!("covers_tcp_port")
+        self.proto != RuleProto::Udp && self.port.is_none_or(|p| p.contains(port))
     }
 
     fn on_interface(&self, name: &str) -> bool {
@@ -384,7 +411,22 @@ pub struct FirewallStatus {
 impl FirewallStatus {
     /// An empty status in `state` with a reason (no helper, no tools).
     pub fn unavailable(state: ModuleState, detail: impl Into<String>) -> Self {
-        todo!("unavailable")
+        Self {
+            state,
+            detail: Some(detail.into()),
+            backend: FirewallBackend::None,
+            active: false,
+            default_incoming: None,
+            chains: Vec::new(),
+            rules: Vec::new(),
+            unparsed_rules: 0,
+            ssh_ports: vec![DEFAULT_SSH_PORT],
+            ssh_port_source: SshPortSource::Default,
+            nft_tables: Vec::new(),
+            docker_chains: false,
+            pending: None,
+            warnings: Vec::new(),
+        }
     }
 }
 
@@ -398,7 +440,25 @@ pub struct ChangeId(String);
 
 impl ChangeId {
     pub fn parse(id: &str) -> Result<Self, ValueError> {
-        todo!("parse")
+        if id.is_empty() {
+            return Err(ValueError::Empty);
+        }
+        if id.len() > CHANGE_ID_MAX_LEN {
+            return Err(ValueError::TooLong {
+                len: id.len(),
+                max: CHANGE_ID_MAX_LEN,
+            });
+        }
+        if let Some(c) = id
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || *c == '-'))
+        {
+            return Err(ValueError::InvalidChar(c));
+        }
+        if id.starts_with('-') {
+            return Err(ValueError::LeadingDash);
+        }
+        Ok(Self(id.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -497,7 +557,17 @@ pub enum FirewallChangeOutcome {
 impl FirewallChangeOutcome {
     /// The audit status of the change's own row.
     pub fn status(self) -> ActionStatus {
-        todo!("status")
+        match self {
+            FirewallChangeOutcome::Confirmed => ActionStatus::Succeeded,
+            FirewallChangeOutcome::RolledBackTimeout
+            | FirewallChangeOutcome::RolledBackByOperator
+            | FirewallChangeOutcome::RolledBackHubLost
+            | FirewallChangeOutcome::RolledBackAgentRestart
+            | FirewallChangeOutcome::RolledBackBySweeper => ActionStatus::RolledBack,
+            FirewallChangeOutcome::ApplyFailed | FirewallChangeOutcome::RollbackFailed => {
+                ActionStatus::Failed
+            }
+        }
     }
 }
 
@@ -537,7 +607,25 @@ pub fn blocking_rule_refusal(
     ssh_ports: &[u16],
     protected: &ProtectedIps,
 ) -> Option<String> {
-    todo!("blocking_rule_refusal")
+    if !rule.action.blocks() {
+        return None;
+    }
+    for iface in [LOOPBACK_INTERFACE, TAILSCALE_INTERFACE] {
+        if rule.on_interface(iface) {
+            return Some(format!("never deny traffic on {iface}"));
+        }
+    }
+    if let Some(p) = ssh_ports.iter().find(|p| rule.covers_tcp_port(**p)) {
+        return Some(format!(
+            "would deny SSH (port {p}/tcp): use a Fail2ban ban for a single address"
+        ));
+    }
+    if let Some(src) = rule.source.filter(|s| !s.is_any()) {
+        if let Some(why) = cidr_protection_reason(&src, protected) {
+            return Some(format!("would deny a protected source: {why}"));
+        }
+    }
+    None
 }
 
 /// Why `change` is refused on a node whose firewall reads `status`, or `None`.
@@ -551,7 +639,66 @@ pub fn firewall_change_refusal(
     status: &FirewallStatus,
     protected: &ProtectedIps,
 ) -> Option<String> {
-    todo!("firewall_change_refusal")
+    if let Some(p) = &status.pending {
+        return Some(format!(
+            "another firewall change ({}) is awaiting confirmation",
+            p.change_id
+        ));
+    }
+    let ssh: &[u16] = if status.ssh_ports.is_empty() {
+        &[DEFAULT_SSH_PORT]
+    } else {
+        &status.ssh_ports
+    };
+    match change {
+        FirewallChange::AddRule { rule } => blocking_rule_refusal(rule, ssh, protected),
+        FirewallChange::DeleteRule { rule_id, rule } => {
+            let Some(current) = status.rules.iter().find(|r| &r.id == rule_id) else {
+                return Some(format!("rule {rule_id} no longer exists"));
+            };
+            if current.spec.as_ref() != Some(rule) {
+                return Some(format!("rule {rule_id} changed since it was shown"));
+            }
+            if !current.managed {
+                return Some(
+                    "foreign rule: Crabeye deletes only rules it created (UFW comment crabeye:..., table inet crabeye_managed)".to_string(),
+                );
+            }
+            if let Some(why) = &current.protected_reason {
+                return Some(format!("protected rule: {why}"));
+            }
+            if is_access_rule(rule, ssh) {
+                return Some("deleting it would remove SSH or tailnet access".to_string());
+            }
+            None
+        }
+        FirewallChange::SetDefaultIncoming { policy } => {
+            if !policy.blocks() {
+                return None;
+            }
+            let allows = |pred: &dyn Fn(&FirewallRuleSpec) -> bool| {
+                status
+                    .rules
+                    .iter()
+                    .filter_map(|r| r.spec.as_ref())
+                    .any(|s| !s.action.blocks() && pred(s))
+            };
+            for p in ssh {
+                if !allows(&|s| s.covers_tcp_port(*p) && s.from_anywhere() && s.interface.is_none())
+                {
+                    return Some(format!(
+                        "default deny incoming needs an allow rule for SSH ({p}/tcp from anywhere) first"
+                    ));
+                }
+            }
+            if !allows(&|s| s.on_interface(TAILSCALE_INTERFACE) && s.port.is_none()) {
+                return Some(format!(
+                    "default deny incoming needs an allow rule for all traffic on {TAILSCALE_INTERFACE} first"
+                ));
+            }
+            None
+        }
+    }
 }
 
 #[cfg(test)]

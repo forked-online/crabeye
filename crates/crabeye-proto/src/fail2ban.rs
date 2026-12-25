@@ -43,7 +43,28 @@ pub struct JailName(String);
 
 impl JailName {
     pub fn parse(name: &str) -> Result<Self, ValueError> {
-        todo!("parse")
+        if name.is_empty() {
+            return Err(ValueError::Empty);
+        }
+        if name.len() > JAIL_NAME_MAX_LEN {
+            return Err(ValueError::TooLong {
+                len: name.len(),
+                max: JAIL_NAME_MAX_LEN,
+            });
+        }
+        if let Some(c) = name
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+        {
+            return Err(ValueError::InvalidChar(c));
+        }
+        if name.starts_with('-') {
+            return Err(ValueError::LeadingDash);
+        }
+        if name == "." || name == ".." {
+            return Err(ValueError::Reserved);
+        }
+        Ok(Self(name.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -170,7 +191,15 @@ pub struct Fail2banSnapshot {
 impl Fail2banSnapshot {
     /// An empty snapshot in `state` (Unavailable/Restricted) with a reason.
     pub fn unavailable(state: ModuleState, detail: impl Into<String>) -> Self {
-        todo!("unavailable")
+        Self {
+            state,
+            detail: Some(detail.into()),
+            version: None,
+            ban_times: BanTimeSource::Unavailable,
+            jails: Vec::new(),
+            jails_truncated: 0,
+            whitelist: Vec::new(),
+        }
     }
 }
 
@@ -178,14 +207,26 @@ impl Fail2banSnapshot {
 /// than [`WHITELIST_MIN_PREFIX_V4`]/[`WHITELIST_MIN_PREFIX_V6`] would switch
 /// Fail2ban off for that part of the internet.
 pub fn whitelist_add_refusal(cidr: &Cidr) -> Option<String> {
-    todo!("whitelist_add_refusal")
+    let min = if cidr.is_ipv4() {
+        WHITELIST_MIN_PREFIX_V4
+    } else {
+        WHITELIST_MIN_PREFIX_V6
+    };
+    if cidr.prefix_len() < min {
+        return Some(format!(
+            "{cidr} is too broad to whitelist (narrowest allowed prefix is /{min}): Fail2ban would ignore that whole block"
+        ));
+    }
+    None
 }
 
 /// Why removing `cidr` from the whitelist is refused, or `None`: removing an
 /// entry that covers a protected range, the hub or an operator would let
 /// Fail2ban ban that address automatically.
 pub fn whitelist_remove_refusal(cidr: &Cidr, protected: &ProtectedIps) -> Option<String> {
-    todo!("whitelist_remove_refusal")
+    cidr_protection_reason(cidr, protected).map(|why| {
+        format!("removing this entry could let Fail2ban lock out a protected address: {why}")
+    })
 }
 
 #[cfg(test)]

@@ -77,7 +77,12 @@ impl NodeCapabilities {
 
     /// Phase 3 capability set: Phase 2 plus Fail2ban, the firewall and the helper.
     pub fn phase3(phase2: NodeCapabilities, sec_helper: ModuleState, fail2ban: ModuleState, firewall: ModuleState) -> Self {
-        todo!("phase3")
+        Self {
+            fail2ban,
+            firewall,
+            sec_helper: Some(sec_helper),
+            ..phase2
+        }
     }
 
     /// The helper's state (`None` reads as Unavailable).

@@ -107,7 +107,7 @@ impl std::error::Error for ValueError {}
 /// Fold an IPv4-mapped IPv6 address (`::ffff:1.2.3.4`) to its IPv4 form.
 /// Every guard compares canonical addresses.
 pub fn canonical_ip(ip: IpAddr) -> IpAddr {
-    todo!("canonical_ip")
+    ip.to_canonical()
 }
 
 /// A CIDR block with host bits zero. A bare address parses as a host block
@@ -122,12 +122,40 @@ pub struct Cidr(IpNet);
 
 impl Cidr {
     pub fn parse(text: &str) -> Result<Self, ValueError> {
-        todo!("parse")
+        if text.is_empty() {
+            return Err(ValueError::Empty);
+        }
+        if text.len() > CIDR_TEXT_MAX_LEN {
+            return Err(ValueError::TooLong {
+                len: text.len(),
+                max: CIDR_TEXT_MAX_LEN,
+            });
+        }
+        if let Some(c) = text
+            .chars()
+            .find(|c| !(c.is_ascii_hexdigit() || matches!(c, '.' | ':' | '/')))
+        {
+            return Err(ValueError::InvalidChar(c));
+        }
+        let bad = || ValueError::BadAddress(text.to_string());
+        let net = if text.contains('/') {
+            text.parse::<IpNet>().map_err(|_| bad())?
+        } else {
+            IpNet::from(text.parse::<IpAddr>().map_err(|_| bad())?)
+        };
+        let net = canonical_net(net);
+        let trunc = net.trunc();
+        if trunc != net {
+            return Err(ValueError::HostBitsSet {
+                canonical: trunc.to_string(),
+            });
+        }
+        Ok(Self(net))
     }
 
     /// The host block of one address (canonical).
     pub fn from_ip(ip: IpAddr) -> Self {
-        todo!("from_ip")
+        Self(IpNet::from(canonical_ip(ip)))
     }
 
     pub fn net(&self) -> IpNet {
@@ -153,17 +181,17 @@ impl Cidr {
     }
 
     pub fn contains_ip(&self, ip: IpAddr) -> bool {
-        todo!("contains_ip")
+        self.0.contains(&canonical_ip(ip))
     }
 
     /// `self` holds every address of `other`.
     pub fn contains(&self, other: &Cidr) -> bool {
-        todo!("contains")
+        self.0.contains(&other.0)
     }
 
     /// The blocks share at least one address (one contains the other).
     pub fn overlaps(&self, other: &Cidr) -> bool {
-        todo!("overlaps")
+        self.0.contains(&other.0) || other.0.contains(&self.0)
     }
 }
 
@@ -233,12 +261,33 @@ impl ProtectedIps {
 
     /// Both lists canonical, de-duplicated and capped at [`MAX_PROTECTED_IPS`] each.
     pub fn normalized(&self) -> Self {
-        todo!("normalized")
+        let norm = |list: &[IpAddr]| {
+            let mut out: Vec<IpAddr> = Vec::new();
+            for ip in list.iter().map(|ip| canonical_ip(*ip)) {
+                if !out.contains(&ip) && out.len() < MAX_PROTECTED_IPS {
+                    out.push(ip);
+                }
+            }
+            out
+        };
+        Self {
+            hub: norm(&self.hub),
+            operators: norm(&self.operators),
+        }
     }
 
     /// Union of both (the agent adds the hub address its own connection sees).
     pub fn merged(&self, other: &ProtectedIps) -> Self {
-        todo!("merged")
+        Self {
+            hub: self.hub.iter().chain(&other.hub).copied().collect(),
+            operators: self
+                .operators
+                .iter()
+                .chain(&other.operators)
+                .copied()
+                .collect(),
+        }
+        .normalized()
     }
 }
 
@@ -246,13 +295,47 @@ impl ProtectedIps {
 /// unspecified, multicast and broadcast addresses, [`PROTECTED_RANGES`], the
 /// hub and the operators. Compares canonical forms, so `::ffff:127.0.0.1` is loopback.
 pub fn ip_protection_reason(ip: IpAddr, protected: &ProtectedIps) -> Option<String> {
-    todo!("ip_protection_reason")
+    let ip = canonical_ip(ip);
+    if ip.is_unspecified() {
+        return Some(format!("{ip} is the unspecified address, not a host"));
+    }
+    let broadcast = matches!(ip, IpAddr::V4(v4) if v4.is_broadcast());
+    if ip.is_multicast() || broadcast {
+        return Some(format!("{ip} is not a unicast host address"));
+    }
+    for (range, label) in PROTECTED_RANGES {
+        if Cidr::parse(range).is_ok_and(|r| r.contains_ip(ip)) {
+            return Some(format!("protected address: {ip} is {label}"));
+        }
+    }
+    let p = protected.normalized();
+    if p.hub.contains(&ip) {
+        return Some(format!("protected address: {ip} is the hub's address"));
+    }
+    if p.operators.contains(&ip) {
+        return Some(format!(
+            "protected address: {ip} is an operator's address (a Crabeye UI connects from it)"
+        ));
+    }
+    None
 }
 
 /// Why a block may not be denied or un-whitelisted, or `None`: it overlaps a
 /// [`PROTECTED_RANGES`] entry or holds the hub's or an operator's address.
 pub fn cidr_protection_reason(cidr: &Cidr, protected: &ProtectedIps) -> Option<String> {
-    todo!("cidr_protection_reason")
+    for (range, label) in PROTECTED_RANGES {
+        if Cidr::parse(range).is_ok_and(|r| r.overlaps(cidr)) {
+            return Some(format!("{cidr} overlaps {label}"));
+        }
+    }
+    let p = protected.normalized();
+    if let Some(ip) = p.hub.iter().find(|ip| cidr.contains_ip(**ip)) {
+        return Some(format!("{cidr} contains the hub's address {ip}"));
+    }
+    if let Some(ip) = p.operators.iter().find(|ip| cidr.contains_ip(**ip)) {
+        return Some(format!("{cidr} contains an operator's address {ip}"));
+    }
+    None
 }
 
 /// The `Security` topic frame: one node's Fail2ban, firewall and Effective

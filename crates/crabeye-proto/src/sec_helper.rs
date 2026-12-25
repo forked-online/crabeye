@@ -240,7 +240,25 @@ impl HelperResponse {
 
 /// Decode a request, refusing oversized input, unknown fields and other versions.
 pub fn decode_request(text: &str) -> Result<HelperRequest, HelperError> {
-    todo!("decode_request")
+    let invalid = |message: String| HelperError {
+        kind: HelperErrorKind::Invalid,
+        message,
+    };
+    if text.len() > SEC_HELPER_MAX_REQUEST_BYTES {
+        return Err(invalid(format!(
+            "request of {} bytes exceeds {SEC_HELPER_MAX_REQUEST_BYTES}",
+            text.len()
+        )));
+    }
+    let req: HelperRequest =
+        serde_json::from_str(text).map_err(|e| invalid(format!("invalid request: {e}")))?;
+    if req.v != SEC_HELPER_PROTOCOL {
+        return Err(invalid(format!(
+            "unsupported helper protocol {} (this helper speaks {SEC_HELPER_PROTOCOL})",
+            req.v
+        )));
+    }
+    Ok(req)
 }
 
 #[cfg(test)]

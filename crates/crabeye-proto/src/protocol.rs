@@ -109,7 +109,16 @@ impl ActionRequest {
 }
 
 fn phase3_action_type(request: &ActionRequest) -> String {
-    todo!("phase3_action_type")
+    match request {
+        ActionRequest::UnbanIp { .. } => "Fail2ban(unban)".to_string(),
+        ActionRequest::BanIp { .. } => "Fail2ban(ban)".to_string(),
+        ActionRequest::AddWhitelist { .. } => "Fail2ban(whitelist-add)".to_string(),
+        ActionRequest::RemoveWhitelist { .. } => "Fail2ban(whitelist-remove)".to_string(),
+        ActionRequest::FirewallChange { change } => format!("Firewall({})", change.label()),
+        ActionRequest::ConfirmFirewallChange { .. } => "Firewall(confirm)".to_string(),
+        ActionRequest::RollbackFirewallChange { .. } => "Firewall(rollback)".to_string(),
+        _ => "Unknown".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

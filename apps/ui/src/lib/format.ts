@@ -1,5 +1,7 @@
 import type { ActionRequest } from "../types/generated/ActionRequest";
 import type { CgroupOwner } from "../types/generated/CgroupOwner";
+import type { FirewallChange } from "../types/generated/FirewallChange";
+import type { FirewallRuleSpec } from "../types/generated/FirewallRuleSpec";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { RiskTier } from "../types/generated/RiskTier";
 import type { UnitScope } from "../types/generated/UnitScope";
@@ -92,6 +94,39 @@ export function describeTarget(t: ActionRequest): string {
       return `container=${t.name} (${t.id.slice(0, 12)})`;
     case "DockerStackRestart":
       return `stack=${t.project}`;
+    case "UnbanIp":
+    case "BanIp":
+      return `ip=${t.ip} (jail ${t.jail})`;
+    case "AddWhitelist":
+    case "RemoveWhitelist":
+      return `whitelist=${t.cidr} (${t.scope.kind === "Global" ? "all jails" : `jail ${t.scope.jail}`})`;
+    case "FirewallChange":
+      return `firewall: ${describeFirewallChange(t.change)}`;
+    case "ConfirmFirewallChange":
+    case "RollbackFirewallChange":
+      return `firewall change=${t.change_id}`;
+  }
+}
+
+/** UFW-style wording of a rule, e.g. `allow proto tcp from any to any port 443` (mirrors the Rust `Display`). */
+export function describeRule(r: FirewallRuleSpec): string {
+  const parts: string[] = [r.action];
+  if (r.interface) parts.push(`in on ${r.interface}`);
+  if (r.proto !== "any") parts.push(`proto ${r.proto}`);
+  parts.push(r.source && !r.source.endsWith("/0") ? `from ${r.source}` : "from any");
+  if (r.port) parts.push(`to any port ${r.port.start === r.port.end ? r.port.start : `${r.port.start}:${r.port.end}`}`);
+  else parts.push("to any");
+  return parts.join(" ");
+}
+
+export function describeFirewallChange(c: FirewallChange): string {
+  switch (c.op) {
+    case "AddRule":
+      return `add '${describeRule(c.rule)}'`;
+    case "DeleteRule":
+      return `delete ${c.rule_id} '${describeRule(c.rule)}'`;
+    case "SetDefaultIncoming":
+      return `default incoming ${c.policy}`;
   }
 }
 

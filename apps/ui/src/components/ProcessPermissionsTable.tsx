@@ -2,7 +2,32 @@ import { useMemo, useState } from "react";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { RiskTier } from "../types/generated/RiskTier";
 import type { SocketVisibility } from "../types/generated/SocketVisibility";
-import { cgroupLabel, commandLine, formatRss, hasPublicListener, HIGH_PRIVILEGE_CAPS, RISK_TIERS, tierRank } from "../lib/format";
+import { cgroupLabel, commandLine, formatRss, hasPublicListener, HIGH_PRIVILEGE_CAPS, orderCaps, RISK_TIERS, tierRank } from "../lib/format";
+
+/** Chips shown before the "+N more" toggle, so full-capability root rows stay one line tall. */
+export const MAX_CAP_CHIPS = 4;
+
+function CapChips({ caps }: { caps: string[] }) {
+  const [open, setOpen] = useState(false);
+  if (caps.length === 0) return <span className="dim mono">none</span>;
+  const ordered = orderCaps(caps);
+  const hidden = ordered.length - MAX_CAP_CHIPS;
+  const shown = open || hidden <= 0 ? ordered : ordered.slice(0, MAX_CAP_CHIPS);
+  return (
+    <>
+      {shown.map((c) => (
+        <span key={c} className={`cap ${HIGH_PRIVILEGE_CAPS.has(c) ? "hi" : ""}`}>
+          {c}
+        </span>
+      ))}
+      {hidden > 0 && (
+        <button type="button" className="cap-more" aria-expanded={open} title={open ? undefined : ordered.slice(MAX_CAP_CHIPS).join(" ")} onClick={() => setOpen((o) => !o)}>
+          {open ? "Show less" : `+${hidden} more`}
+        </button>
+      )}
+    </>
+  );
+}
 
 type Filter = "All" | RiskTier | "Public";
 const FILTERS: Filter[] = ["All", ...RISK_TIERS, "Public"];
@@ -135,15 +160,7 @@ export function ProcessPermissionsTable({ processes, visibility, onStop }: Props
                   </td>
                   <td>
                     <div className="cap-list">
-                      {p.cap_eff.length ? (
-                        p.cap_eff.map((c) => (
-                          <span key={c} className={`cap ${HIGH_PRIVILEGE_CAPS.has(c) ? "hi" : ""}`}>
-                            {c}
-                          </span>
-                        ))
-                      ) : (
-                        <span className="dim mono">none</span>
-                      )}
+                      <CapChips caps={p.cap_eff} />
                     </div>
                     <div className={`sbx ${sandboxOn ? "" : "off"}`}>{`Seccomp: ${p.seccomp} · NNP: ${p.no_new_privs ? "on" : "off"}`}</div>
                   </td>

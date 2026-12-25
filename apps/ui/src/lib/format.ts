@@ -16,6 +16,14 @@ export const HIGH_PRIVILEGE_CAPS = new Set([
   "CAP_BPF",
 ]);
 
+const HIGH_PRIVILEGE_ORDER = [...HIGH_PRIVILEGE_CAPS];
+
+/** High-privilege caps first (in HIGH_PRIVILEGE_CAPS order), then the rest in their original (bit) order. */
+export function orderCaps(caps: string[]): string[] {
+  const hi = HIGH_PRIVILEGE_ORDER.filter((c) => caps.includes(c));
+  return [...hi, ...caps.filter((c) => !HIGH_PRIVILEGE_CAPS.has(c))];
+}
+
 export const RISK_TIERS: RiskTier[] = ["PublicRoot", "Root", "ElevatedCaps", "PublicNonRoot", "Sandboxed", "Standard"];
 
 export function tierRank(t: RiskTier): number {

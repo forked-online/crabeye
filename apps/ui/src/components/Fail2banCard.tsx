@@ -74,7 +74,12 @@ export function Fail2banCard({ f2b, receivedAt, disabledReason, onAction }: Prop
     if (b.permanent) return <span className="badge st-denied">PERMANENT</span>;
     if (b.remaining_secs === null) return <span className="dim">unknown</span>;
     const left = b.remaining_secs * 1000 - Math.max(0, now - receivedAt);
-    if (left <= 0) return <span className="dim">overdue (Fail2ban lifts it shortly)</span>;
+    if (left <= 0)
+      return (
+        <span className="dim" title="The ban time has passed; Fail2ban lifts it on its next check">
+          overdue
+        </span>
+      );
     return <span className="mono">{ttlText(left)}</span>;
   };
 
@@ -108,11 +113,9 @@ export function Fail2banCard({ f2b, receivedAt, disabledReason, onAction }: Prop
                 <thead>
                   <tr>
                     <th>Jail</th>
-                    <th>Failed (now / total)</th>
-                    <th>Banned (now / total)</th>
-                    <th>Ban time</th>
-                    <th>Find time</th>
-                    <th>Max retry</th>
+                    <th title="currently failed / total failed">Failed</th>
+                    <th title="currently banned / total banned">Banned</th>
+                    <th title="bantime · findtime · maxretry">Ban · find · retry</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -137,19 +140,13 @@ export function Fail2banCard({ f2b, receivedAt, disabledReason, onAction }: Prop
                           <td data-label="Banned" className="mono">
                             {j.currently_banned} / {j.total_banned}
                           </td>
-                          <td data-label="Ban time" className="mono">
-                            {shortDuration(j.bantime_secs)}
-                          </td>
-                          <td data-label="Find time" className="mono">
-                            {shortDuration(j.findtime_secs)}
-                          </td>
-                          <td data-label="Max retry" className="mono">
-                            {j.maxretry ?? "—"}
+                          <td data-label="Ban · find · retry" className="mono nowrap" title="bantime · findtime · maxretry">
+                            {shortDuration(j.bantime_secs)} · {shortDuration(j.findtime_secs)} · {j.maxretry ?? "—"}
                           </td>
                         </tr>
                         {open && j.banned.length > 0 && (
                           <tr className="sub-row">
-                            <td colSpan={6}>
+                            <td colSpan={4}>
                               <ul className="ban-list" aria-label={`Banned in ${j.name}`}>
                                 {j.banned.map((b) => (
                                   <li key={b.ip} className="ban-item" data-testid={`ban-${j.name}-${b.ip}`}>
@@ -163,7 +160,14 @@ export function Fail2banCard({ f2b, receivedAt, disabledReason, onAction }: Prop
                                       )}
                                     </div>
                                     <div className="ban-when">
-                                      <span className="dim">banned</span> {b.banned_at_unix_ms !== null ? `${clockTime(b.banned_at_unix_ms)} (${sinceLabel(b.banned_at_unix_ms, now)})` : "unknown"}
+                                      <span className="dim">banned</span>{" "}
+                                      {b.banned_at_unix_ms !== null ? (
+                                        <span title={new Date(b.banned_at_unix_ms).toLocaleString()}>
+                                          {clockTime(b.banned_at_unix_ms)} <span className="dim">({sinceLabel(b.banned_at_unix_ms, now)})</span>
+                                        </span>
+                                      ) : (
+                                        "unknown"
+                                      )}
                                     </div>
                                     <div className="ban-ttl">
                                       <span className="dim">left</span> {ttl(b)}

@@ -148,18 +148,18 @@ export function FirewallCard({ fw, pending, disabledReason, highlight, onAction 
                         ) : (
                           <>
                             <span className="mono rule-text">{r.raw}</span> <span className="badge t-Root">RAW ONLY</span>
-                            <div className="proc-cmd">not representable: shown as read, never edited</div>
+                            <div className="proc-cmd rule-raw">not representable: shown as read, never edited</div>
                           </>
                         )}
                         {r.family !== "Both" && <span className="badge t-Standard fam">{r.family === "V4" ? "IPv4" : "IPv6"}</span>}
-                      </td>
-                      <td data-label="Owner">
-                        {r.managed ? <span className="badge t-Sandboxed">CRABEYE</span> : <span className="badge t-Standard">FOREIGN</span>}
                         {r.protected_reason && (
                           <div className="prot-reason">
                             <span className="prot-pill">🔒 Protected</span> {r.protected_reason}
                           </div>
                         )}
+                      </td>
+                      <td data-label="Owner" className="nowrap">
+                        {r.managed ? <span className="badge t-Sandboxed">CRABEYE</span> : <span className="badge t-Standard">FOREIGN</span>}
                       </td>
                       <td className="cell-actions" data-label="Delete">
                         <span id={descId} className="sr-only">

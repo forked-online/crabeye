@@ -176,7 +176,13 @@ function view(target: ConfirmTarget, nodeName: string): View {
     case "security":
       return {
         title: target.title,
-        note: target.firewall ? (
+        note:
+          target.request.kind === "ConfirmFirewallChange" || target.request.kind === "RollbackFirewallChange" ? (
+            <>
+              Confirm keeps the change; Rollback restores the rules snapshotted before it. If neither reaches the agent in time, the agent rolls back on its own.
+              Hub records <code>audit_log(pending)</code> prior to dispatch.
+            </>
+          ) : target.firewall ? (
           <>
             This change rolls back automatically unless you confirm connectivity before the agent's window closes (60 s by default). The agent snapshots the
             rules first and enforces the SSH, tailnet and loopback guards. Hub records <code>audit_log(pending)</code> prior to dispatch.

@@ -84,6 +84,10 @@ describe("App", () => {
 
     fireEvent.click(within(screen.getByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     expect(screen.getByTestId("modal-meta")).toHaveTextContent("PID: 6819 (start_time_ticks=244910)");
+    // The reason starts empty (the old default is only a placeholder): Confirm waits for one.
+    expect(screen.getByLabelText(/Audit reason/)).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "Demo: stop disposable worker process" } });
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
     await screen.findByTestId("modal-outcome");
     expect(api.submitAction).toHaveBeenCalledWith("n-1", {
@@ -335,6 +339,7 @@ describe("App", () => {
     fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     expect(document.querySelector(".shell")).toHaveAttribute("inert");
     expect(document.querySelector("header.topbar")).toHaveAttribute("inert");
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop it" } });
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
     // A click that still reaches another row's Stop must not re-target the open modal.
     const other = PROCESSES.find((p) => p.pid !== 6819 && !p.protected)!;
@@ -408,6 +413,7 @@ describe("App", () => {
     await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
     api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
     fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop it" } });
     expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeEnabled();
     api.drop();
     expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();

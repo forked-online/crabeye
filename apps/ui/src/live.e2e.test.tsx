@@ -71,6 +71,7 @@ describe.skipIf(!HUB || !TOKEN || !TARGET)("live demo through the real UI", () =
     expect(meta).toHaveTextContent(`PID: ${pid} (start_time_ticks=`);
     expect(meta).toHaveTextContent("Cmd: sleep 300");
     capture("03-confirm-modal");
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "Demo: stop disposable worker process" } });
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
     const outcome = await screen.findByTestId("modal-outcome", {}, { timeout: 15_000 });
     expect(outcome).toHaveTextContent("SUCCEEDED");

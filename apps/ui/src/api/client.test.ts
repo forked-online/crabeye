@@ -214,4 +214,94 @@ describe("live connection (ws-ticket)", () => {
     await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 10);
     expect(((await outcome) as Error).message).toMatch(/no answer within 15 s/);
   });
+
+  describe("topic subscriptions", () => {
+    const units = { kind: "SystemdUnits" } as const;
+    const nginxLogs = { kind: "Logs", source: { kind: "Unit", unit: { scope: { kind: "System" }, name: "nginx.service" } } } as const;
+    const frames = (ws: FakeWebSocket) => ws.sent.map((f) => JSON.parse(f) as { type: string; data: unknown });
+
+    async function openLive() {
+      let n = 0;
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ticket: `ce_wst_${++n}`, expires_in_ms: 30000 }), { status: 200 })));
+      vi.stubGlobal("WebSocket", FakeWebSocket);
+      const api = createHubApi("http://hub.test", "ce_ui_x");
+      const conn = api.connect({ onMessage: () => {} });
+      await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      ws.readyState = FakeWebSocket.OPEN;
+      ws.onopen?.();
+      return { conn, ws };
+    }
+
+    it("sends Subscribe on the first holder of a topic and Unsubscribe when the last one leaves", async () => {
+      const { conn, ws } = await openLive();
+      conn.subscribeTopic("n-1", units);
+      conn.subscribeTopic("n-1", units);
+      expect(frames(ws)).toEqual([{ type: "Subscribe", data: { node_id: "n-1", topic: { kind: "SystemdUnits" } } }]);
+      conn.unsubscribeTopic("n-1", units);
+      expect(frames(ws)).toHaveLength(1);
+      conn.unsubscribeTopic("n-1", units);
+      expect(frames(ws)).toEqual([
+        { type: "Subscribe", data: { node_id: "n-1", topic: { kind: "SystemdUnits" } } },
+        { type: "Unsubscribe", data: { node_id: "n-1", topic: { kind: "SystemdUnits" } } },
+      ]);
+      // An extra release is ignored (never a negative count, never a second Unsubscribe).
+      conn.unsubscribeTopic("n-1", units);
+      expect(frames(ws)).toHaveLength(2);
+      conn.close();
+    });
+
+    it("counts per node and per topic, whatever the key order of the topic object", async () => {
+      const { conn, ws } = await openLive();
+      conn.subscribeTopic("n-1", nginxLogs);
+      conn.subscribeTopic("n-2", nginxLogs);
+      conn.subscribeTopic("n-1", { source: { unit: { name: "nginx.service", scope: { kind: "System" } }, kind: "Unit" }, kind: "Logs" });
+      expect(frames(ws).filter((f) => f.type === "Subscribe")).toHaveLength(2);
+      conn.unsubscribeTopic("n-1", nginxLogs);
+      expect(frames(ws).filter((f) => f.type === "Unsubscribe")).toHaveLength(0);
+      conn.unsubscribeTopic("n-1", nginxLogs);
+      expect(frames(ws).filter((f) => f.type === "Unsubscribe")).toEqual([{ type: "Unsubscribe", data: { node_id: "n-1", topic: nginxLogs } }]);
+      conn.close();
+    });
+
+    it("sends topics held before the socket opened once it opens", async () => {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ticket: "ce_wst_1", expires_in_ms: 30000 }), { status: 200 })));
+      vi.stubGlobal("WebSocket", FakeWebSocket);
+      const conn = createHubApi("http://hub.test", "ce_ui_x").connect({ onMessage: () => {} });
+      conn.subscribeTopic("n-1", units);
+      conn.subscribeTopic("n-1", { kind: "Docker" });
+      conn.unsubscribeTopic("n-1", { kind: "Docker" });
+      await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+      const ws = FakeWebSocket.instances[0]!;
+      expect(ws.sent).toHaveLength(0);
+      ws.readyState = FakeWebSocket.OPEN;
+      ws.onopen?.();
+      expect(frames(ws)).toEqual([{ type: "Subscribe", data: { node_id: "n-1", topic: { kind: "SystemdUnits" } } }]);
+      conn.close();
+    });
+
+    it("re-sends every held topic and node after a reconnect (the hub forgets a closed socket's topics)", async () => {
+      vi.useFakeTimers();
+      const { conn, ws } = await openLive();
+      conn.subscribe("n-1");
+      conn.subscribeTopic("n-1", units);
+      conn.subscribeTopic("n-1", nginxLogs);
+      conn.subscribeTopic("n-1", { kind: "Docker" });
+      conn.unsubscribeTopic("n-1", { kind: "Docker" });
+      ws.readyState = 3;
+      ws.onclose?.();
+      // Released while the socket is down: not re-sent.
+      conn.unsubscribeTopic("n-1", nginxLogs);
+      await vi.advanceTimersByTimeAsync(2100);
+      await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+      const ws2 = FakeWebSocket.instances[1]!;
+      ws2.readyState = FakeWebSocket.OPEN;
+      ws2.onopen?.();
+      expect(frames(ws2)).toEqual([
+        { type: "SubscribeNode", data: { node_id: "n-1" } },
+        { type: "Subscribe", data: { node_id: "n-1", topic: { kind: "SystemdUnits" } } },
+      ]);
+      conn.close();
+    });
+  });
 });

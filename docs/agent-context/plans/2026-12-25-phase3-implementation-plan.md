@@ -8,8 +8,9 @@ UI `SecurityTab*`), and Phase 2 files only gain enum arms and small hooks.
 Inputs: Epic #10 (P3-M1..M4), the Phase 3 mission spec (authoritative where they differ: it adds the
 operator-IP guard, the managed whitelist path, ROLLED_BACK, the showcase pillars and the docs list).
 
-Status: **P3-M1 contract locked** (this commit pair). M2 (helper), M3 (agent + hub), M4 (UI),
-M5 (showcase + docs) are open; the matrix in section 13 says who owns what.
+Status: **P3-M1 contract locked**; **P3-M2 helper green** (`crates/crabeye-sec-helper`, 33 tests,
+`deploy/sudoers/`, sweeper units). M3 (agent + hub), M4 (UI), M5 (showcase + docs) are open; the
+matrix in section 13 says who owns what.
 
 ---
 
@@ -677,63 +678,63 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 
 | # | case | L | expected | owner | status / where |
 |---|---|---|---|---|---|
-| E1 | ban `127.0.0.1`, `127.9.9.9`, `::1`, `::ffff:127.0.0.1` | P,S,A,H,D | denied "loopback", nothing called | M1/M2/M3/M5 | P done `security::protected_ips_cannot_be_banned` |
-| E2 | ban `100.64.0.1`, `100.127.255.254`, `::ffff:100.100.100.100`, `fd7a:115c:a1e0::1` | P,S,A,H | denied "Tailscale" | M1/M2/M3 | P done (same test) |
-| E3 | ban the hub address (also as `::ffff:` form) | P,S,A,H,D | denied "hub's address" | M1/M2/M3/M5 | P done |
+| E1 | ban `127.0.0.1`, `127.9.9.9`, `::1`, `::ffff:127.0.0.1` | P,S,A,H,D | denied "loopback", nothing called | M1/M2/M3/M5 | P done `security::protected_ips_cannot_be_banned`; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs` |
+| E2 | ban `100.64.0.1`, `100.127.255.254`, `::ffff:100.100.100.100`, `fd7a:115c:a1e0::1` | P,S,A,H | denied "Tailscale" | M1/M2/M3 | P done (same test); S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs` |
+| E3 | ban the hub address (also as `::ffff:` form) | P,S,A,H,D | denied "hub's address" | M1/M2/M3/M5 | P done; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs` |
 | E4 | ban the operator address (request peer; another open UI socket's peer) | P,H,A | denied "operator's address" | M1/M3 | P done; H open (ConnectInfo + ui peers) |
 | E5 | ban `0.0.0.0`, `::`, `224.0.0.1`, `255.255.255.255`, `ff02::1` | P | denied "not a host/unicast" | M1 | done |
 | E6 | ban `100.128.0.1`, `100.63.255.255` (just outside CGNAT) | P | allowed | M1 | done |
 | E7 | ban with `ip` = `203.0.113.7/32`, `evil.example`, `fe80::1%eth0`, `1.2.3.4; id` | P,H | does not decode → 422, no audit row | M1/M3 | P done `phase3_wire::hostile_security_requests_do_not_decode`, `sec_helper::decode_refuses_bad_requests` |
 | E8 | jail `sshd;id`, `-c`, `--all`, `.`, `..`, `[DEFAULT`, `jäil`, 65 chars | P | `ValueError` | M1 | done `fail2ban::jail_names_follow_the_spec_regex` |
-| E9 | jail valid but not in `fail2ban-client status` | S | failed "unknown jail", no `set` call | M2 | open |
+| E9 | jail valid but not in `fail2ban-client status` | S | failed "unknown jail", no `set` call | M2 | S done `fail2ban::ban_and_unban_use_canonical_addresses_and_known_jails`, `whitelist::broad_or_protecting_entries_are_refused_without_calls` |
 | E10 | CIDR with host bits (`10.1.2.3/24`) | P,U | `HostBitsSet` with canonical hint; UI shows the hint | M1/M4 | P done |
 | E11 | CIDR `::ffff:10.0.0.0/104` → `10.0.0.0/8`; mapped host → v4 | P | folded | M1 | done |
 | E12 | CIDR zone id, whitespace, `,`, `-`, `$(`, > 64 chars, `/33`, `/129` | P | rejected | M1 | done |
-| E13 | whitelist `0.0.0.0/0`, `::/0`, `10.0.0.0/7`, `2001:db8::/31` | P,S,H | denied "too broad" | M1/M2/M3 | P done |
-| E14 | remove whitelist entry covering tailnet / loopback / hub / operator | P,S,H | denied "lock out" | M1/M2/M3 | P done |
-| E15 | whitelist file absent → created with header; present with header → rewritten; present without header → refused untouched; target is a symlink → refused | S | as stated | M2 | open |
-| E16 | whitelist atomic write: temp in same dir, fsync, rename, dir fsync; crash between (simulate by failing rename) leaves the old file intact | S | old content intact | M2 | open |
-| E17 | whitelist live apply fails for one jail | S | file saved; failed "saved; live apply failed for jail X" | M2 | open |
-| E18 | Fail2ban 0.9 (no `known/`) whitelist | S | unavailable "cannot extend ignoreip" | M2 | open |
-| E19 | `%(known/ignoreip)s` keeps the user's `jail.local` ignoreip | S | rendered file pinned by test | M2 | open |
-| E20 | db schema 0.9 / 0.10 / 0.11+ (fixtures) | S | times from bans / bans+bantime / bips; source reported | M2 | open |
-| E21 | db missing, unreadable (EACCES), WAL without `-shm`, unknown schema | S | jails listed, `ban_times: Unavailable` | M2 | open |
-| E22 | db opened `mode=ro` + `query_only`: any write attempt fails; never `immutable` | S | pinned by test (attempted INSERT errors) | M2 | open |
-| E23 | `bantime = -1` | S,U | permanent, no TTL; UI badge | M2/M4 | open |
-| E24 | ban expired in db but still in status (overdue) | S | remaining 0 | M2 | open |
-| E25 | > 1000 bans in a jail; > 64 jails | S | truncated counts | M2 | open |
-| E26 | banned list holds a non-IP token | S | skipped, counted in detail | M2 | open |
-| E27 | protected address currently banned | S,U | `protected_reason` set, Unban allowed, UI warning | M2/M4 | open |
-| E28 | `fail2ban-client` missing / server down / socket EACCES | S,A | Unavailable / Unavailable / Restricted | M2/M3 | open |
-| E29 | deny rule on any SSH port (detected 22 and 2222), port range covering 22, every port, proto any | P,S,H,D | denied "would deny SSH" | M1/M2/M3/M5 | P done `firewall::deny_rules_never_touch_ssh_tailnet_or_loopback` |
+| E13 | whitelist `0.0.0.0/0`, `::/0`, `10.0.0.0/7`, `2001:db8::/31` | P,S,H | denied "too broad" | M1/M2/M3 | P done; S done `whitelist::broad_or_protecting_entries_are_refused_without_calls` |
+| E14 | remove whitelist entry covering tailnet / loopback / hub / operator | P,S,H | denied "lock out" | M1/M2/M3 | P done; S done (same test) |
+| E15 | whitelist file absent → created with header; present with header → rewritten; present without header → refused untouched; target is a symlink → refused | S | as stated | M2 | S done `whitelist::add_writes_the_managed_file_and_applies_live`, `whitelist::foreign_files_and_symlinks_are_left_alone` |
+| E16 | whitelist atomic write: temp in same dir, fsync, rename, dir fsync; crash between (simulate by failing rename) leaves the old file intact | S | old content intact | M2 | S done `units::a_failed_rename_leaves_the_old_file_intact` |
+| E17 | whitelist live apply fails for one jail | S | file saved; failed "saved; live apply failed for jail X" | M2 | S done `whitelist::a_failed_live_apply_keeps_the_saved_file` |
+| E18 | Fail2ban 0.9 (no `known/`) whitelist | S | unavailable "cannot extend ignoreip" | M2 | S done `whitelist::fail2ban_0_9_cannot_extend_ignoreip` |
+| E19 | `%(known/ignoreip)s` keeps the user's `jail.local` ignoreip | S | rendered file pinned by test | M2 | S done `whitelist::add_writes_the_managed_file_and_applies_live` (exact file pinned) |
+| E20 | db schema 0.9 / 0.10 / 0.11+ (fixtures) | S | times from bans / bans+bantime / bips; source reported | M2 | S done `fail2ban::bips_schema_gives_times_ttl_permanent_and_overdue`, `fail2ban::bans_schemas_of_older_fail2ban` |
+| E21 | db missing, unreadable (EACCES), WAL without `-shm`, unknown schema | S | jails listed, `ban_times: Unavailable` | M2 | S done `fail2ban::unreadable_or_unknown_databases_still_list_jails` (WAL without `-shm`: SQLite may still read it through the `-wal`; either way the jails list) |
+| E22 | db opened `mode=ro` + `query_only`: any write attempt fails; never `immutable` | S | pinned by test (attempted INSERT errors) | M2 | S done `units::the_fail2ban_database_is_opened_read_only` (`SQLITE_OPEN_READ_ONLY` = `mode=ro`, `query_only`) |
+| E23 | `bantime = -1` | S,U | permanent, no TTL; UI badge | M2/M4 | S done `fail2ban::bips_schema_gives_times_ttl_permanent_and_overdue`; U open (M4) |
+| E24 | ban expired in db but still in status (overdue) | S | remaining 0 | M2 | S done (same test) |
+| E25 | > 1000 bans in a jail; > 64 jails | S | truncated counts | M2 | S done `fail2ban::bans_are_capped_and_non_ip_tokens_skipped` |
+| E26 | banned list holds a non-IP token | S | skipped, counted in detail | M2 | S done (same test) |
+| E27 | protected address currently banned | S,U | `protected_reason` set, Unban allowed, UI warning | M2/M4 | S done `fail2ban::a_banned_protected_address_is_flagged`; U open (M4) |
+| E28 | `fail2ban-client` missing / server down / socket EACCES | S,A | Unavailable / Unavailable / Restricted | M2/M3 | S done `fail2ban::missing_down_and_forbidden_fail2ban_degrade` |
+| E29 | deny rule on any SSH port (detected 22 and 2222), port range covering 22, every port, proto any | P,S,H,D | denied "would deny SSH" | M1/M2/M3/M5 | P done `firewall::deny_rules_never_touch_ssh_tailnet_or_loopback`; S done `firewall::lockout_changes_are_refused_before_any_change` |
 | E30 | deny `udp 22` | P | allowed (SSH is TCP) | M1 | done `ordinary_rules_are_allowed` |
-| E31 | deny on `tailscale0` / `lo` | P,S | denied | M1/M2 | P done |
+| E31 | deny on `tailscale0` / `lo` | P,S | denied | M1/M2 | P done; S done `firewall::lockout_changes_are_refused_before_any_change` |
 | E32 | deny from `100.64.0.0/10`, `100.0.0.0/8`, a tailnet host, `127.0.0.0/8`, `::1`, `fd7a:115c:a1e0::/48`, `::ffff:100.64.0.0/106` | P | denied | M1 | done |
 | E33 | deny from a block containing the operator / hub | P | denied | M1 | done |
 | E34 | deny from anywhere (`None`, `0.0.0.0/0`) on 8080 | P | allowed | M1 | done |
 | E35 | allow / limit rules (incl. on SSH, tailnet) | P | allowed | M1 | done |
-| E36 | second change while one is pending | P,S,A | denied "awaiting confirmation" | M1/M2/M3 | P done `only_one_change_may_be_pending` |
-| E37 | delete foreign rule / protected (preamble) rule / unknown id / spec changed since shown | P,S | denied with reason | M1/M2 | P done `deletes_are_limited_...` |
+| E36 | second change while one is pending | P,S,A | denied "awaiting confirmation" | M1/M2/M3 | P done `only_one_change_may_be_pending`; S done `firewall::add_allow_then_confirm_keeps_the_change` |
+| E37 | delete foreign rule / protected (preamble) rule / unknown id / spec changed since shown | P,S | denied with reason | M1/M2 | P done; S done `firewall::lockout_changes_are_refused_before_any_change`, `firewall::nftables_backend_writes_only_its_own_table` |
 | E38 | delete managed SSH allow / tailscale0 allow / tailnet-source allow | P | denied "SSH or tailnet access" | M1 | done |
 | E39 | delete managed deny or ordinary allow | P | allowed | M1 | done |
 | E40 | default deny without SSH allow; with 22 but not 2222; SSH allow only from one block; no tailscale0 allow; all present | P | denied ×4, allowed | M1 | done `default_deny_needs_ssh_and_tailscale_allows_first` |
 | E41 | empty `ssh_ports` | P | treated as `[22]` | M1 | done |
 | E42 | port 0, start > end, range with proto any, interface with `;`/space/`+`/16 chars, change id with `/`, `'`, space | P | rejected at decode | M1 | done |
-| E43 | UFW argv for add (append), deny (prepend), delete, default, comment `crabeye:<id>` as one element | S | exact argv vectors | M2 | open |
-| E44 | UFW inactive + nft present → Nftables; neither → None + warning; UFW present but not root → Restricted | S | as stated | M2 | open |
-| E45 | `ufw show added` parsing: app profile (`OpenSSH`), multiport, `(v6)` duplicates, comments, interface rules, ranges | S | parsed or `spec: None` + `unparsed_rules` | M2 | open |
-| E46 | nft: never touches other tables; managed table rendered with preamble; `nft -c` before `nft -f`; table absent → restore deletes it | S | exact files and argv | M2 | open |
-| E47 | snapshot written and fsynced before the first change | S | record present if the apply step is made to fail | M2 | open |
-| E48 | apply fails (tool exits 1) → snapshot restored, `apply_failed`, record gone | S,A,H | audit failed "previous rules restored" | M2/M3 | open |
-| E49 | apply verify fails (rule not visible after) → restored | S | `apply_failed` | M2 | open |
-| E50 | restore fails → `rollback_failed`, record kept, sweeper retries | S,A | audit failed "manual check needed" | M2/M3 | open |
-| E51 | confirm in time → change kept, change row succeeded, confirm row succeeded | S,A,H,D | as stated | M2/M3/M5 | open |
+| E43 | UFW argv for add (append), deny (prepend), delete, default, comment `crabeye:<id>` as one element | S | exact argv vectors | M2 | S done `firewall::add_allow_then_confirm_keeps_the_change`, `deny_is_prepended_and_rollback_restores_files_byte_for_byte`, `delete_and_default_use_the_strict_argv` |
+| E44 | UFW inactive + nft present → Nftables; neither → None + warning; UFW present but not root → Restricted | S | as stated | M2 | S done `firewall::backend_detection_and_degraded_states` |
+| E45 | `ufw show added` parsing: app profile (`OpenSSH`), multiport, `(v6)` duplicates, comments, interface rules, ranges | S | parsed or `spec: None` + `unparsed_rules` | M2 | S done `firewall::ufw_status_parses_rules_ids_managed_and_protected` |
+| E46 | nft: never touches other tables; managed table rendered with preamble; `nft -c` before `nft -f`; table absent → restore deletes it | S | exact files and argv | M2 | S done `firewall::nftables_backend_writes_only_its_own_table` |
+| E47 | snapshot written and fsynced before the first change | S | record present if the apply step is made to fail | M2 | S done `firewall::a_failed_restore_keeps_the_record_for_the_sweeper` (record + snapshot present after a failed apply) |
+| E48 | apply fails (tool exits 1) → snapshot restored, `apply_failed`, record gone | S,A,H | audit failed "previous rules restored" | M2/M3 | S done `firewall::a_failed_apply_is_restored_and_reported` |
+| E49 | apply verify fails (rule not visible after) → restored | S | `apply_failed` | M2 | S done (same test, "not visible") |
+| E50 | restore fails → `rollback_failed`, record kept, sweeper retries | S,A | audit failed "manual check needed" | M2/M3 | S done `firewall::a_failed_restore_keeps_the_record_for_the_sweeper` (sweeper restores after the 5 s grace) |
+| E51 | confirm in time → change kept, change row succeeded, confirm row succeeded | S,A,H,D | as stated | M2/M3/M5 | S done `firewall::add_allow_then_confirm_keeps_the_change` |
 | E52 | no confirm → rollback at deadline (mock timer) → change row `rolled_back` | A,H,D | ROLLED_BACK, files byte-identical | M3/M5 | open |
 | E53 | "Rollback now" → change row `rolled_back` (`rolled_back_by_operator`), rollback row succeeded | A,H,U | as stated | M3/M4 | open |
 | E54 | hub connection drops while pending | A | immediate rollback `rolled_back_hub_lost`, resolution delivered after reconnect | M3 | open |
 | E55 | agent restarts with an expired record / with time left | A | rollback `agent_restart` / resume with capped remaining | M3 | open |
 | E56 | helper killed mid-apply (record exists, no Applied) | A,S | next PendingList → rollback | M3/M2 | open |
-| E57 | confirm after deadline / after rollback / unknown id | S,A | `expired` / "too late" / `not_found` → confirm row failed | M2/M3 | open |
+| E57 | confirm after deadline / after rollback / unknown id | S,A | `expired` / "too late" / `not_found` → confirm row failed | M2/M3 | S done `firewall::confirm_after_the_deadline_expires_and_unknown_ids_are_not_found`, `deny_is_prepended_and_rollback_restores_files_byte_for_byte` |
 | E58 | confirm and timer fire together | A | exactly one transition; one resolution | M3 | open |
 | E59 | resolution re-sent until `FirewallResolvedAck`; duplicate resolution after final row | A,H | finalized once; ack sent both times | M3 | open |
 | E60 | agent disconnects while a change is pending | H | change row stays pending (not failed "agent disconnected") | M3 | open |
@@ -742,10 +743,10 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E63 | security action to a protocol-2 agent | H | failed "agent too old", nothing dispatched | M1 | done in hub gating (`request.min_protocol()`); H test open M3 |
 | E64 | `SetStream Security` to a protocol-2 agent (also on reconnect) | H | never sent | M1 | wired (`topic.min_protocol()`); H test open M3 |
 | E65 | helper missing / sudo refuses (no JSON, exit 1) / helper not root / timeout / garbage | A | Unavailable / Restricted / Restricted / Restricted / Restricted | M3 | open |
-| E66 | test config honoured unprivileged; refused as root (simulate euid via injectable check) ; root path `/`, relative, `..`, symlink, other owner; tool not executable | S | invalid with reason | M2 | open |
-| E67 | helper request > 64 KiB, unknown field, `v: 2`, unknown op | P,S | invalid | M1/M2 | P done `sec_helper::decode_refuses_bad_requests` |
-| E68 | sudoers file drift (path, `""`, no wildcard) | S | test fails on drift | M2 | open |
-| E69 | helper env: `env_clear`, fixed PATH, `LC_ALL=C`; never `PATH` lookup | S | pinned (fake tool records env) | M2 | open |
+| E66 | test config honoured unprivileged; refused as root (simulate euid via injectable check) ; root path `/`, relative, `..`, symlink, other owner; tool not executable | S | invalid with reason | M2 | S done `wire::test_config_paths_are_validated`, `units::test_overrides_are_refused_when_running_as_root` |
+| E67 | helper request > 64 KiB, unknown field, `v: 2`, unknown op | P,S | invalid | M1/M2 | P done; S done `wire::hostile_requests_are_invalid` |
+| E68 | sudoers file drift (path, `""`, no wildcard) | S | test fails on drift | M2 | S done `sudoers::sudoers_allows_exactly_the_helper_with_no_arguments` |
+| E69 | helper env: `env_clear`, fixed PATH, `LC_ALL=C`; never `PATH` lookup | S | pinned (fake tool records env) | M2 | S done `wire::tools_run_with_a_cleared_environment_and_fixed_path` |
 | E70 | Exposure: loopback / tailnet / private / unknown fw / no fw / default deny / allow anywhere / deny first / first-match order / tailnet-only allow / tailscale0 allow / private+tailnet / public partial / allow then deny / range / udp vs tcp / v6-only rule on v4 bind / `::` dual stack / `lo` rule ignored / unparsed rules / unparsable bind | P | per table | M1 | done `exposure::exposure_table` (36 rows) |
 | E71 | Exposure: Docker on `127.0.0.1` / tailnet / wildcard with UFW (blocked → "would not", allowed → "anyway") / unknown fw / no fw / nftables backend | P | LOCALHOST / TAILNET / DOCKER_BYPASSES_UFW ×2 / INTERNET (uncertain) / INTERNET / DOCKER_BYPASSES_UFW | M1 | done (same table) |
 | E72 | Exposure: two chains, drop in one wins; rule ids | P | least exposed chain decides | M1 | done `a_drop_in_any_chain_wins`, `rule_ids_name_the_deciding_rules` |

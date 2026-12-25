@@ -1,0 +1,13 @@
+# Optional, recommended, never installed by Crabeye (see deploy/sudoers/README.md).
+#   install -m 0644 crabeye-sec-sweep.service crabeye-sec-sweep.timer /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now crabeye-sec-sweep.timer
+[Unit]
+Description=Run the Crabeye security helper sweeper every 15 s
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=15s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

@@ -206,6 +206,12 @@ is `Block` only when its source is a path.
 7. Caps: `MAX_POOLS` (rest dropped, `pools_truncated`), `MAX_MOUNTS_PER_POOL` (`mounts_truncated`).
    Pools are sorted by `mount_point`.
 
+As built (P4-M2): when a Btrfs mount's `root` neither equals nor lies under its `subvol=` path, the
+super option is taken as the subvolume (it is authoritative). Pool mount points list the root and
+subvolume mounts only; bind mounts are in `bind_mounts`. A pool whose mounts are all bind mounts
+takes its first bind mount as `mount_point`. When mountinfo cannot be read the snapshot is
+Unavailable with no pools, but the disk list is still filled.
+
 ### 3.5 Device chain (`/sys`)
 
 - Source device name: for a `/dev/...` source, `read_link` (e.g. `/dev/mapper/root` → `../dm-0`) or
@@ -538,39 +544,39 @@ needs only the contract; the UI needs the hub frames; M5 needs all.
 
 | # | case | L | expected | owner | status / where |
 |---|---|---|---|---|---|
-| E1 | mount point with a space/tab/newline/backslash (`\040`, `\011`, `\012`, `\134`) | A,D | decoded for display, raw bytes for statvfs | M2/M5 | |
-| E2 | invalid escape (`\09x`, trailing `\`) | A | kept literally, no panic | M2 | |
-| E3 | mountinfo line without ` - ` or with < 10 fields | A | skipped, others parsed | M2 | |
-| E4 | optional fields (`shared:1 master:2 propagate_from:3 unbindable`) | A | parsed past them | M2 | |
-| E5 | pseudo types (proc, sysfs, tmpfs, devtmpfs, cgroup/cgroup2, overlay, squashfs, autofs, fuse.portal, nsfs, ...) | P,A,D | hidden, counted in `hidden_mounts` | M1/M2/M5 | P done `storage::fs_classification_table` |
-| E6 | `fuseblk` (ntfs-3g) | P,A | Block with usage | M1/M2 | P done (same test) |
-| E7 | `fuse.sshfs` / `nfs4` / `cifs` mounts | P,A | listed, never statvfs'd, usage "not read" | M1/M2 | P done (classification) |
+| E1 | mount point with a space/tab/newline/backslash (`\040`, `\011`, `\012`, `\134`) | A,D | decoded for display, raw bytes for statvfs | M2/M5 | A done `storage::mountinfo_escapes_decode_for_display_and_keep_raw_bytes`, `statvfs_gets_the_raw_mount_point_bytes` |
+| E2 | invalid escape (`\09x`, trailing `\`) | A | kept literally, no panic | M2 | A done `storage::invalid_escapes_are_kept_literally` |
+| E3 | mountinfo line without ` - ` or with < 10 fields | A | skipped, others parsed | M2 | A done `storage::malformed_mountinfo_lines_are_skipped` |
+| E4 | optional fields (`shared:1 master:2 propagate_from:3 unbindable`) | A | parsed past them | M2 | A done `storage::optional_fields_are_skipped_until_the_separator` |
+| E5 | pseudo types (proc, sysfs, tmpfs, devtmpfs, cgroup/cgroup2, overlay, squashfs, autofs, fuse.portal, nsfs, ...) | P,A,D | hidden, counted in `hidden_mounts` | M1/M2/M5 | P done `storage::fs_classification_table`; A done `storage::omarchy_btrfs_on_luks_is_one_pool_with_nested_subvolumes` (7 hidden), `the_real_host_gives_a_graceful_snapshot` |
+| E6 | `fuseblk` (ntfs-3g) | P,A | Block with usage | M1/M2 | P done (same test); A done `storage::fuseblk_is_block_and_network_or_fuse_mounts_are_never_statvfsd` |
+| E7 | `fuse.sshfs` / `nfs4` / `cifs` mounts | P,A | listed, never statvfs'd, usage "not read" | M1/M2 | P done (classification); A done (same test: never statvfs'd, "not read: ...") |
 | E8 | unknown fstype with source `none` / `/dev/x` | P | Pseudo / Block | M1 | P done |
-| E9 | Btrfs on LUKS with 4 subvolume mounts (Omarchy) | A,D,U | ONE pool, 4 subvolumes nested, total counted once | M2/M5/M4 | |
-| E10 | Btrfs bind mount of a directory inside `/@home` | A,D | BindMount with `subvolume: /@home`, not a subvolume | M2/M5 | |
-| E11 | Btrfs without `subvol=` (old kernel / top-level mount) | A | root used as subvolume path | M2 | |
-| E12 | same subvolume mounted twice | A | one Subvolume, two mount points | M2 | |
-| E13 | ext4 bind mount (`root` != `/`) | A | BindMount on the ext4 pool | M2 | |
-| E14 | same ext4 mounted twice at two paths | A | one pool, two mount points | M2 | |
-| E15 | multi-device Btrfs (two members) | A | one pool, two chains, two disks | M2 | |
-| E16 | LVM on LUKS on a partition | A | chain disk → part → crypt → lvm | M2 | |
-| E17 | md RAID1 under ext4 | A | chain with Raid and both members | M2 | |
+| E9 | Btrfs on LUKS with 4 subvolume mounts (Omarchy) | A,D,U | ONE pool, 4 subvolumes nested, total counted once | M2/M5/M4 | A done `storage::omarchy_btrfs_on_luks_is_one_pool_with_nested_subvolumes` |
+| E10 | Btrfs bind mount of a directory inside `/@home` | A,D | BindMount with `subvolume: /@home`, not a subvolume | M2/M5 | A done (same test, `/srv/my data` of `/@home/me/data`) |
+| E11 | Btrfs without `subvol=` (old kernel / top-level mount) | A | root used as subvolume path | M2 | A done `storage::btrfs_without_subvol_uses_the_root_and_the_same_subvolume_twice_merges` |
+| E12 | same subvolume mounted twice | A | one Subvolume, two mount points | M2 | A done (same test) |
+| E13 | ext4 bind mount (`root` != `/`) | A | BindMount on the ext4 pool | M2 | A done `storage::ext4_bind_mount_and_double_mount_stay_one_pool` |
+| E14 | same ext4 mounted twice at two paths | A | one pool, two mount points | M2 | A done (same test) |
+| E15 | multi-device Btrfs (two members) | A | one pool, two chains, two disks | M2 | A done `storage::multi_device_btrfs_has_one_chain_per_member` |
+| E16 | LVM on LUKS on a partition | A | chain disk → part → crypt → lvm | M2 | A done `storage::lvm_on_luks_on_a_partition_and_md_raid1` |
+| E17 | md RAID1 under ext4 | A | chain with Raid and both members | M2 | A done (same test) |
 | E18 | dm uuid kinds (LUKS1/2, plain, BITLK, LVM, mpath, empty) | P | kind + label | M1 | P done `storage::device_mapper_kinds` |
-| E19 | `/sys` symlink loop / chain deeper than 8 | A | cut, no hang | M2 | |
-| E20 | `/sys` or `/dev/mapper` link pointing outside the root (test root) | A | treated as unreadable | M2 | |
-| E21 | source not a block device (`zfs` dataset, `/dev/root`) | A | pool listed, chains empty | M2 | |
-| E22 | statvfs EACCES on one mount | A | that pool usage "permission denied", state Restricted, others fine | M2 | |
-| E23 | statvfs that never returns (dead USB) | A | pool usage Unknown after 2 s, one call in flight, snapshot still sent | M2 | |
+| E19 | `/sys` symlink loop / chain deeper than 8 | A | cut, no hang | M2 | A done `storage::sysfs_loops_and_deep_chains_are_cut` |
+| E20 | `/sys` or `/dev/mapper` link pointing outside the root (test root) | A | treated as unreadable | M2 | A done `storage::links_leaving_the_root_are_unreadable` |
+| E21 | source not a block device (`zfs` dataset, `/dev/root`) | A | pool listed, chains empty | M2 | A done `storage::non_block_sources_are_listed_without_a_chain` |
+| E22 | statvfs EACCES on one mount | A | that pool usage "permission denied", state Restricted, others fine | M2 | A done `storage::eacces_on_one_mount_is_restricted_and_the_others_read` |
+| E23 | statvfs that never returns (dead USB) | A | pool usage Unknown after 2 s, one call in flight, snapshot still sent | M2 | A done `storage::a_hung_statvfs_times_out_and_is_never_doubled` |
 | E24 | df's used % with root-reserved blocks; empty/overflowing/lying statvfs | P | df formula, saturating, 0..100 | M1 | P done `byte_usage_matches_df`, `byte_usage_is_zero_and_overflow_safe` |
-| E25 | Btrfs inodes | P,A,U,D | N/A with the reason text | M1/M2/M4/M5 | P done `inode_usage_rules` |
+| E25 | Btrfs inodes | P,A,U,D | N/A with the reason text | M1/M2/M4/M5 | P done `inode_usage_rules`; A done (omarchy test) |
 | E26 | vfat (`f_files = 0`) / ext4 inode % / `f_ffree > f_files` | P | N/A / Known / saturates | M1 | P done (same test) |
-| E27 | > 256 pools / > 256 mounts in a pool (container hosts) | A | truncated flags set | M2 | |
-| E28 | diskstats two-sample rates (MB/s, IOPS, util %) | P,A | exact values | M1/M2 | P done `diskstats_deltas_over_two_seconds` |
+| E27 | > 256 pools / > 256 mounts in a pool (container hosts) | A | truncated flags set | M2 | A done `storage::pools_and_mounts_per_pool_are_capped` |
+| E28 | diskstats two-sample rates (MB/s, IOPS, util %) | P,A | exact values | M1/M2 | P done `diskstats_deltas_over_two_seconds`; A done `storage::diskstats_rates_are_exact_and_whole_disks_only` |
 | E29 | zero interval / counter backwards / 32-bit wrap / io_ticks > wall / huge deltas | P | None or clamped, never NaN/negative | M1 | P done `diskstats_zero_and_wrap_safety` |
-| E30 | loop*, ram*, zram*, sr*, fd*, dm-*, md*, partitions in diskstats | P,A,D | no I/O row | M1/M2/M5 | P done `transports_and_io_disks` |
-| E31 | device hot-plugged / removed between samples | A | no row that interval | M2 | |
-| E32 | diskstats with 14 / 18 / 20 fields; garbage line | A | parsed / skipped | M2 | |
-| E33 | sectors are 512 B on a 4Kn disk | P,A | 512 used, `logical_block_size` display only | M1/M2 | P done `sector_size_is_fixed` |
+| E30 | loop*, ram*, zram*, sr*, fd*, dm-*, md*, partitions in diskstats | P,A,D | no I/O row | M1/M2/M5 | P done `transports_and_io_disks`; A done (same test, `io_disks_come_from_sys_block_and_sectors_stay_512_bytes`) |
+| E31 | device hot-plugged / removed between samples | A | no row that interval | M2 | A done `storage::hotplugged_or_backwards_devices_skip_one_interval` |
+| E32 | diskstats with 14 / 18 / 20 fields; garbage line | A | parsed / skipped | M2 | A done `storage::diskstats_with_14_18_or_20_fields_and_garbage_lines` |
+| E33 | sectors are 512 B on a 4Kn disk | P,A | 512 used, `logical_block_size` display only | M1/M2 | P done `sector_size_is_fixed`; A done `storage::io_disks_come_from_sys_block_and_sectors_stay_512_bytes` |
 | E34 | SmartDevice hostile values (`;`, spaces, `..`, `/dev/mapper/x`, `xvda`, `-a`, NUL, non-ASCII, too long) | P,S | refused at decode | M1/M3 | P done `smart::device_paths_are_validated`, `sec_helper::smart_read_is_a_typed_request` |
 | E35 | SmartRead of a partition (`/dev/sda1`) or NVMe controller (`/dev/nvme0`) | S,A | refused "not a whole disk", smartctl never run | M3 | |
 | E36 | exact smartctl argv and cleared env | P,S | `--json=c -n standby -a <dev>` | M1/M3 | P done `the_argv_is_exactly_the_contract` |
@@ -613,9 +619,9 @@ needs only the contract; the UI needs the hub frames; M5 needs all.
 | E73 | late UI subscriber | H | cached StorageSnapshot + latest DiskIo replayed | M4 | |
 | E74 | wire shapes / round trips of every new frame, Phase 3 shapes unchanged | P | as section 2.5 | M1 | P done `phase4_wire::*` |
 | E75 | capabilities: old rows without `smart`, phase4 builder | P | `smart` absent = Unavailable, shape kept | M1 | P done `capabilities::*phase4*`, `missing_smart_reads_unavailable_and_old_rows_keep_their_shape` |
-| E76 | test_root: relative, `..`, `/`, not owned, missing marker, whitespace | A | config refused with the key named | M2 | |
-| E77 | statvfs.json missing / oversized / unknown mount | A | usage Unknown, no crash | M2 | |
-| E78 | real host (this sandbox: ext4 on /dev/vda in a container, overlay root) | A,D | snapshot sent, graceful states, no panic | M2/M5 | |
+| E76 | test_root: relative, `..`, `/`, not owned, missing marker, whitespace | A | config refused with the key named | M2 | A done `storage::test_root_is_validated` |
+| E77 | statvfs.json missing / oversized / unknown mount | A | usage Unknown, no crash | M2 | A done `storage::statvfs_json_missing_oversized_or_unknown_mount_is_unknown_usage` |
+| E78 | real host (this sandbox: ext4 on /dev/vda in a container, overlay root) | A,D | snapshot sent, graceful states, no panic | M2/M5 | A done `storage::the_real_host_gives_a_graceful_snapshot` |
 | E79 | Storage tab at 1500x950 and 390x844 | U | no page overflow | M4 | |
 | E80 | prune modal shows will / will-not lists, reason required, targets selectable | U | as section 9.1 | M4 | |
 | E81 | Check now disabled with the time left; explains cache and standby | U | as 9.1 | M4 | |

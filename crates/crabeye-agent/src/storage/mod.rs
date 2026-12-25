@@ -16,18 +16,53 @@ pub mod sysfs;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::sync::Notify;
+use tokio::time::MissedTickBehavior;
 
 use crabeye_proto::{
-    AgentMessage, DiskCounters, ModuleState, StorageSnapshot, DISK_IO_INTERVAL_MS,
-    STORAGE_SNAPSHOT_INTERVAL_MS,
+    byte_usage, inode_usage, AgentMessage, DiskCounters, DiskInfo, FsClass, InodeUsage,
+    ModuleState, StorageSnapshot, DISK_IO_INTERVAL_MS, STORAGE_SNAPSHOT_INTERVAL_MS,
 };
 
+use crate::actions::now_unix_ms;
+use diskstats::{parse_diskstats, DiskIoTracker};
 use fs::StorageFs;
-use statvfs::{HostStatvfs, JsonStatvfs, StatvfsProvider};
+use pools::{build_pools, PoolDraft, PoolSet};
+use statvfs::{HostStatvfs, JsonStatvfs, StatvfsError, StatvfsProvider};
+
+/// Usage detail of a pool whose statvfs is still outstanding.
+pub const STATVFS_TIMEOUT_DETAIL: &str = "statvfs did not return within 2 s";
+/// Snapshot detail when some statvfs calls were refused.
+pub const STATVFS_DENIED_DETAIL: &str = "statvfs was refused (permission denied) for some mounts";
+/// Snapshot detail when `/sys/block` cannot be read.
+pub const NO_SYS_BLOCK_DETAIL: &str = "cannot read /sys/block: disks, device chains and disk I/O are unknown";
+
+/// What one blocking collection pass read.
+struct Collected {
+    /// `Err` when mountinfo cannot be read (the disks are still listed).
+    set: Result<PoolSet, String>,
+    disks: Vec<DiskInfo>,
+    sys_block: bool,
+}
+
+fn collect(fs: &StorageFs) -> Collected {
+    let set = fs
+        .read_capped(MOUNTINFO_PATH, MOUNTINFO_MAX_BYTES)
+        .map_err(|e| format!("cannot read {MOUNTINFO_PATH}: {e}"))
+        .map(|text| {
+            let (mounts, _skipped) = mountinfo::parse_mountinfo(&text);
+            build_pools(fs, &mounts)
+        });
+    Collected {
+        set,
+        disks: sysfs::list_disks(fs),
+        sys_block: fs.is_dir("/sys/block"),
+    }
+}
 
 /// How long one snapshot waits for all its statvfs calls.
 pub const STATVFS_BUDGET: Duration = Duration::from_secs(2);
@@ -50,6 +85,8 @@ pub struct StorageModule {
     pub io_every: Duration,
     /// Notified when a snapshot should go out now (SMART read or df done).
     changed: Arc<Notify>,
+    /// The last snapshot had a statvfs EACCES.
+    restricted: AtomicBool,
 }
 
 impl StorageModule {
@@ -62,6 +99,7 @@ impl StorageModule {
             snapshot_every: Duration::from_millis(STORAGE_SNAPSHOT_INTERVAL_MS),
             io_every: Duration::from_millis(DISK_IO_INTERVAL_MS),
             changed: Arc::new(Notify::new()),
+            restricted: AtomicBool::new(false),
         }
     }
 
@@ -87,15 +125,140 @@ impl StorageModule {
 
     /// One `Storage` topic snapshot (pools with usage, disks).
     pub async fn snapshot(&self) -> StorageSnapshot {
-        let _ = (&self.statvfs, &self.inflight);
-        todo!("P4-M2 StorageModule::snapshot")
+        let fs = self.fs.clone();
+        let collected = tokio::task::spawn_blocking(move || collect(&fs)).await;
+        let mut snap = StorageSnapshot {
+            ts_unix_ms: now_unix_ms(),
+            state: ModuleState::Unavailable,
+            detail: None,
+            pools: Vec::new(),
+            hidden_mounts: 0,
+            pools_truncated: false,
+            disks: Vec::new(),
+            smart_state: ModuleState::Unavailable,
+            smart_detail: Some("SMART is not read by this agent build".into()),
+            docker: None,
+        };
+        let c = match collected {
+            Ok(c) => c,
+            Err(e) => {
+                snap.detail = Some(format!("storage collection failed: {e}"));
+                return snap;
+            }
+        };
+        let set = match c.set {
+            Ok(set) => set,
+            Err(detail) => {
+                snap.detail = Some(detail);
+                snap.disks = c.disks;
+                return snap;
+            }
+        };
+        let mut pools = set.pools;
+        let denied = self.fill_usage(&mut pools).await;
+        self.restricted.store(denied, Ordering::Relaxed);
+        let mut disks = c.disks;
+        for d in &mut disks {
+            d.pools = pools
+                .iter()
+                .filter(|p| p.pool.disks.contains(&d.name))
+                .map(|p| p.pool.id.clone())
+                .collect();
+            d.pools.sort();
+        }
+        snap.state = ModuleState::Available;
+        if denied {
+            snap.state = ModuleState::Restricted;
+            snap.detail = Some(STATVFS_DENIED_DETAIL.into());
+        } else if !c.sys_block {
+            snap.state = ModuleState::Restricted;
+            snap.detail = Some(NO_SYS_BLOCK_DETAIL.into());
+        }
+        snap.pools = pools.into_iter().map(|p| p.pool).collect();
+        snap.hidden_mounts = set.hidden_mounts;
+        snap.pools_truncated = set.pools_truncated;
+        snap.disks = disks;
+        snap
+    }
+
+    /// statvfs on every Block pool's primary mount point, concurrently, all
+    /// within [`Self::statvfs_budget`]; a call still outstanding from an
+    /// earlier snapshot is not started again. Returns whether any got EACCES.
+    async fn fill_usage(&self, pools: &mut [PoolDraft]) -> bool {
+        let mut calls = Vec::new();
+        let mut started: HashSet<Vec<u8>> = HashSet::new();
+        for (i, p) in pools.iter_mut().enumerate() {
+            if p.pool.class != FsClass::Block {
+                continue;
+            }
+            let path = p.statvfs_path.clone();
+            {
+                let mut inflight = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+                if inflight.contains(&path) {
+                    if !started.contains(&path) {
+                        p.pool.usage_detail = Some(STATVFS_TIMEOUT_DETAIL.into());
+                        continue;
+                    }
+                } else {
+                    inflight.insert(path.clone());
+                }
+            }
+            started.insert(path.clone());
+            let provider = self.statvfs.clone();
+            let inflight = self.inflight.clone();
+            calls.push((
+                i,
+                tokio::task::spawn_blocking(move || {
+                    let r = provider.statvfs(&path);
+                    inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+                    r
+                }),
+            ));
+        }
+        let deadline = tokio::time::Instant::now() + self.statvfs_budget;
+        let mut denied = false;
+        for (i, mut call) in calls {
+            let p = &mut pools[i].pool;
+            match tokio::time::timeout_at(deadline, &mut call).await {
+                Ok(Ok(Ok(v))) => {
+                    p.bytes = Some(byte_usage(v.frsize, v.blocks, v.bfree, v.bavail));
+                    p.inodes = inode_usage(&p.fstype, v.files, v.ffree);
+                    p.usage_detail = None;
+                }
+                Ok(Ok(Err(StatvfsError::PermissionDenied))) => {
+                    denied = true;
+                    p.usage_detail = Some("permission denied".into());
+                }
+                Ok(Ok(Err(StatvfsError::Unknown(why)))) => {
+                    p.usage_detail = Some(format!("usage not read: {why}"));
+                }
+                Ok(Err(e)) => p.usage_detail = Some(format!("usage not read: {e}")),
+                // The call stays in flight (it removes itself when it returns).
+                Err(_) => p.usage_detail = Some(STATVFS_TIMEOUT_DETAIL.into()),
+            }
+            if p.bytes.is_none() {
+                p.inodes = InodeUsage::Unknown;
+            }
+        }
+        denied
     }
 
     /// The `storage` capability: Available when mountinfo and `/sys/block`
     /// read, Restricted when a statvfs got EACCES, Unavailable without mountinfo.
     pub async fn capability(&self) -> ModuleState {
-        // P4-M2 red: the real probe arrives with the collector.
-        ModuleState::Unavailable
+        let fs = self.fs.clone();
+        let readable = tokio::task::spawn_blocking(move || {
+            fs.read_capped(MOUNTINFO_PATH, MOUNTINFO_MAX_BYTES).is_ok() && fs.is_dir("/sys/block")
+        })
+        .await
+        .unwrap_or(false);
+        if !readable {
+            ModuleState::Unavailable
+        } else if self.restricted.load(Ordering::Relaxed) {
+            ModuleState::Restricted
+        } else {
+            ModuleState::Available
+        }
     }
 
     /// The `smart` capability (P4-M3 reads it from the helper probe).
@@ -105,12 +268,19 @@ impl StorageModule {
 
     /// Names of the whole disks that get an I/O row.
     pub fn io_disks(&self) -> HashSet<String> {
-        todo!("P4-M2 io_disks")
+        sysfs::list_disks(&self.fs)
+            .into_iter()
+            .map(|d| d.name)
+            .filter(|n| crabeye_proto::is_io_disk(n))
+            .collect()
     }
 
     /// One read of `/proc/diskstats` under the root (empty when unreadable).
     pub fn read_diskstats(&self) -> HashMap<String, DiskCounters> {
-        todo!("P4-M2 read_diskstats")
+        match self.fs.read_capped(DISKSTATS_PATH, DISKSTATS_MAX_BYTES) {
+            Ok(b) => parse_diskstats(&String::from_utf8_lossy(&b)),
+            Err(_) => HashMap::new(),
+        }
     }
 }
 
@@ -118,6 +288,29 @@ impl StorageModule {
 /// `DiskIo` sample every `io_every` (the first has no rows). Runs until
 /// the task is aborted (topic off or session closed).
 pub async fn run_topic(module: Arc<StorageModule>, send: impl Fn(AgentMessage) + Send + Sync + 'static) {
-    let _ = (module, send);
-    todo!("P4-M2 run_topic")
+    let mut snap_tick = tokio::time::interval(module.snapshot_every.max(Duration::from_millis(50)));
+    snap_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut io_tick = tokio::time::interval(module.io_every.max(Duration::from_millis(50)));
+    io_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut tracker = DiskIoTracker::new();
+    let changed = module.changed();
+    loop {
+        tokio::select! {
+            biased;
+            _ = snap_tick.tick() => {
+                send(AgentMessage::StorageSnapshot(Box::new(module.snapshot().await)));
+            }
+            () = changed.notified() => {
+                send(AgentMessage::StorageSnapshot(Box::new(module.snapshot().await)));
+                snap_tick.reset();
+            }
+            _ = io_tick.tick() => {
+                let m = module.clone();
+                let read = tokio::task::spawn_blocking(move || (m.read_diskstats(), m.io_disks())).await;
+                let Ok((counters, disks)) = read else { continue };
+                let sample = tracker.sample(counters, std::time::Instant::now(), now_unix_ms(), &disks);
+                send(AgentMessage::DiskIo(sample));
+            }
+        }
+    }
 }

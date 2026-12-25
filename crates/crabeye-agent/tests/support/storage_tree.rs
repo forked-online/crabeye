@@ -161,7 +161,7 @@ pub fn omarchy() -> Tree {
         "22 1 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:5 - proc proc rw\n",
         "23 1 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:6 - sysfs sysfs rw\n",
         "24 1 0:5 / /dev rw,nosuid shared:2 - devtmpfs devtmpfs rw,size=8000000k\n",
-        "25 1 0:26 / / rw,relatime shared:1 - btrfs /dev/mapper/root rw,compress=zstd:3,ssd,space_cache=v2,subvolid=256,subvol=/@\n",
+        "25 1 0:26 /@ / rw,relatime shared:1 - btrfs /dev/mapper/root rw,compress=zstd:3,ssd,space_cache=v2,subvolid=256,subvol=/@\n",
         "26 25 0:26 /@home /home rw,relatime shared:30 - btrfs /dev/mapper/root rw,compress=zstd:3,ssd,space_cache=v2,subvolid=257,subvol=/@home\n",
         "27 25 0:26 /@log /var/log rw,relatime shared:31 - btrfs /dev/mapper/root rw,compress=zstd:3,ssd,space_cache=v2,subvolid=258,subvol=/@log\n",
         "28 25 0:26 /@pkg /var/cache/pacman/pkg rw,relatime shared:32 - btrfs /dev/mapper/root rw,compress=zstd:3,ssd,space_cache=v2,subvolid=259,subvol=/@pkg\n",

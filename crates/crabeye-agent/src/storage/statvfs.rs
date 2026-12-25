@@ -73,14 +73,21 @@ impl JsonStatvfs {
     }
 
     fn table(&self) -> Result<HashMap<String, RawStatvfs>, String> {
-        let _ = &self.fs;
-        todo!("P4-M2 JsonStatvfs::table")
+        let bytes = self
+            .fs
+            .read_capped(STATVFS_JSON, STATVFS_JSON_MAX_BYTES)
+            .map_err(|e| format!("statvfs.json: {e}"))?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("statvfs.json: {e}"))
     }
 }
 
 impl StatvfsProvider for JsonStatvfs {
     fn statvfs(&self, mount_point: &[u8]) -> Result<RawStatvfs, StatvfsError> {
-        let _ = (mount_point, self.table());
-        todo!("P4-M2 JsonStatvfs::statvfs")
+        let table = self.table().map_err(StatvfsError::Unknown)?;
+        let key = String::from_utf8_lossy(mount_point);
+        table
+            .get(key.as_ref())
+            .copied()
+            .ok_or_else(|| StatvfsError::Unknown("no answer for this mount in the simulated statvfs.json".into()))
     }
 }

@@ -63,11 +63,40 @@ impl StorageConfig {
     /// `test_root`: absolute, no `..`, no whitespace or control characters,
     /// not `/`, an existing directory owned by `uid`, holding the marker file.
     pub fn validate(&self, uid: u32) -> Result<(), String> {
-        if self.test_root.is_none() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let Some(root) = &self.test_root else {
             return Ok(());
+        };
+        let shown = root.display();
+        if !root.is_absolute() {
+            return Err(format!("storage.test_root '{shown}' must be an absolute path"));
         }
-        let _ = uid;
-        todo!("P4-M2 StorageConfig::validate")
+        if root.as_os_str().as_bytes().iter().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+            return Err("storage.test_root contains whitespace or control characters".into());
+        }
+        if root.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return Err(format!("storage.test_root '{shown}' contains '..'"));
+        }
+        if root == Path::new("/") {
+            return Err("storage.test_root must not be / (leave it unset to read the real host)".into());
+        }
+        let meta = match std::fs::metadata(root) {
+            Ok(m) if m.is_dir() => m,
+            _ => return Err(format!("storage.test_root '{shown}' is not an existing directory")),
+        };
+        if meta.uid() != uid {
+            return Err(format!(
+                "storage.test_root '{shown}' is owned by uid {}, not by the agent's uid {uid}",
+                meta.uid()
+            ));
+        }
+        if !root.join(STORAGE_TEST_ROOT_MARKER).is_file() {
+            return Err(format!(
+                "storage.test_root '{shown}' has no {STORAGE_TEST_ROOT_MARKER} marker file (it must be a simulated tree)"
+            ));
+        }
+        Ok(())
     }
 }
 

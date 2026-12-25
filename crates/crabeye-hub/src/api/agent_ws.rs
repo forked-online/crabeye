@@ -222,6 +222,10 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                         // agent re-sends until it hears this.
                         let _ = ack_tx.send(HubMessage::FirewallResolvedAck { change_id: r.change_id });
                     }
+                    // Phase 4 frames: routed by the hub's storage wiring (P4-M4).
+                    Ok(AgentMessage::StorageSnapshot(_)) | Ok(AgentMessage::DiskIo(_)) => {
+                        tracing::debug!(node = %node.name, "storage frame not routed yet");
+                    }
                     Err(e) => {
                         tracing::warn!(node = %node.name, "invalid agent frame: {e}");
                         break;

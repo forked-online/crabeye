@@ -84,6 +84,8 @@ pub fn probe(ctx: &Ctx) -> HelperProbe {
             firewall: ModuleState::Restricted,
             firewall_detail: Some(NOT_ROOT.into()),
             backend: crabeye_proto::firewall::FirewallBackend::None,
+            smart: ModuleState::Restricted,
+            smart_detail: Some(NOT_ROOT.into()),
         };
     }
     let (fail2ban, fail2ban_detail) = fail2ban::probe(ctx);
@@ -97,6 +99,9 @@ pub fn probe(ctx: &Ctx) -> HelperProbe {
         firewall,
         firewall_detail,
         backend,
+        // Phase 4: the smartctl probe arrives in P4-M3.
+        smart: ModuleState::Unavailable,
+        smart_detail: Some("SMART is not implemented in this helper build yet".into()),
     }
 }
 
@@ -133,6 +138,11 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
         HelperOp::FirewallRollback { change_id, cause } => firewall::rollback(ctx, change_id, *cause),
         HelperOp::FirewallPendingList => Ok(firewall::pending_list(ctx)),
         HelperOp::FirewallAck { change_id } => firewall::ack(ctx, change_id),
+        // Phase 4: the smartctl runner arrives in P4-M3.
+        HelperOp::SmartRead { .. } => Err(err(
+            HelperErrorKind::Unavailable,
+            "SMART is not implemented in this helper build yet",
+        )),
     }
 }
 

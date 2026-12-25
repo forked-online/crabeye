@@ -393,6 +393,8 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                         });
                     }
                     Ok(HubMessage::Welcome { .. }) => {}
+                    // Phase 4: handled by the storage module (P4-M3).
+                    Ok(HubMessage::RefreshSmart) => tracing::debug!("RefreshSmart: no storage module yet"),
                     Ok(HubMessage::FirewallResolvedAck { change_id }) => {
                         tracing::debug!(%change_id, "firewall resolution acknowledged");
                         if let Some(sec) = rt.security.clone() {

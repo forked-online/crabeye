@@ -105,6 +105,8 @@ export function describeTarget(t: ActionRequest): string {
     case "ConfirmFirewallChange":
     case "RollbackFirewallChange":
       return `firewall change=${t.change_id}`;
+    case "DockerPrune":
+      return ""; // P4-M1 green
   }
 }
 

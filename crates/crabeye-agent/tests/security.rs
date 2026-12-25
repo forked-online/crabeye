@@ -85,6 +85,8 @@ fn default_answer(op: &HelperOp) -> Result<HelperResult, CallError> {
             firewall: ModuleState::Available,
             firewall_detail: None,
             backend: FirewallBackend::Ufw,
+            smart: ModuleState::Unavailable,
+            smart_detail: None,
         }),
         HelperOp::FirewallApply { change_id, timeout_ms, .. } => {
             HelperResult::Applied(pending(change_id.as_str(), *timeout_ms, *timeout_ms))

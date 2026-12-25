@@ -161,6 +161,11 @@ async fn session(st: AppState, socket: WebSocket, actor: String, peer: Option<st
                         }
                         None
                     }
+                    // Phase 4: forwarded to the agent by the hub's storage wiring (P4-M4).
+                    Ok(UiClientMessage::RefreshSmart { node_id }) => {
+                        tracing::debug!(actor = %actor, node = %node_id, "RefreshSmart not routed yet");
+                        None
+                    }
                     Err(_) => break,
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,

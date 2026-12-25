@@ -322,6 +322,10 @@ impl TopicManager {
 
 async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, sink: SnapshotSink, topic: StreamTopic) {
     match topic.clone() {
+        // Phase 4: the storage collector arrives in P4-M2/M3.
+        StreamTopic::Storage => {
+            stream_error(&lanes, topic, "storage is not available on this agent");
+        }
         StreamTopic::Security => {
             let Some(sec) = ctx.security.clone() else {
                 stream_error(&lanes, topic, "security is not available on this agent");

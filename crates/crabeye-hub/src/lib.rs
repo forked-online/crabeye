@@ -80,7 +80,7 @@ mod tests {
 
     #[test]
     fn hub_shares_protocol_constants() {
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(PROTOCOL_VERSION, 4);
         assert_eq!(MAX_WS_FRAME_BYTES, 4 * 1024 * 1024);
     }
 }

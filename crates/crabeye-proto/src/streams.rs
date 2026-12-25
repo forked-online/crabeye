@@ -50,6 +50,9 @@ pub enum StreamTopic {
     ContainerStats { id: ContainerId },
     /// Phase 3: Fail2ban, firewall and Effective Exposure (`SecuritySnapshot`).
     Security,
+    /// Phase 4: pools, disks, SMART, Docker df (`StorageSnapshot`) and live
+    /// disk I/O (`DiskIo`).
+    Storage,
 }
 
 impl StreamTopic {

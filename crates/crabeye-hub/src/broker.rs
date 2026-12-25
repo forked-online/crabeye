@@ -104,7 +104,8 @@ impl Inner {
             StreamTopic::Security => {
                 self.security_cache.remove(node_id);
             }
-            StreamTopic::ContainerStats { .. } => {}
+            // Phase 4: the storage caches arrive with the hub wiring (P4-M4).
+            StreamTopic::ContainerStats { .. } | StreamTopic::Storage => {}
         }
     }
 
@@ -314,7 +315,7 @@ impl Broker {
                     snapshot: s.clone(),
                 }
             }),
-            StreamTopic::ContainerStats { .. } => None,
+            StreamTopic::ContainerStats { .. } | StreamTopic::Storage => None,
         }
     }
 

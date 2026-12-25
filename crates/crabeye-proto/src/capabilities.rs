@@ -42,6 +42,14 @@ pub struct NodeCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub sec_helper: Option<ModuleState>,
+    /// Phase 4: SMART through `crabeye-sec-helper` + smartctl (Available: the
+    /// helper runs as root and smartctl is installed; Restricted: the helper
+    /// cannot run as root; Unavailable: no helper or no smartctl). `None`
+    /// (absent on the wire) reads as Unavailable. Pools and disk I/O are
+    /// `storage`; the Docker df breakdown rides on `docker`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub smart: Option<ModuleState>,
 }
 
 impl NodeCapabilities {
@@ -56,6 +64,7 @@ impl NodeCapabilities {
             firewall: ModuleState::Unavailable,
             storage: ModuleState::Unavailable,
             sec_helper: None,
+            smart: None,
         }
     }
 
@@ -88,6 +97,17 @@ impl NodeCapabilities {
     /// The helper's state (`None` reads as Unavailable).
     pub fn sec_helper_state(&self) -> ModuleState {
         self.sec_helper.unwrap_or_default()
+    }
+
+    /// Phase 4 capability set: Phase 3 plus storage (pools, disk I/O) and SMART.
+    pub fn phase4(phase3: NodeCapabilities, storage: ModuleState, smart: ModuleState) -> Self {
+        let _ = (phase3, storage, smart);
+        todo!("P4-M1 green")
+    }
+
+    /// SMART's state (`None` reads as Unavailable).
+    pub fn smart_state(&self) -> ModuleState {
+        todo!("P4-M1 green")
     }
 }
 
@@ -169,6 +189,41 @@ mod tests {
         assert!(text.ends_with(r#""storage":"Unavailable","sec_helper":"Restricted"}"#), "{text}");
         let back: NodeCapabilities = serde_json::from_str(&text).expect("decode");
         assert_eq!(back, caps);
+    }
+
+    #[test]
+    fn phase4_adds_storage_and_smart() {
+        let p3 = NodeCapabilities::phase3(
+            NodeCapabilities::phase2(
+                ModuleState::Available,
+                ModuleState::Available,
+                ModuleState::Unavailable,
+                ModuleState::Available,
+            ),
+            ModuleState::Available,
+            ModuleState::Available,
+            ModuleState::Available,
+        );
+        let caps = NodeCapabilities::phase4(p3, ModuleState::Restricted, ModuleState::Available);
+        assert_eq!(caps.storage, ModuleState::Restricted);
+        assert_eq!(caps.smart_state(), ModuleState::Available);
+        assert_eq!(caps.sec_helper_state(), ModuleState::Available);
+        assert_eq!(caps.docker, ModuleState::Available);
+        let text = serde_json::to_string(&caps).expect("encode");
+        assert!(
+            text.ends_with(r#""storage":"Restricted","sec_helper":"Available","smart":"Available"}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<NodeCapabilities>(&text).expect("decode"), caps);
+    }
+
+    #[test]
+    fn missing_smart_reads_unavailable_and_old_rows_keep_their_shape() {
+        let p3 = r#"{"processes":"Available","systemd_system":"Available","systemd_user":"Unavailable","docker":"Available","fail2ban":"Restricted","firewall":"Restricted","storage":"Unavailable","sec_helper":"Restricted"}"#;
+        let caps: NodeCapabilities = serde_json::from_str(p3).expect("decode");
+        assert_eq!(caps.smart, None);
+        assert_eq!(caps.smart_state(), ModuleState::Unavailable);
+        assert_eq!(serde_json::to_string(&caps).expect("encode"), p3);
     }
 
     #[test]

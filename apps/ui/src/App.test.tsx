@@ -154,6 +154,8 @@ describe("App", () => {
     });
     render(<App api={api} />);
     await screen.findByTestId("node-card-n-1");
+    // Wait for the subscribe effect: it clears the snapshot, so an earlier push would be wiped.
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
     api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
     fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop the demo target" } });
@@ -174,6 +176,8 @@ describe("App", () => {
     const api = fakeApi();
     render(<App api={api} />);
     await screen.findByTestId("node-card-n-1");
+    // Wait for the subscribe effect: it clears the snapshot, so an earlier push would be wiped.
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
     api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
     fireEvent.click(screen.getByRole("button", { name: /Audit Log/ }));
     const search = screen.getByPlaceholderText(/Filter PID, name/);
@@ -190,6 +194,8 @@ describe("App", () => {
     });
     render(<App api={api} />);
     await screen.findByTestId("node-card-n-1");
+    // Wait for the subscribe effect: it clears the snapshot, so an earlier push would be wiped.
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
     api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
     fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop it" } });
@@ -274,6 +280,8 @@ describe("App", () => {
     const api = fakeApi();
     render(<App api={api} />);
     await screen.findByTestId("node-card-n-1");
+    // Wait for the subscribe effect: it clears the snapshot, so an earlier push would be wiped.
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
     api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
     await screen.findByTestId("proc-row-6819");
     api.push({ type: "Fleet", data: { nodes: NODES.map((n) => ({ ...n, online: false })) } });

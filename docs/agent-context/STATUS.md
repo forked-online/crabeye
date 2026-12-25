@@ -2,7 +2,7 @@
 
 ## Now
 - Phase 1 Epic #2 (M1–M5, issues #3–#7) implemented test-first on `feat/phase1-epic-2`, stacked on the open foundation PR #1 (`chore/phase1-foundation`); PR opened against that branch.
-  - Rust: `crabeye-proto`, `crabeye-agent` (`procfs/`, `actions/`, `config.rs`, `ws_client.rs`), `crabeye-hub` (`db/`, `broker.rs`, `api/`, CLI) — 121 tests, clippy clean, all unprivileged.
+  - Rust: `crabeye-proto`, `crabeye-agent` (`procfs/`, `actions/`, `config.rs`, `ws_client.rs`), `crabeye-hub` (`db/`, `broker.rs`, `api/`, CLI) — 122 tests, clippy clean, all unprivileged.
   - UI: `apps/ui` React command center aligned to `plans/crabeye-ui-prototype.html` — Vitest suite (64 tests after the PR #8 review) + an env-gated live test (`src/live.e2e.test.tsx`) that drives the real UI against a running demo.
   - `scripts/demo.sh` (one command, unprivileged, `mktemp -d`, trap cleanup) and `scripts/demo.sh --check` (10 live checks against host `/proc` and a disposable `sleep 300`).
   - Tauri v2 shell config in `apps/ui/src-tauri/` (excluded from the workspace; not built here, see KNOWN-GAPS).

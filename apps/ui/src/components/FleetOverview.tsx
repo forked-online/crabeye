@@ -9,6 +9,8 @@ interface Props {
   onSelect(id: string): void;
   /** The hub socket is down: node state is last known, not live. */
   stale?: boolean;
+  /** The node list could not be read from the hub. */
+  loadFailed?: boolean;
 }
 
 const MODULES: { label: string; key: keyof NodeCapabilities; name: string }[] = [
@@ -32,14 +34,19 @@ function Bar({ label, pct, text }: { label: string; pct: number; text: string })
   );
 }
 
-export function FleetOverview({ nodes, selectedId, onSelect, stale = false }: Props) {
+export function FleetOverview({ nodes, selectedId, onSelect, stale = false, loadFailed = false }: Props) {
   return (
     <aside className="fleet" aria-label="Tailscale fleet">
       <div className="sec-lbl">
         <span>Tailscale Fleet</span>
         <span>{nodes.length === 1 ? "1 node" : `${nodes.length} nodes`}</span>
       </div>
-      {nodes.length === 0 && <div className="empty">No nodes enrolled yet. Run `crabeye-hub token create` and start an agent.</div>}
+      {nodes.length === 0 &&
+        (loadFailed ? (
+          <div className="empty">Could not load the fleet from the hub. See the error message on the right.</div>
+        ) : (
+          <div className="empty">No nodes enrolled yet. Run `crabeye-hub token create` and start an agent.</div>
+        ))}
       {nodes.map((n) => {
         const info = n.host_info;
         const v = n.latest_vitals;

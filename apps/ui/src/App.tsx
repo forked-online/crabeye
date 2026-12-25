@@ -267,7 +267,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       </header>
 
       <div className="shell" inert={!!target}>
-        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} stale={stale} />
+        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} stale={stale} loadFailed={!!errors.nodes} />
         <main>
           {/* While the hub is unreachable the header already says so: hide network failures, keep HTTP errors. */}
           {[...new Set(Object.values(errors).flatMap((e) => (e && !(stale && e.network) ? [e.msg] : [])))].map((msg) => (

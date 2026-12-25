@@ -111,6 +111,8 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
       className="backdrop open"
       data-testid="modal-backdrop"
       onMouseDown={(e) => {
+        // While dispatching, a press on the backdrop must not pull focus off the dialog.
+        if (busy && e.target === e.currentTarget) e.preventDefault();
         pressedOnBackdrop.current = e.target === e.currentTarget;
         releasedOnBackdrop.current = false;
       }}

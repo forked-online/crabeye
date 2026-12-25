@@ -151,7 +151,8 @@ tr:hover td { background: rgba(56, 189, 248, 0.04); }
 .connect-card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 14px; padding: 22px; display: flex; flex-direction: column; gap: 6px; }
 
 @media (max-width: 960px) {
-  .shell { grid-template-columns: 1fr; }
+  .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; align-content: start; }
+  aside.fleet { border-right: 0; border-bottom: 1px solid var(--border); }
   .kpis { grid-template-columns: repeat(2, 1fr); }
 }
 

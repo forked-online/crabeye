@@ -9,7 +9,7 @@ import type { UiServerMessage } from "./types/generated/UiServerMessage";
 function fakeApi() {
   let handlers: LiveHandlers | null = null;
   const log: AuditEntry[] = [audit({ id: "seed", created_at_ms: 1 })];
-  const api: HubApi & { push(m: UiServerMessage): void; subscribed: string[] } = {
+  const api: HubApi & { push(m: UiServerMessage): void; drop(): void; subscribed: string[] } = {
     subscribed: [],
     listNodes: vi.fn(async () => NODES),
     listAudit: vi.fn(async () => [...log].sort((a, b) => b.created_at_ms - a.created_at_ms)),
@@ -38,6 +38,7 @@ function fakeApi() {
       };
     }),
     push: (m) => act(() => handlers?.onMessage(m)),
+    drop: () => act(() => handlers?.onClose?.()),
   };
   return api;
 }
@@ -92,6 +93,21 @@ describe("App", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /Audit Log \(2\)/ }));
     expect(within(screen.getByTestId("audit-drawer")).getByTestId("audit-entry-new")).toHaveTextContent("SUCCEEDED");
+  });
+
+  it("keeps the hub connection state in its own status element (stays visible on phones)", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    const conn = screen.getByTestId("hub-conn");
+    expect(conn).toHaveAttribute("role", "status");
+    expect(conn).toHaveTextContent("Hub Connected");
+    // The tagline is separate, so phone CSS can hide it without hiding the status.
+    expect(conn).not.toHaveClass("tagline");
+    expect(conn.closest(".tagline")).toBeNull();
+    api.drop();
+    expect(screen.getByTestId("hub-conn")).toHaveTextContent("Hub Reconnecting…");
+    expect(screen.getByTestId("hub-conn")).toHaveClass("warn");
   });
 
   it("re-subscribes when another node is selected", async () => {

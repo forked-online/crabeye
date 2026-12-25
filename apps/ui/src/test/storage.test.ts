@@ -15,6 +15,14 @@ describe("test environment storage", () => {
     expect(localStorage.getItem("k")).toBeNull();
   });
 
+  it("is the in-memory shim on every Node version, never Node's file-backed storage", () => {
+    // Node's --localstorage-file storage persists across runs and is shared by
+    // every Vitest worker, so tests must never see it.
+    expect(localStorage.constructor.name).toBe("MemoryStorage");
+    expect(sessionStorage.constructor.name).toBe("MemoryStorage");
+    expect(localStorage).not.toBe(sessionStorage);
+  });
+
   it("provides a working sessionStorage", () => {
     sessionStorage.setItem("s", "1");
     expect(sessionStorage.getItem("s")).toBe("1");

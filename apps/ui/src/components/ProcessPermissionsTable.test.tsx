@@ -109,7 +109,8 @@ describe("ProcessPermissionsTable", () => {
     // Collapsed: 4 chips, all high-privilege, in the shared HIGH_PRIVILEGE_CAPS order.
     expect(chips()).toEqual(["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_DAC_OVERRIDE"]);
     for (const c of within(row).getAllByText(/^CAP_/)) expect(c).toHaveClass("cap", "hi");
-    const more = within(row).getByRole("button", { name: "+37 more" });
+    const more = within(row).getByRole("button", { name: "Show 37 more capabilities" });
+    expect(more).toHaveTextContent("+37 more");
     expect(more).toHaveAttribute("aria-expanded", "false");
 
     // Expanded: all 41, high-privilege ones still first, then the rest in bit order.
@@ -121,7 +122,8 @@ describe("ProcessPermissionsTable", () => {
       "CAP_SETUID", "CAP_SETGID", "CAP_SYS_RAWIO", "CAP_SYS_MODULE", "CAP_BPF",
     ]);
     expect(all[10]).toBe("CAP_CHOWN");
-    const less = within(row).getByRole("button", { name: "Show less" });
+    const less = within(row).getByRole("button", { name: "Show fewer capabilities" });
+    expect(less).toHaveTextContent("Show less");
     expect(less).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(less);
     expect(chips()).toHaveLength(4);
@@ -135,10 +137,29 @@ describe("ProcessPermissionsTable", () => {
     expect(within(row).queryByRole("button", { name: /more/ })).toBeNull();
   });
 
-  it("search still finds capabilities hidden behind +N more", () => {
-    const p = proc({ pid: 88, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_SYS_BOOT"] });
+  it("search finds a capability hidden behind +N more and reveals the matching chip", () => {
+    const p = proc({ pid: 88, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_CHOWN", "CAP_SYS_BOOT"] });
     render(<ProcessPermissionsTable processes={[p, ...PROCESSES]} visibility="Full" onStop={() => {}} />);
+    const row = () => screen.getByTestId("proc-row-88");
+    // Before searching, CAP_SYS_BOOT really is hidden behind the toggle.
+    expect(within(row()).queryByText("CAP_SYS_BOOT")).toBeNull();
+    expect(within(row()).getByRole("button", { name: "Show 2 more capabilities" })).toBeInTheDocument();
     fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_sys_boot" } });
     expect(rows()).toEqual(["proc-row-88"]);
+    expect(within(row()).getByText("CAP_SYS_BOOT")).toBeInTheDocument();
+  });
+
+  it("does not hide a single chip behind +1 more", () => {
+    const p = proc({ pid: 89, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_CHOWN"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    const row = screen.getByTestId("proc-row-89");
+    expect(within(row).getAllByText(/^CAP_/)).toHaveLength(5);
+    expect(within(row).queryByRole("button", { name: /more/ })).toBeNull();
+  });
+
+  it("drops duplicate capability names from a misbehaving agent", () => {
+    const p = proc({ pid: 90, cap_eff: ["CAP_SYS_ADMIN", "CAP_SYS_ADMIN", "CAP_CHOWN", "CAP_CHOWN"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    expect(within(screen.getByTestId("proc-row-90")).getAllByText(/^CAP_/).map((c) => c.textContent)).toEqual(["CAP_SYS_ADMIN", "CAP_CHOWN"]);
   });
 });

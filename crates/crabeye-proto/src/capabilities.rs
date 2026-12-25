@@ -58,8 +58,13 @@ impl NodeCapabilities {
         systemd_user: ModuleState,
         docker: ModuleState,
     ) -> Self {
-        let _ = (processes, systemd_system, systemd_user, docker);
-        todo!("NodeCapabilities::phase2")
+        Self {
+            processes,
+            systemd_system,
+            systemd_user,
+            docker,
+            ..Self::phase1(processes)
+        }
     }
 }
 

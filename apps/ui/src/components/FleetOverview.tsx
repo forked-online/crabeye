@@ -15,7 +15,7 @@ interface Props {
 
 const MODULES: { label: string; key: keyof NodeCapabilities; name: string }[] = [
   { label: "P1:Proc", key: "processes", name: "Processes" },
-  { label: "P2:Systemd", key: "systemd", name: "Systemd" },
+  { label: "P2:Systemd", key: "systemd_system", name: "Systemd" },
   { label: "P2:Docker", key: "docker", name: "Docker" },
   { label: "P3:Fail2ban", key: "fail2ban", name: "Fail2ban" },
   { label: "P4:Disks", key: "storage", name: "Storage" },

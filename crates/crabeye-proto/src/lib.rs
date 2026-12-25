@@ -49,7 +49,7 @@ pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Protocol version advertised during Agent <-> Hub handshake.
 /// 1: Phase 1 (vitals, processes, `SignalProcess`).
 /// 2: Phase 2 (`SetStream` topics, unit/container/stack actions).
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Lowest agent `protocol_version` the hub may send `SetStream` or a Phase 2
 /// `ExecuteAction` to. An older agent cannot decode them and would drop the

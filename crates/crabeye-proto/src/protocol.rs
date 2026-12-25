@@ -56,9 +56,13 @@ impl ActionRequest {
                 Signal::SigTerm => "SignalProcess(SIGTERM)".to_string(),
                 Signal::SigKill => "SignalProcess(SIGKILL)".to_string(),
             },
-            ActionRequest::SystemdUnit { .. } => todo!("action_type SystemdUnit"),
-            ActionRequest::DockerContainer { .. } => todo!("action_type DockerContainer"),
-            ActionRequest::DockerStackRestart(_) => todo!("action_type DockerStackRestart"),
+            ActionRequest::SystemdUnit { action, .. } => {
+                format!("SystemdUnit({})", action.as_str())
+            }
+            ActionRequest::DockerContainer { action, .. } => {
+                format!("DockerContainer({})", action.as_str())
+            }
+            ActionRequest::DockerStackRestart(_) => "DockerStackRestart".to_string(),
         }
     }
 }
@@ -127,13 +131,55 @@ pub struct StackRestartReport {
 impl StackRestartReport {
     /// The verdict the status rule above gives.
     pub fn status(&self) -> ActionStatus {
-        todo!("StackRestartReport::status")
+        if !self.failed.is_empty() {
+            ActionStatus::Failed
+        } else if !self.restarted.is_empty() {
+            ActionStatus::Succeeded
+        } else if !self.skipped_protected.is_empty() {
+            ActionStatus::Denied
+        } else {
+            ActionStatus::Failed
+        }
     }
 
     /// One-line audit text naming every member, e.g.
     /// `restarted 2 of 3 in stack 'demo' (web-1, worker-1); skipped protected: crabeye-agent-1`.
     pub fn summary(&self) -> String {
-        todo!("StackRestartReport::summary")
+        let total = self.restarted.len() + self.skipped_protected.len() + self.failed.len();
+        if total == 0 {
+            return format!("stack '{}' has no containers", self.project);
+        }
+        let names = |members: &[StackMember]| {
+            members
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut text = format!(
+            "restarted {} of {total} in stack '{}'",
+            self.restarted.len(),
+            self.project
+        );
+        if !self.restarted.is_empty() {
+            text.push_str(&format!(" ({})", names(&self.restarted)));
+        }
+        if !self.skipped_protected.is_empty() {
+            text.push_str(&format!(
+                "; skipped protected: {}",
+                names(&self.skipped_protected)
+            ));
+        }
+        if !self.failed.is_empty() {
+            let failed = self
+                .failed
+                .iter()
+                .map(|f| format!("{} ({})", f.name, f.error))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("; failed: {failed}"));
+        }
+        text
     }
 }
 

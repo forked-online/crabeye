@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { ActionStatus } from "../types/generated/ActionStatus";
 import type { AuditEntry } from "../types/generated/AuditEntry";
-import { clockTime } from "../lib/format";
+import { clockTime, describeTarget } from "../lib/format";
 
 export function statusClass(s: ActionStatus): string {
   switch (s) {
@@ -66,7 +66,7 @@ export function AuditLogDrawer({ open, blocked = false, entries, nodeNames, onCl
               <span className={`badge ${statusClass(a.status)}`}>{a.status.toUpperCase()}</span>
             </div>
             <div>
-              <b>{a.action_type}</b> → <code>{`pid=${a.target.pid} (start_time_ticks=${a.target.start_time_ticks})`}</code>
+              <b>{a.action_type}</b> → <code>{describeTarget(a.target)}</code>
             </div>
             <div className="audit-reason">Reason: {a.reason}</div>
             <div className="audit-msg">{a.result_message ?? "awaiting agent verdict…"}</div>

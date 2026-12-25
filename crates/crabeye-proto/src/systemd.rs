@@ -98,8 +98,28 @@ pub struct UnitName(String);
 
 impl UnitName {
     pub fn parse(name: &str) -> Result<Self, NameError> {
-        let _ = name;
-        todo!("UnitName::parse")
+        if name.is_empty() {
+            return Err(NameError::Empty);
+        }
+        if name.len() > UNIT_NAME_MAX_LEN {
+            return Err(NameError::TooLong {
+                len: name.len(),
+                max: UNIT_NAME_MAX_LEN,
+            });
+        }
+        if name.starts_with('-') {
+            return Err(NameError::LeadingDash);
+        }
+        if let Some(c) = name.chars().find(|c| !is_unit_char(*c)) {
+            return Err(NameError::InvalidChar(c));
+        }
+        let typed = UNIT_TYPE_SUFFIXES
+            .iter()
+            .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix));
+        if !typed {
+            return Err(NameError::MissingUnitType);
+        }
+        Ok(Self(name.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -108,13 +128,20 @@ impl UnitName {
 
     /// Name without the type suffix (`sshd@1.service` -> `sshd@1`).
     pub fn stem(&self) -> &str {
-        todo!("UnitName::stem")
+        // Every type suffix holds exactly one '.', and parse() proved one is present.
+        self.0.rsplit_once('.').map_or(self.0.as_str(), |(stem, _)| stem)
     }
 
     /// Template base for instances (`getty@tty1.service` -> `getty`), else the stem.
     pub fn template_base(&self) -> &str {
-        todo!("UnitName::template_base")
+        let stem = self.stem();
+        stem.split_once('@').map_or(stem, |(base, _)| base)
     }
+}
+
+/// `[a-zA-Z0-9@_.:-]`.
+fn is_unit_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '@' | '_' | '.' | ':' | '-')
 }
 
 impl TryFrom<String> for UnitName {
@@ -252,12 +279,17 @@ pub enum SystemdUnitAction {
 
 impl SystemdUnitAction {
     pub fn as_str(self) -> &'static str {
-        todo!("SystemdUnitAction::as_str")
+        match self {
+            SystemdUnitAction::Start => "start",
+            SystemdUnitAction::Stop => "stop",
+            SystemdUnitAction::Restart => "restart",
+            SystemdUnitAction::Reload => "reload",
+        }
     }
 
     /// Stop and Restart take a unit down; they are refused on protected units.
     pub fn is_disruptive(self) -> bool {
-        todo!("SystemdUnitAction::is_disruptive")
+        matches!(self, SystemdUnitAction::Stop | SystemdUnitAction::Restart)
     }
 }
 
@@ -265,8 +297,30 @@ impl SystemdUnitAction {
 /// blocklist (full unit names or stems). Matching is case-insensitive and
 /// fails closed: stems, template bases and prefixes all count.
 pub fn unit_protection_reason(name: &UnitName, extra: &[String]) -> Option<String> {
-    let _ = (name, extra);
-    todo!("unit_protection_reason")
+    let full = name.as_str().to_ascii_lowercase();
+    if let Some(prefix) = PROTECTED_UNIT_PREFIXES
+        .iter()
+        .find(|p| full.starts_with(*p))
+    {
+        return Some(format!(
+            "protected unit: names starting with '{prefix}' belong to systemd itself or a user's session"
+        ));
+    }
+    let stem = name.stem().to_ascii_lowercase();
+    let base = name.template_base().to_ascii_lowercase();
+    if let Some(s) = PROTECTED_UNIT_STEMS
+        .iter()
+        .find(|s| stem == **s || base == **s)
+    {
+        return Some(format!(
+            "protected unit: '{s}' keeps remote access, the system bus, networking or Crabeye running"
+        ));
+    }
+    extra
+        .iter()
+        .map(|e| e.trim().to_ascii_lowercase())
+        .find(|e| !e.is_empty() && (full == *e || stem == *e || base == *e))
+        .map(|e| format!("protected unit: '{e}' is in this agent's extra_protected_units"))
 }
 
 /// True when `name` is protected by the built-in list.
@@ -280,8 +334,11 @@ pub fn unit_action_refusal(
     action: SystemdUnitAction,
     extra: &[String],
 ) -> Option<String> {
-    let _ = (name, action, extra);
-    todo!("unit_action_refusal")
+    if !action.is_disruptive() {
+        return None;
+    }
+    unit_protection_reason(name, extra)
+        .map(|reason| format!("{} refused for {name}: {reason}", action.as_str()))
 }
 
 #[cfg(test)]

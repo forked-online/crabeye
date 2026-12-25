@@ -20,6 +20,11 @@ pub const LOG_RING_MAX_BYTES: usize = 1024 * 1024;
 /// A longer line is cut (at a char boundary) and marked `truncated`.
 pub const LOG_LINE_MAX_BYTES: usize = 8 * 1024;
 
+// A batch can always carry one maximal line, JSON-escaped at the worst 6 bytes
+// per byte (`\u0001`), plus the envelope; and a batch is far below the WS cap.
+const _: () = assert!(LOG_LINE_MAX_BYTES * 6 + 1024 < LOG_BATCH_MAX_BYTES);
+const _: () = assert!(LOG_BATCH_MAX_BYTES < crate::MAX_WS_FRAME_BYTES);
+
 /// Where a log stream comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(tag = "kind")]
@@ -84,8 +89,14 @@ pub struct LogBatch {
 /// Cut `text` to at most [`LOG_LINE_MAX_BYTES`] on a char boundary.
 /// Returns the kept text and whether anything was cut.
 pub fn truncate_log_text(text: &str) -> (&str, bool) {
-    let _ = text;
-    todo!("truncate_log_text")
+    if text.len() <= LOG_LINE_MAX_BYTES {
+        return (text, false);
+    }
+    let mut end = LOG_LINE_MAX_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
 }
 
 #[cfg(test)]
@@ -177,9 +188,8 @@ mod tests {
         assert_eq!(LOG_INITIAL_TAIL_LINES, 200);
         assert_eq!(LOG_BATCH_INTERVAL_MS, 100);
         assert_eq!(LOG_BATCH_MAX_BYTES, 65_536);
-        // A batch must always be able to carry at least one maximal line.
-        assert!(LOG_LINE_MAX_BYTES * 6 + 1024 < LOG_BATCH_MAX_BYTES);
-        assert!(LOG_BATCH_MAX_BYTES < crate::MAX_WS_FRAME_BYTES);
+        // The size relations are checked at compile time (see the const block above).
+        assert_eq!(LOG_LINE_MAX_BYTES, 8192);
     }
 
     #[test]

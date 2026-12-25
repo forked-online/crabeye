@@ -4,4 +4,17 @@ import type { ModuleState } from "./ModuleState";
 /**
  * Advertised by the agent in `Hello`. The UI degrades cleanly per module.
  */
-export type NodeCapabilities = { processes: ModuleState, systemd: ModuleState, docker: ModuleState, fail2ban: ModuleState, firewall: ModuleState, storage: ModuleState, };
+export type NodeCapabilities = { processes: ModuleState, 
+/**
+ * PID 1's manager on the system bus.
+ */
+systemd_system: ModuleState, 
+/**
+ * Best state across the probed user buses (`$XDG_RUNTIME_DIR/bus`,
+ * configured `user_bus_paths`); per-bus detail is in unit snapshots.
+ */
+systemd_user: ModuleState, 
+/**
+ * `/var/run/docker.sock`.
+ */
+docker: ModuleState, fail2ban: ModuleState, firewall: ModuleState, storage: ModuleState, };

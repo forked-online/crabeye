@@ -86,7 +86,7 @@ export const NODES: NodeSummary[] = [
     online: true,
     last_seen_ms: 1,
     host_info: { hostname: "agent-hub", os_name: "Omarchy Linux", kernel: "7.2.5-3-omarchy", arch: "x86_64", tailscale_ip: "100.85.184.35", cpu_count: 8 },
-    capabilities: { processes: "Restricted", systemd: "Unavailable", docker: "Unavailable", fail2ban: "Unavailable", firewall: "Unavailable", storage: "Unavailable" },
+    capabilities: { processes: "Restricted", systemd_system: "Unavailable", systemd_user: "Unavailable", docker: "Unavailable", fail2ban: "Unavailable", firewall: "Unavailable", storage: "Unavailable" },
     latest_vitals: {
       ts_unix_ms: 1,
       cpu_pct: 31.4,

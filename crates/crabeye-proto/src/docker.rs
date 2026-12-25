@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::capabilities::ModuleState;
-use crate::process::{Exposure, Proto};
+use std::net::IpAddr;
+
+use crate::process::{classify_exposure, Exposure, Proto};
 use crate::systemd::NameError;
 
 /// Label that marks a container as protected (`crabeye.protected=true`).
@@ -30,8 +32,14 @@ pub struct ContainerId(String);
 
 impl ContainerId {
     pub fn parse(id: &str) -> Result<Self, NameError> {
-        let _ = id;
-        todo!("ContainerId::parse")
+        if id.is_empty() {
+            return Err(NameError::Empty);
+        }
+        let hex = id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !hex {
+            return Err(NameError::BadContainerId);
+        }
+        Ok(Self(id.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -40,7 +48,8 @@ impl ContainerId {
 
     /// First 12 characters, as `docker ps` shows.
     pub fn short(&self) -> &str {
-        todo!("ContainerId::short")
+        // parse() proved 64 ASCII characters.
+        self.0.get(..12).unwrap_or(&self.0)
     }
 }
 
@@ -73,8 +82,28 @@ pub struct ComposeProjectName(String);
 
 impl ComposeProjectName {
     pub fn parse(name: &str) -> Result<Self, NameError> {
-        let _ = name;
-        todo!("ComposeProjectName::parse")
+        if name.is_empty() {
+            return Err(NameError::Empty);
+        }
+        if name.len() > COMPOSE_PROJECT_MAX_LEN {
+            return Err(NameError::TooLong {
+                len: name.len(),
+                max: COMPOSE_PROJECT_MAX_LEN,
+            });
+        }
+        if name.starts_with('-') {
+            return Err(NameError::LeadingDash);
+        }
+        if let Some(c) = name
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+        {
+            return Err(NameError::InvalidChar(c));
+        }
+        if !name.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+            return Err(NameError::BadProjectStart);
+        }
+        Ok(Self(name.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -213,12 +242,19 @@ pub enum DockerContainerAction {
 
 impl DockerContainerAction {
     pub fn as_str(self) -> &'static str {
-        todo!("DockerContainerAction::as_str")
+        match self {
+            DockerContainerAction::Start => "start",
+            DockerContainerAction::Stop => "stop",
+            DockerContainerAction::Restart => "restart",
+        }
     }
 
     /// Stop and Restart are refused on protected containers.
     pub fn is_disruptive(self) -> bool {
-        todo!("DockerContainerAction::is_disruptive")
+        matches!(
+            self,
+            DockerContainerAction::Stop | DockerContainerAction::Restart
+        )
     }
 }
 
@@ -237,8 +273,20 @@ pub struct DockerStackRestart {
 /// it protects unless it is `false`, `0`, `no` or `off` (case-insensitive,
 /// trimmed), so a typo fails closed.
 pub fn container_protection_reason(name: &str, protected_label: Option<&str>) -> Option<String> {
-    let _ = (name, protected_label);
-    todo!("container_protection_reason")
+    let bare = name.strip_prefix('/').unwrap_or(name);
+    let lower = bare.to_ascii_lowercase();
+    if lower == "crabeye" || lower.starts_with("crabeye-") || lower.starts_with("crabeye_") {
+        return Some(format!(
+            "protected container: '{bare}' matches crabeye-* (Crabeye's own containers)"
+        ));
+    }
+    let value = protected_label?.trim().to_ascii_lowercase();
+    if matches!(value.as_str(), "false" | "0" | "no" | "off") {
+        return None;
+    }
+    Some(format!(
+        "protected container: label {PROTECTED_CONTAINER_LABEL}={value}"
+    ))
 }
 
 pub fn is_protected_container(name: &str, protected_label: Option<&str>) -> bool {
@@ -249,8 +297,12 @@ pub fn is_protected_container(name: &str, protected_label: Option<&str>) -> bool
 /// every interface (`0.0.0.0`), so `Public`; an unparsable address also counts
 /// as `Public` (fail closed).
 pub fn classify_binding(host_ip: Option<&str>) -> Exposure {
-    let _ = host_ip;
-    todo!("classify_binding")
+    match host_ip.map(str::trim) {
+        None | Some("") => Exposure::Public,
+        Some(ip) => ip
+            .parse::<IpAddr>()
+            .map_or(Exposure::Public, classify_exposure),
+    }
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+import type { ActionRequest } from "../types/generated/ActionRequest";
 import type { CgroupOwner } from "../types/generated/CgroupOwner";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { RiskTier } from "../types/generated/RiskTier";
@@ -75,4 +76,20 @@ export function hasPublicListener(p: ProcessInfo): boolean {
 export function clockTime(ms: number): string {
   const d = new Date(ms);
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+/** One-line description of an action's target, for the audit log. */
+export function describeTarget(t: ActionRequest): string {
+  switch (t.kind) {
+    case "SignalProcess":
+      return `pid=${t.pid} (start_time_ticks=${t.start_time_ticks})`;
+    case "SystemdUnit": {
+      const scope = t.unit.scope.kind === "System" ? "system" : `user:${t.unit.scope.uid}`;
+      return `unit=${t.unit.name} (${scope})`;
+    }
+    case "DockerContainer":
+      return `container=${t.name} (${t.id.slice(0, 12)})`;
+    case "DockerStackRestart":
+      return `stack=${t.project}`;
+  }
 }

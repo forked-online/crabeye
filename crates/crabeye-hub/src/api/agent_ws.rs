@@ -14,7 +14,7 @@ use crabeye_proto::{
     decode, encode, AgentMessage, HubMessage, UiServerMessage, MAX_WS_FRAME_BYTES,
 };
 
-use super::{bearer, unauthorized, AppState};
+use super::{auth_unavailable, bearer, unauthorized, AppState};
 use crate::db::{now_ms, NodeRow};
 
 pub async fn handler(
@@ -28,11 +28,8 @@ pub async fn handler(
     let node = match st.db.authenticate_agent(token) {
         Ok(Some(n)) => n,
         Ok(None) => return unauthorized(),
-        Err(e) => {
-            // A database fault is not a bad token: log it so it can be told apart.
-            tracing::error!("agent authentication failed on a database error: {e}");
-            return unauthorized();
-        }
+        // A database fault is not a bad token: 503 (logged), so the agent keeps its token and retries.
+        Err(e) => return auth_unavailable("agent", &e),
     };
     ws.max_message_size(MAX_WS_FRAME_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)

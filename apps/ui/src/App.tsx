@@ -32,6 +32,12 @@ export function App({ api: injected }: { api?: HubApi }) {
   });
   const [authError, setAuthError] = useState<string | null>(null);
   const api = useMemo(() => injected ?? (creds.token ? createHubApi(creds.hubUrl, creds.token) : null), [injected, creds]);
+  // Stable, so the live socket in CommandCenter is not torn down by an App re-render.
+  const signOut = useCallback((reason: string | null) => {
+    localStorage.removeItem(TOKEN_KEY);
+    setAuthError(reason);
+    setCreds((c) => ({ ...c, token: null }));
+  }, []);
 
   if (!api) {
     return (
@@ -51,11 +57,7 @@ export function App({ api: injected }: { api?: HubApi }) {
     <CommandCenter
       api={api}
       hubLabel={new URL(creds.hubUrl, window.location.href).host}
-      onSignOut={(reason) => {
-        localStorage.removeItem(TOKEN_KEY);
-        setAuthError(reason);
-        setCreds((c) => ({ ...c, token: null }));
-      }}
+      onSignOut={signOut}
     />
   );
 }
@@ -138,7 +140,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         setConnected(false);
         // Browsers hide why a WebSocket upgrade failed; ask REST whether the token is still valid.
         api.listNodes().then(
-          () => {},
+          () => setErr("nodes", null),
           (e: unknown) => {
             signOutIf401(e);
           },
@@ -148,6 +150,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         switch (msg.type) {
           case "Fleet":
             setNodes(msg.data.nodes);
+            setErr("nodes", null);
             setSelectedId((cur) => cur ?? (msg.data.nodes.find((n) => n.online) ?? msg.data.nodes[0])?.id ?? null);
             break;
           case "ProcessSnapshot":
@@ -244,7 +247,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
             <span className="dot" />
             {stale ? `Hub offline: last known ${online}/${nodes.length} online` : `${online}/${nodes.length} Nodes Online`}
           </span>
-          <button type="button" className="btn" onClick={() => setDrawerOpen(true)}>
+          <button type="button" id="audit-btn" className="btn" onClick={() => setDrawerOpen(true)}>
             Audit Log ({audit.length})
           </button>
           <button type="button" className="btn" onClick={() => onSignOut(null)}>
@@ -256,11 +259,13 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       <div className="shell">
         <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} stale={stale} />
         <main>
-          {Object.values(errors).map((msg) => (
-            <div key={msg} className="restricted-alert error" role="status">
-              {msg}
-            </div>
-          ))}
+          {/* While the hub is unreachable the header already says so; raw fetch errors add nothing. */}
+          {!stale &&
+            [...new Set(Object.values(errors))].map((msg) => (
+              <div key={msg} className="restricted-alert error" role="status">
+                {msg}
+              </div>
+            ))}
           {node ? (
             <>
               <div className="node-hdr">
@@ -279,7 +284,19 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                 </div>
               </div>
               {procs ? (
-                <ProcessPermissionsTable processes={procs.processes} visibility={procs.visibility} onStop={(p) => { setOutcome(null); setDispatchError(null); setTarget(p); }} />
+                <>
+                  {!node.online && !stale && <div className="restricted-alert">Showing the last snapshot before the node went offline. Actions are unavailable until it reconnects.</div>}
+                  <ProcessPermissionsTable
+                    processes={procs.processes}
+                    visibility={procs.visibility}
+                    actionsDisabledReason={stale ? "Hub unreachable" : node.online ? null : "Node offline"}
+                    onStop={(p) => {
+                      setOutcome(null);
+                      setDispatchError(null);
+                      setTarget(p);
+                    }}
+                  />
+                </>
               ) : (
                 <div className="empty">{node.online ? "Waiting for the first process snapshot from the agent…" : "This node is offline; no live process stream."}</div>
               )}
@@ -298,7 +315,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           busy={busy}
           outcome={outcome}
           error={dispatchError}
-          focusFallback={() => document.getElementById("proc-search")}
+          focusFallback={() => document.getElementById("proc-search") ?? document.getElementById("audit-btn")}
           onConfirm={dispatch}
           onClose={() => {
             setTarget(null);

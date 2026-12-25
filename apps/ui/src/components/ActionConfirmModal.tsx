@@ -144,7 +144,7 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
           </div>
         )}
         <div className="modal-actions">
-          <button type="button" className="btn" ref={closeBtnRef} onClick={onClose}>
+          <button type="button" className="btn" ref={closeBtnRef} disabled={busy} onClick={onClose}>
             {outcome ? "Close" : "Cancel"}
           </button>
           {!outcome && (

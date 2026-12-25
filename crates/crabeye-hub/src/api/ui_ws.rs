@@ -14,7 +14,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crabeye_proto::{decode, encode, UiClientMessage, UiServerMessage};
 
-use super::{bearer, unauthorized, AppState};
+use super::{auth_unavailable, bearer, unauthorized, AppState};
 
 /// UI -> Hub frames are tiny; anything bigger is hostile.
 const MAX_UI_FRAME: usize = 64 * 1024;
@@ -28,6 +28,7 @@ pub async fn handler(
     let token = bearer(&headers).or_else(|| q.get("token").map(String::as_str));
     match token.map(|t| st.db.authenticate_ui(t)) {
         Some(Ok(Some(_))) => {}
+        Some(Err(e)) => return auth_unavailable("UI socket", &e),
         _ => return unauthorized(),
     }
     ws.max_message_size(MAX_UI_FRAME)

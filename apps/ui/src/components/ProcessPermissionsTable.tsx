@@ -53,6 +53,8 @@ interface Props {
   processes: ProcessInfo[];
   visibility: SocketVisibility;
   onStop(p: ProcessInfo): void;
+  /** Why actions are unavailable right now (node offline, hub unreachable); disables Stop. */
+  actionsDisabledReason?: string | null;
 }
 
 function haystack(p: ProcessInfo, skipCaps: string[] = []): string {
@@ -71,7 +73,7 @@ function haystack(p: ProcessInfo, skipCaps: string[] = []): string {
     .toLowerCase();
 }
 
-export function ProcessPermissionsTable({ processes, visibility, onStop }: Props) {
+export function ProcessPermissionsTable({ processes, visibility, onStop, actionsDisabledReason = null }: Props) {
   const [filter, setFilter] = useState<Filter>("All");
   const [query, setQuery] = useState("");
 
@@ -210,7 +212,7 @@ export function ProcessPermissionsTable({ processes, visibility, onStop }: Props
                         Protected
                       </span>
                     ) : (
-                      <button type="button" className="btn btn-danger" onClick={() => onStop(p)}>
+                      <button type="button" className="btn btn-danger" disabled={!!actionsDisabledReason} title={actionsDisabledReason ?? undefined} onClick={() => onStop(p)}>
                         Stop
                       </button>
                     )}

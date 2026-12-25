@@ -353,12 +353,11 @@ async fn database_fault_during_auth_is_503_not_401() {
         .status();
     assert_eq!(st.as_u16(), 503);
     let ui_ws = format!("ws://{}/ws/ui?token={}", hub.addr, hub.ui_token);
-    let err = ws_connect(&ui_ws, None).await.err().expect("ui ws refused");
+    let err = ws_connect(&ui_ws, None).await.expect_err("ui ws refused");
     assert_eq!(http_status(err), 503);
     let err = ws_connect(&hub.agent_url(), Some(&hub.agent_token))
         .await
-        .err()
-        .expect("agent ws refused");
+        .expect_err("agent ws refused");
     assert_eq!(http_status(err), 503);
 }
 

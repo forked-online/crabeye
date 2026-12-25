@@ -10,3 +10,4 @@
 - **UI WebSocket token in the query string** (`/ws/ui?token=`): browsers cannot set headers on WebSockets, so the token shows in proxy logs and browser console errors. Scheduled for Phase 2: single-use `POST /api/ws-ticket`.
 - **`u64` fields as JS numbers**: ts-rs exports `u64` as `number` (JSON reality). Values above 2^53 (e.g. a full 64-bit capability mask) lose precision in the UI only; the decoded `cap_eff` names are exact.
 - **Kernel threads and zombies are left out of process snapshots** (empty cmdline + no `VmSize`); snapshots cap at 2000 rows.
+- **UI live stream is not re-authenticated**: a UI token revoked while its `/ws/ui` socket is open keeps receiving snapshots until the socket drops (REST actions are refused at once). Phase 2's single-use WS ticket keeps tokens out of URLs; periodic re-check of the token behind an open socket is still to do.

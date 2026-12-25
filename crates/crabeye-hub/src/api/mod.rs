@@ -99,6 +99,13 @@ pub(crate) fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
 }
 
+/// A database fault while checking a token: not the caller's fault, and not a
+/// reason for clients to discard their token (they sign out / give up on 401).
+pub(crate) fn auth_unavailable(what: &str, e: &crate::db::DbError) -> Response {
+    tracing::error!("{what} authentication failed on a database error: {e}");
+    (StatusCode::SERVICE_UNAVAILABLE, "token store unavailable").into_response()
+}
+
 /// Extractor: a valid, non-revoked UI token. Yields the actor string.
 pub struct UiActor(pub String);
 
@@ -112,7 +119,8 @@ impl FromRequestParts<AppState> for UiActor {
         let token = bearer(&parts.headers).ok_or_else(unauthorized)?;
         match state.db.authenticate_ui(token) {
             Ok(Some(label)) => Ok(UiActor(format!("ui-token:{label}"))),
-            _ => Err(unauthorized()),
+            Ok(None) => Err(unauthorized()),
+            Err(e) => Err(auth_unavailable("UI", &e)),
         }
     }
 }

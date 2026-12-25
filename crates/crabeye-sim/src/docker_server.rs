@@ -254,7 +254,7 @@ async fn act(core: Arc<Core>, id: String, verb: ContainerVerb) -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
-fn logs(core: &Core, id: &str, q: &HashMap<String, String>) -> Response {
+fn logs(core: Arc<Core>, id: &str, q: &HashMap<String, String>) -> Response {
     let flag = |k: &str| q.get(k).is_some_and(|v| v == "true" || v == "1");
     let (stdout, stderr) = (flag("stdout"), flag("stderr"));
     let timestamps = flag("timestamps");
@@ -285,18 +285,34 @@ fn logs(core: &Core, id: &str, q: &HashMap<String, String>) -> Response {
             .map(move |r| Ok::<Bytes, Infallible>(frame(&r, timestamps))),
     );
     let body = if follow {
-        let live = stream::unfold(rx, move |mut rx| {
+        // Docker ends a follow when the container stops (checked a few times
+        // a second); the agent then waits for it to run again and re-attaches.
+        let live = stream::unfold((rx, core), move |(mut rx, core)| {
             let cid = cid.clone();
             async move {
+                let mut check = tokio::time::interval(Duration::from_millis(200));
                 loop {
-                    match rx.recv().await {
-                        Ok((id, rec))
-                            if id == cid && ((rec.stderr && stderr) || (!rec.stderr && stdout)) =>
-                        {
-                            return Some((Ok::<Bytes, Infallible>(frame(&rec, timestamps)), rx));
+                    tokio::select! {
+                        got = rx.recv() => match got {
+                            Ok((id, rec))
+                                if id == cid && ((rec.stderr && stderr) || (!rec.stderr && stdout)) =>
+                            {
+                                return Some((Ok::<Bytes, Infallible>(frame(&rec, timestamps)), (rx, core)));
+                            }
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => return None,
+                        },
+                        _ = check.tick() => {
+                            let running = core
+                                .state()
+                                .containers
+                                .iter()
+                                .find(|c| c.id == cid)
+                                .is_some_and(|c| c.running);
+                            if !running {
+                                return None;
+                            }
                         }
-                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => return None,
                     }
                 }
             }
@@ -430,7 +446,7 @@ async fn handle(State(core): State<Arc<Core>>, req: Request) -> Response {
             };
             act(core.clone(), (*id).to_string(), verb).await
         }
-        (&Method::GET, ["containers", id, "logs"]) => logs(&core, id, &q),
+        (&Method::GET, ["containers", id, "logs"]) => logs(core.clone(), id, &q),
         (&Method::GET, ["containers", id, "stats"]) => stats(core.clone(), id, &q),
         (&Method::GET, ["events"]) => {
             let rx = core.docker_events.subscribe();

@@ -261,11 +261,11 @@ impl Broker {
                     node_id: node_id.to_string(),
                     batch: LogBatch {
                         source: source.clone(),
-                        epoch: 0,
+                        epoch: r.epoch,
                         seq: r.seq,
                         lines: r.lines.iter().cloned().collect(),
                         dropped_lines: r.dropped,
-                        replay: false,
+                        replay: true,
                         notice: None,
                     },
                 }),
@@ -351,6 +351,12 @@ impl Broker {
                 .log_replay
                 .entry((node_id.to_string(), batch.source.clone()))
                 .or_default();
+            if replay.epoch != batch.epoch {
+                // The agent began a new stream (its tail repeats old lines):
+                // replay only this stream's lines.
+                replay.lines.clear();
+                replay.epoch = batch.epoch;
+            }
             replay.lines.extend(batch.lines.iter().cloned());
             while replay.lines.len() > LOG_REPLAY_LINES {
                 replay.lines.pop_front();

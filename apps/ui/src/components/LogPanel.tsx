@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { logTime } from "../lib/format";
+import { cursorOf, skipSeen, type LogCursor } from "../lib/logDedupe";
 import type { StreamHub } from "../lib/streams";
 import { useTopic } from "../lib/useTopic";
 import type { LogLine } from "../types/generated/LogLine";
@@ -44,6 +45,9 @@ export function LogPanel({ nodeId, streams, source, title, subtitle, blocked = f
   const [paused, setPaused] = useState(false);
   const rowsRef = useRef<Row[]>([]);
   const lastSeq = useRef<number | null>(null);
+  const lastEpoch = useRef<number | null>(null);
+  /** Set while a restarted stream's (or a replay's) tail overlaps what is shown. */
+  const overlap = useRef<LogCursor | null>(null);
   const nextId = useRef(1);
   const bodyRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
@@ -58,21 +62,39 @@ export function LogPanel({ nodeId, streams, source, title, subtitle, blocked = f
     }
     if (m.type !== "LogBatch") return;
     const b = m.data.batch;
+    const epoch = b.epoch ?? 0;
+    const replay = b.replay ?? false;
     const last = lastSeq.current;
-    if (last !== null) {
-      // The hub replays its last lines to a late joiner with the latest seq: already shown.
-      if (b.seq === last) return;
-      if (b.seq < last) notice("The log stream restarted (the agent began a new stream); the lines above are from before.");
-      else if (b.seq > last + 1) {
-        const missing = b.seq - last - 1;
-        notice(`Some lines were lost in transit (${missing} batch${missing === 1 ? "" : "es"} missing).`);
-      }
+    // `fresh`: these lines may repeat lines already on screen (a new stream
+    // repeats its 200-line tail; a hub replay repeats its last lines).
+    let fresh = false;
+    if (last === null) {
+      fresh = rowsRef.current.length > 0;
+    } else if (replay) {
+      // Nothing new in a replay of this very stream up to what we have.
+      if (epoch === lastEpoch.current && b.seq <= last) return;
+      fresh = true;
+    } else if (epoch !== lastEpoch.current || b.seq <= last) {
+      fresh = true;
+      notice("The log stream restarted (the agent began a new stream); lines already shown are not repeated.");
+    } else if (b.seq > last + 1) {
+      const missing = b.seq - last - 1;
+      notice(`Some lines were lost in transit (${missing} batch${missing === 1 ? "" : "es"} missing).`);
     }
+    if (fresh) overlap.current = cursorOf(rowsRef.current.slice(-LOG_BUFFER_LINES).map((r) => r.line));
+    lastEpoch.current = epoch;
     lastSeq.current = b.seq;
     setDropped(b.dropped_lines);
     setError(null);
-    if (b.lines.length === 0) return;
-    const all = rowsRef.current.concat(b.lines.map((line) => ({ id: nextId.current++, line })));
+    if (b.notice) notice(b.notice);
+    let lines = b.lines;
+    if (overlap.current && lines.length > 0) {
+      const r = skipSeen(lines, overlap.current);
+      lines = r.kept;
+      if (r.passed) overlap.current = null;
+    }
+    if (lines.length === 0) return;
+    const all = rowsRef.current.concat(lines.map((line) => ({ id: nextId.current++, line })));
     const over = all.length - LOG_BUFFER_LINES;
     const kept = over > 0 ? all.slice(over) : all;
     rowsRef.current = kept;

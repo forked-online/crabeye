@@ -99,8 +99,10 @@ impl LatestLane {
                 AgentMessage::DockerSnapshot(_) => &mut slots.docker,
                 _ => return Err(Box::new(msg)),
             };
-            // Red: not latest-only yet.
-            let _ = slot.replace(msg);
+            let replaced = slot.replace(msg).is_some();
+            if replaced {
+                slots.replaced += 1;
+            }
         }
         self.inner.notify.notify_one();
         Ok(())
@@ -237,12 +239,10 @@ impl TopicManager {
 
     /// Snapshots go to `latest` (latest-only); the session writer drains it.
     pub fn with_latest(ctx: Arc<StreamContext>, lanes: Lanes, latest: LatestLane) -> Self {
-        // Red: the latest-only lane is not used yet.
-        let _ = latest;
         Self {
             ctx,
             lanes,
-            latest: None,
+            latest: Some(latest),
             tasks: HashMap::new(),
         }
     }
@@ -258,6 +258,17 @@ impl TopicManager {
         }
         if self.tasks.contains_key(&topic) {
             return;
+        }
+        if matches!(topic, StreamTopic::Logs { .. }) {
+            let logs = self
+                .tasks
+                .keys()
+                .filter(|t| matches!(t, StreamTopic::Logs { .. }))
+                .count();
+            if logs >= MAX_LOG_TOPICS {
+                stream_error(&self.lanes, topic, too_many_log_topics_message());
+                return;
+            }
         }
         let sink = match &self.latest {
             Some(l) => SnapshotSink::Latest(l.clone()),
@@ -309,18 +320,25 @@ async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, sink: SnapshotSink, to
             })
             .await;
         }
-        StreamTopic::Logs { source } => {
-            // Red: the old behaviour (one producer, no re-attach).
-            let producer = match &source {
-                LogSource::Unit { unit } => journal_log_stream(&ctx, unit),
-                LogSource::Container { id } => match ctx.docker.as_ref() {
-                    Some(d) => docker_log_stream(d, id).await,
-                    None => error_stream("Docker is not available on this agent"),
-                },
-            };
-            let _ = pump_logs(&ctx, source, producer, lanes).await;
-            let _ = (follow_container_logs, too_many_log_topics_message);
-        }
+        StreamTopic::Logs { source } => match &source {
+            LogSource::Unit { unit } => {
+                let producer = journal_log_stream(&ctx, unit);
+                if let PumpEnd::Ended(_) = pump_logs(&ctx, source.clone(), producer, lanes.clone()).await {
+                    stream_error(
+                        &lanes,
+                        topic,
+                        "journalctl exited; close and reopen the logs to restart it",
+                    );
+                }
+            }
+            LogSource::Container { id } => {
+                let Some(d) = ctx.docker.clone() else {
+                    stream_error(&lanes, topic, "Docker is not available on this agent");
+                    return;
+                };
+                follow_container_logs(&ctx, &d, id, source.clone(), lanes).await;
+            }
+        },
         StreamTopic::ContainerStats { id } => {
             let Some(d) = ctx.docker.clone() else {
                 stream_error(&lanes, topic, "Docker is not available on this agent");
@@ -419,6 +437,7 @@ pub async fn pump_logs(
     // tail) leaves one interval after the stream starts, in one piece.
     tick.tick().await;
     let mut ended = false;
+    let mut failed = false;
     loop {
         tokio::select! {
             ev = producer.next(), if !ended => match ev {
@@ -426,23 +445,29 @@ pub async fn pump_logs(
                 Some(LogEvent::Error(message)) => {
                     stream_error(&lanes, StreamTopic::Logs { source: source.clone() }, message);
                     ended = true;
+                    failed = true;
                 }
                 None => ended = true,
             },
             _ = tick.tick() => {
-                // Red: the old capacity check, and no end reasons.
-                if lanes.stream.is_closed() {
-                    return PumpEnd::Ended(batcher);
-                }
-                if lanes.stream.capacity() > 0 {
-                    if let Some(frame) = batcher.next_frame(&mut ring) {
-                        if lanes.stream.try_send(frame).is_err() {
-                            tracing::debug!("stream lane full; batch dropped");
+                // Reserve the slot first: lines leave the ring only into a
+                // frame that is sure to be queued. A full lane sends nothing
+                // this tick (lines wait in the ring and age out, counted).
+                match lanes.stream.try_reserve() {
+                    Ok(permit) => {
+                        if let Some(frame) = batcher.next_frame(&mut ring) {
+                            permit.send(frame);
                         }
                     }
+                    Err(mpsc::error::TrySendError::Closed(())) => return PumpEnd::Closed,
+                    Err(mpsc::error::TrySendError::Full(())) => {}
                 }
                 if ended && ring.is_empty() {
-                    return PumpEnd::Ended(batcher);
+                    return if failed {
+                        PumpEnd::Failed
+                    } else {
+                        PumpEnd::Ended(batcher)
+                    };
                 }
             }
         }

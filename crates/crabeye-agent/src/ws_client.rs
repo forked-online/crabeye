@@ -24,7 +24,7 @@ use crate::config::{AgentConfig, HostInfoOverride};
 use crate::docker::{DockerActionHandler, DockerModule, DockerSettings};
 use crate::procfs::vitals::VitalsSampler;
 use crate::procfs::{ProcFs, ProcessCollector, SelfIdentity};
-use crate::streams::{Lanes, StreamContext, TopicManager, STREAM_LANE_CAPACITY};
+use crate::streams::{LatestLane, Lanes, StreamContext, TopicManager, STREAM_LANE_CAPACITY};
 use crate::systemd::{SystemdActionHandler, SystemdModule, SystemdSettings};
 
 /// How often bus/socket probes re-run (a `CapabilitiesChanged` goes out on change).
@@ -212,25 +212,36 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
     // Writer task: two lanes. The unbounded lane (vitals, heartbeats,
     // snapshots, results) goes first; the bounded lane carries log batches and
     // stats, so a slow hub fills the agent's log rings instead of its memory.
+    // Unit and Docker snapshots go through a latest-only lane between the two.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentMessage>();
     let (stream_tx, mut stream_rx) = mpsc::channel::<AgentMessage>(STREAM_LANE_CAPACITY);
+    let latest = LatestLane::new();
+    let writer_latest = latest.clone();
     let writer = tokio::spawn(async move {
-        loop {
-            let next = tokio::select! {
+        'write: loop {
+            let next: Vec<AgentMessage> = tokio::select! {
                 biased;
-                m = out_rx.recv() => m,
-                m = stream_rx.recv() => m,
+                m = out_rx.recv() => match m {
+                    Some(m) => vec![m],
+                    None => break,
+                },
+                () = writer_latest.ready() => writer_latest.take(),
+                m = stream_rx.recv() => match m {
+                    Some(m) => vec![m],
+                    None => break,
+                },
             };
-            let Some(msg) = next else { break };
-            let frame = match text(&msg) {
-                Ok(frame) => frame,
-                Err(e) => {
-                    tracing::warn!("could not encode agent frame: {e}");
-                    continue;
+            for msg in next {
+                let frame = match text(&msg) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        tracing::warn!("could not encode agent frame: {e}");
+                        continue;
+                    }
+                };
+                if sink.send(frame).await.is_err() {
+                    break 'write;
                 }
-            };
-            if sink.send(frame).await.is_err() {
-                break;
             }
         }
         let _ = sink.close().await;
@@ -241,12 +252,13 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
     let mut vitals_tick = ticker(vitals_every);
     let mut hb_tick = ticker(rt.heartbeat_every);
     let mut proc_tick: Option<Interval> = None;
-    let mut topics = TopicManager::new(
+    let mut topics = TopicManager::with_latest(
         rt.streams.clone(),
         Lanes {
             out: out_tx.clone(),
             stream: stream_tx.clone(),
         },
+        latest,
     );
     drop(stream_tx);
     let mut reprobe_tick = ticker(rt.reprobe_every);

@@ -1,6 +1,6 @@
 //! Turns a [`LogRing`] into `LogBatch` frames of at most `max_bytes` encoded.
 
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crabeye_proto::{encode, AgentMessage, LogBatch, LogSource};
 
@@ -12,9 +12,15 @@ static LAST_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// handed out, so epochs are unique and increasing within this process and
 /// (clock permitting) across agent restarts. Always below 2^53.
 pub fn next_epoch() -> u64 {
-    // Red: no epochs yet.
-    let _ = &LAST_EPOCH;
-    0
+    let now = u64::try_from(crate::actions::now_unix_ms()).unwrap_or(0);
+    let mut last = LAST_EPOCH.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(last + 1);
+        match LAST_EPOCH.compare_exchange_weak(last, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(seen) => last = seen,
+        }
+    }
 }
 
 /// Room kept for the frame envelope (type tag, source, seq, counters).

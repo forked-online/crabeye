@@ -36,6 +36,68 @@ pub struct AgentConfig {
     /// Values shown instead of the probed host identity (simulated nodes).
     #[serde(default)]
     pub host_info_override: Option<HostInfoOverride>,
+    /// Phase 3: how the agent runs `crabeye-sec-helper` (`[sec_helper]`).
+    #[serde(default)]
+    pub sec_helper: SecHelperConfig,
+}
+
+/// How the helper is run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecHelperMode {
+    /// `/usr/bin/sudo -n /usr/local/libexec/crabeye-sec-helper` (production).
+    #[default]
+    Sudo,
+    /// The helper at `path` directly, without sudo (the `--showcase` demo runs
+    /// the real helper unprivileged against simulated tools with a
+    /// `test_config`; run unprivileged for real it answers Restricted).
+    Direct,
+}
+
+/// `[sec_helper]` table.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecHelperConfig {
+    #[serde(default)]
+    pub mode: SecHelperMode,
+    /// The helper binary; in sudo mode it must be the shipped path (the one
+    /// the sudoers rule names).
+    #[serde(default = "default_sec_helper_path")]
+    pub path: PathBuf,
+    /// Direct mode only: the helper test config (`CRABEYE_SEC_HELPER_TEST_CONFIG`).
+    #[serde(default)]
+    pub test_config: Option<PathBuf>,
+    /// The dead-man's switch window (10 000 to 300 000 ms).
+    #[serde(default = "default_confirm_timeout")]
+    pub firewall_confirm_timeout_ms: u64,
+}
+
+impl Default for SecHelperConfig {
+    fn default() -> Self {
+        Self {
+            mode: SecHelperMode::Sudo,
+            path: default_sec_helper_path(),
+            test_config: None,
+            firewall_confirm_timeout_ms: default_confirm_timeout(),
+        }
+    }
+}
+
+/// Allowed `firewall_confirm_timeout_ms`.
+pub const CONFIRM_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 10_000..=300_000;
+
+fn default_sec_helper_path() -> PathBuf {
+    PathBuf::from(crabeye_proto::sec_helper::SEC_HELPER_PATH)
+}
+
+fn default_confirm_timeout() -> u64 {
+    crabeye_proto::FIREWALL_CONFIRM_TIMEOUT_MS
+}
+
+impl SecHelperConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Replaces parts of the probed [`HostInfo`] in `Hello` (the `--showcase`
@@ -179,6 +241,7 @@ impl AgentConfig {
             extra_protected_containers: Vec::new(),
             journalctl_path: default_journalctl_path(),
             host_info_override: None,
+            sec_helper: SecHelperConfig::default(),
         }
     }
 }
@@ -209,6 +272,7 @@ pub fn parse_config(text: &str) -> Result<AgentConfig, ConfigError> {
     if let Some(o) = &cfg.host_info_override {
         o.validate().map_err(ConfigError::Invalid)?;
     }
+    cfg.sec_helper.validate().map_err(ConfigError::Invalid)?;
     Ok(cfg)
 }
 

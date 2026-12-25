@@ -51,6 +51,8 @@ pub struct HubOptions {
     pub vitals_persist_every_ms: i64,
     pub fleet_push_every: Duration,
     pub vitals_retention_ms: i64,
+    pub action_timeout_firewall: Duration,
+    pub hub_ips: Vec<std::net::IpAddr>,
 }
 
 impl Default for HubOptions {
@@ -71,6 +73,8 @@ impl Default for HubOptions {
             vitals_persist_every_ms: 10_000,
             fleet_push_every: Duration::from_secs(2),
             vitals_retention_ms: 7 * 24 * 60 * 60 * 1000,
+            action_timeout_firewall: Duration::from_secs(30),
+            hub_ips: Vec::new(),
         }
     }
 }

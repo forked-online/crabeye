@@ -374,8 +374,10 @@ name = "crabeye-sec-helper"
 version = "0.1.0"
 dependencies = [
  "crabeye-agent",
+ "crabeye-hub",
  "crabeye-proto",
  "nix",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",

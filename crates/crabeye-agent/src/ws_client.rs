@@ -43,6 +43,7 @@ pub struct AgentRuntime {
     pub reprobe_every: Duration,
     /// Shown instead of the probed host identity (config `[host_info_override]`).
     pub host_info_override: Option<HostInfoOverride>,
+    pub security: Option<Arc<crate::security::SecurityModule>>,
 }
 
 impl AgentRuntime {
@@ -88,6 +89,7 @@ impl AgentRuntime {
             docker,
             reprobe_every: REPROBE_EVERY,
             host_info_override: None,
+            security: None,
         }
     }
 

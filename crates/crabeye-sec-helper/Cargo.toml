@@ -32,6 +32,8 @@ tempfile = "3"
 
 [dev-dependencies]
 crabeye-agent = { path = "../crabeye-agent" }
+crabeye-hub = { path = "../crabeye-hub" }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
 
 [lints]

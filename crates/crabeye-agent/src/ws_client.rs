@@ -224,6 +224,11 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                         });
                     }
                     Ok(HubMessage::Welcome { .. }) => {}
+                    // Phase 2 topics: the hub only sends these to agents that advertise
+                    // the module, which this agent does not do yet.
+                    Ok(HubMessage::SetStream { topic, enabled }) => {
+                        tracing::debug!(?topic, enabled, "stream topic not handled by this agent yet");
+                    }
                     Err(e) => break Err(ClientError::Protocol(e.to_string())),
                 }
             }

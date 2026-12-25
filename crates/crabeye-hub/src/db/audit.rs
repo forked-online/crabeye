@@ -24,6 +24,8 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<AuditEntry> {
         reason: r.get(7)?,
         status: ActionStatus::parse(&status).ok_or_else(|| bad(8, format!("status {status}")))?,
         result_message: r.get(9)?,
+        // Persisting verdict reports (stack restarts) lands with the Phase 2 hub work.
+        report: None,
     })
 }
 
@@ -46,6 +48,7 @@ impl Db {
             reason: reason.to_string(),
             status: ActionStatus::Pending,
             result_message: None,
+            report: None,
         };
         self.conn().execute(
             &format!("INSERT INTO audit_log ({COLS}) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL)"),

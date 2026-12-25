@@ -105,6 +105,7 @@ async fn dispatch_correlates_results_by_action_id() {
         status: ActionStatus::Succeeded,
         message: "ok".into(),
         finished_at_ms: 1,
+        report: None,
     };
     assert!(!b.on_action_result(ActionResult {
         action_id: "unknown".into(),

@@ -4,7 +4,12 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::capabilities::NodeCapabilities;
+use crate::docker::{
+    ContainerId, ContainerStats, DockerContainerAction, DockerSnapshot, DockerStackRestart,
+};
 use crate::process::{ProcessInfo, SocketVisibility};
+use crate::streams::{LogBatch, StreamTopic};
+use crate::systemd::{SystemdUnitAction, SystemdUnitsSnapshot, UnitRef};
 use crate::vitals::{HostInfo, HostVitals};
 
 /// Signals the Phase 1 action pipeline may deliver.
@@ -17,7 +22,7 @@ pub enum Signal {
     SigKill,
 }
 
-/// Extensible action request (Phases 2–4 add `SystemdUnit`, `DockerContainer`, ...).
+/// Extensible action request (Phases 3–4 add Fail2ban, firewall, ...).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind")]
 #[ts(export)]
@@ -27,6 +32,20 @@ pub enum ActionRequest {
         start_time_ticks: u64,
         signal: Signal,
     },
+    /// Start/stop/restart/reload one unit through its scope's systemd Manager.
+    SystemdUnit {
+        unit: UnitRef,
+        action: SystemdUnitAction,
+    },
+    /// Start/stop/restart one container. `name` is the name the UI showed: the
+    /// agent refuses when the container's current name differs.
+    DockerContainer {
+        id: ContainerId,
+        name: String,
+        action: DockerContainerAction,
+    },
+    /// Restart a Compose stack's non-protected containers, one at a time.
+    DockerStackRestart(DockerStackRestart),
 }
 
 impl ActionRequest {
@@ -37,6 +56,9 @@ impl ActionRequest {
                 Signal::SigTerm => "SignalProcess(SIGTERM)".to_string(),
                 Signal::SigKill => "SignalProcess(SIGKILL)".to_string(),
             },
+            ActionRequest::SystemdUnit { .. } => todo!("action_type SystemdUnit"),
+            ActionRequest::DockerContainer { .. } => todo!("action_type DockerContainer"),
+            ActionRequest::DockerStackRestart(_) => todo!("action_type DockerStackRestart"),
         }
     }
 }
@@ -72,6 +94,57 @@ impl ActionStatus {
     }
 }
 
+/// One container named in a stack restart report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StackMember {
+    pub id: ContainerId,
+    pub name: String,
+}
+
+/// A member whose restart failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StackMemberFailure {
+    pub id: ContainerId,
+    pub name: String,
+    pub error: String,
+}
+
+/// What a `DockerStackRestart` did to each member.
+///
+/// Status rule: nothing failed and at least one restarted -> `succeeded`;
+/// any failure -> `failed`; every member protected (none eligible) -> `denied`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct StackRestartReport {
+    pub project: String,
+    pub restarted: Vec<StackMember>,
+    pub skipped_protected: Vec<StackMember>,
+    pub failed: Vec<StackMemberFailure>,
+}
+
+impl StackRestartReport {
+    /// The verdict the status rule above gives.
+    pub fn status(&self) -> ActionStatus {
+        todo!("StackRestartReport::status")
+    }
+
+    /// One-line audit text naming every member, e.g.
+    /// `restarted 2 of 3 in stack 'demo' (web-1, worker-1); skipped protected: crabeye-agent-1`.
+    pub fn summary(&self) -> String {
+        todo!("StackRestartReport::summary")
+    }
+}
+
+/// Structured detail attached to a verdict (audit keeps it too).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "kind")]
+#[ts(export)]
+pub enum ActionReport {
+    StackRestart(StackRestartReport),
+}
+
 /// Agent's verdict on one `ExecuteAction`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -80,6 +153,10 @@ pub struct ActionResult {
     pub status: ActionStatus,
     pub message: String,
     pub finished_at_ms: i64,
+    /// Absent on the wire when `None` (Phase 1 agents never send it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub report: Option<ActionReport>,
 }
 
 /// One row of the Hub's `audit_log`.
@@ -96,6 +173,10 @@ pub struct AuditEntry {
     pub reason: String,
     pub status: ActionStatus,
     pub result_message: Option<String>,
+    /// The verdict's structured detail (stack restarts), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub report: Option<ActionReport>,
 }
 
 /// Agent -> Hub frames.
@@ -119,6 +200,24 @@ pub enum AgentMessage {
         processes: Vec<ProcessInfo>,
     },
     ActionResult(ActionResult),
+    /// A module came or went after `Hello` (Docker started, a user bus appeared).
+    CapabilitiesChanged {
+        capabilities: NodeCapabilities,
+    },
+    /// Topic `SystemdUnits`: full list on start, after change signals (debounced) and on resync.
+    SystemdUnits(SystemdUnitsSnapshot),
+    /// Topic `Docker`: full state on start, after Docker events (debounced) and on resync.
+    DockerSnapshot(DockerSnapshot),
+    /// Topic `Logs`.
+    LogBatch(LogBatch),
+    /// Topic `ContainerStats`.
+    ContainerStats(ContainerStats),
+    /// A started topic stopped on its own (journalctl exited, EACCES, container gone).
+    /// The agent does not retry until the hub re-enables the topic.
+    StreamError {
+        topic: StreamTopic,
+        message: String,
+    },
 }
 
 /// Hub -> Agent frames.
@@ -137,6 +236,13 @@ pub enum HubMessage {
     ExecuteAction {
         action_id: String,
         request: ActionRequest,
+    },
+    /// Start (first UI subscriber) or stop (last one left) one on-demand topic.
+    /// Sent only to agents whose `Hello` had `protocol_version >=`
+    /// [`crate::MIN_PROTOCOL_PHASE2`], so a Phase 1 agent never receives it.
+    SetStream {
+        topic: StreamTopic,
+        enabled: bool,
     },
 }
 
@@ -158,8 +264,12 @@ pub struct NodeSummary {
 #[serde(tag = "type", content = "data")]
 #[ts(export)]
 pub enum UiClientMessage {
+    /// Phase 1: the node's process stream.
     SubscribeNode { node_id: String },
     UnsubscribeNode { node_id: String },
+    /// Phase 2: one refcounted topic on a node.
+    Subscribe { node_id: String, topic: StreamTopic },
+    Unsubscribe { node_id: String, topic: StreamTopic },
 }
 
 /// Hub -> UI frames on `/ws/ui`.
@@ -177,6 +287,39 @@ pub enum UiServerMessage {
         processes: Vec<ProcessInfo>,
     },
     Audit(AuditEntry),
+    SystemdUnits {
+        node_id: String,
+        snapshot: SystemdUnitsSnapshot,
+    },
+    DockerSnapshot {
+        node_id: String,
+        snapshot: DockerSnapshot,
+    },
+    LogBatch {
+        node_id: String,
+        batch: LogBatch,
+    },
+    ContainerStats {
+        node_id: String,
+        stats: ContainerStats,
+    },
+    StreamError {
+        node_id: String,
+        topic: StreamTopic,
+        message: String,
+    },
+}
+
+/// How long a `/ws/ui` ticket stays valid.
+pub const WS_TICKET_TTL_MS: u64 = 30_000;
+
+/// Reply of `POST /api/ws-ticket` (UI bearer token required). Open
+/// `/ws/ui?ticket=<ticket>` within `expires_in_ms`; it works once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct WsTicket {
+    pub ticket: String,
+    pub expires_in_ms: u64,
 }
 
 /// Body of `POST /api/nodes/:id/actions`.
@@ -315,6 +458,7 @@ mod tests {
             status: ActionStatus::Denied,
             message: "blocked: protected daemon 'sshd'".into(),
             finished_at_ms: 99,
+            report: None,
         }));
     }
 
@@ -372,6 +516,7 @@ mod tests {
             reason: "test".into(),
             status: ActionStatus::Pending,
             result_message: None,
+            report: None,
         }));
     }
 
@@ -422,5 +567,337 @@ mod tests {
             assert_eq!(ActionStatus::parse(s.as_str()), Some(s));
         }
         assert_eq!(ActionStatus::parse("bogus"), None);
+    }
+
+    // ---- Phase 2 ----------------------------------------------------------
+
+    use crate::docker::{ComposeProjectName, ContainerState, DockerContainerInfo};
+    use crate::streams::{LogLine, LogSource, LogStream};
+    use crate::systemd::{SystemdScopeStatus, UnitName, UnitScope};
+
+    const CID: &str = "4f1c2b3a4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8";
+
+    fn cid() -> ContainerId {
+        ContainerId::parse(CID).expect("id")
+    }
+
+    fn nginx() -> UnitRef {
+        UnitRef {
+            scope: UnitScope::System,
+            name: UnitName::parse("nginx.service").expect("valid"),
+        }
+    }
+
+    fn member(name: &str) -> StackMember {
+        StackMember {
+            id: cid(),
+            name: name.into(),
+        }
+    }
+
+    fn report(restarted: &[&str], skipped: &[&str], failed: &[&str]) -> StackRestartReport {
+        StackRestartReport {
+            project: "demo".into(),
+            restarted: restarted.iter().map(|n| member(n)).collect(),
+            skipped_protected: skipped.iter().map(|n| member(n)).collect(),
+            failed: failed
+                .iter()
+                .map(|n| StackMemberFailure {
+                    id: cid(),
+                    name: (*n).into(),
+                    error: "409 conflict".into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn phase2_action_wire_shapes() {
+        let unit = ActionRequest::SystemdUnit {
+            unit: UnitRef {
+                scope: UnitScope::User { uid: 1000 },
+                name: UnitName::parse("orca.service").expect("valid"),
+            },
+            action: SystemdUnitAction::Restart,
+        };
+        assert_eq!(
+            encode(&unit).expect("encode"),
+            r#"{"kind":"SystemdUnit","unit":{"scope":{"kind":"User","uid":1000},"name":"orca.service"},"action":"restart"}"#
+        );
+        let stack = ActionRequest::DockerStackRestart(DockerStackRestart {
+            project: ComposeProjectName::parse("demo").expect("valid"),
+        });
+        assert_eq!(
+            encode(&stack).expect("encode"),
+            r#"{"kind":"DockerStackRestart","project":"demo"}"#
+        );
+        let ctr = ActionRequest::DockerContainer {
+            id: cid(),
+            name: "demo-web-1".into(),
+            action: DockerContainerAction::Stop,
+        };
+        assert_eq!(
+            encode(&ctr).expect("encode"),
+            format!(r#"{{"kind":"DockerContainer","id":"{CID}","name":"demo-web-1","action":"stop"}}"#)
+        );
+        for r in [unit, stack, ctr] {
+            round_trip(r);
+        }
+    }
+
+    #[test]
+    fn phase2_action_types() {
+        assert_eq!(
+            ActionRequest::SystemdUnit {
+                unit: nginx(),
+                action: SystemdUnitAction::Reload
+            }
+            .action_type(),
+            "SystemdUnit(reload)"
+        );
+        assert_eq!(
+            ActionRequest::DockerContainer {
+                id: cid(),
+                name: "w".into(),
+                action: DockerContainerAction::Restart
+            }
+            .action_type(),
+            "DockerContainer(restart)"
+        );
+        assert_eq!(
+            ActionRequest::DockerStackRestart(DockerStackRestart {
+                project: ComposeProjectName::parse("demo").expect("valid")
+            })
+            .action_type(),
+            "DockerStackRestart"
+        );
+    }
+
+    #[test]
+    fn requests_with_invalid_targets_do_not_decode() {
+        for bad in [
+            r#"{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"$(reboot).service"},"action":"stop"}"#,
+            r#"{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"-H.service"},"action":"stop"}"#,
+            r#"{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"nginx.service"},"action":"mask"}"#,
+            r#"{"kind":"SystemdUnit","unit":{"scope":{"kind":"User","uid":-1},"name":"nginx.service"},"action":"stop"}"#,
+            r#"{"kind":"DockerContainer","id":"web-1","name":"web-1","action":"stop"}"#,
+            r#"{"kind":"DockerContainer","id":"4f1c2b3a4d5e","name":"web-1","action":"stop"}"#,
+            r#"{"kind":"DockerStackRestart","project":"a b"}"#,
+            r#"{"kind":"DockerRun","image":"alpine"}"#,
+            r#"{"kind":"DockerExec","id":"x","cmd":["sh"]}"#,
+        ] {
+            assert!(decode::<ActionRequest>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn stack_report_status_rule() {
+        assert_eq!(report(&["web-1"], &[], &[]).status(), ActionStatus::Succeeded);
+        assert_eq!(
+            report(&["web-1"], &["crabeye-agent-1"], &[]).status(),
+            ActionStatus::Succeeded
+        );
+        assert_eq!(
+            report(&["web-1"], &[], &["db-1"]).status(),
+            ActionStatus::Failed
+        );
+        assert_eq!(report(&[], &[], &["db-1"]).status(), ActionStatus::Failed);
+        assert_eq!(
+            report(&[], &["crabeye-agent-1"], &[]).status(),
+            ActionStatus::Denied
+        );
+        assert_eq!(report(&[], &[], &[]).status(), ActionStatus::Failed);
+    }
+
+    #[test]
+    fn stack_report_summary_names_every_member() {
+        let s = report(&["web-1", "worker-1"], &["crabeye-agent-1"], &["db-1"]).summary();
+        for needle in ["demo", "web-1", "worker-1", "crabeye-agent-1", "db-1", "409 conflict"] {
+            assert!(s.contains(needle), "{needle} missing from {s}");
+        }
+        assert!(s.contains("skipped protected"), "{s}");
+        let none = report(&[], &["crabeye-agent-1"], &[]).summary();
+        assert!(none.contains("crabeye-agent-1"), "{none}");
+    }
+
+    #[test]
+    fn action_result_report_is_optional_on_the_wire() {
+        // Phase 1 shape (no `report`) still decodes.
+        let old = r#"{"action_id":"a","status":"succeeded","message":"ok","finished_at_ms":1}"#;
+        let r: ActionResult = decode(old).expect("decode");
+        assert_eq!(r.report, None);
+        assert_eq!(encode(&r).expect("encode"), old);
+        let with = ActionResult {
+            report: Some(ActionReport::StackRestart(report(&["web-1"], &[], &[]))),
+            ..r
+        };
+        let text = encode(&with).expect("encode");
+        assert!(text.contains(r#""report":{"kind":"StackRestart","project":"demo""#), "{text}");
+        round_trip(AgentMessage::ActionResult(with));
+    }
+
+    #[test]
+    fn phase2_agent_messages_round_trip() {
+        round_trip(AgentMessage::CapabilitiesChanged {
+            capabilities: NodeCapabilities::phase1(ModuleState::Available),
+        });
+        round_trip(AgentMessage::SystemdUnits(SystemdUnitsSnapshot {
+            ts_unix_ms: 1,
+            scopes: vec![SystemdScopeStatus {
+                scope: UnitScope::System,
+                state: ModuleState::Unavailable,
+                detail: Some("no /run/dbus/system_bus_socket".into()),
+            }],
+            units: vec![],
+            skipped_invalid_names: 0,
+            truncated: 0,
+        }));
+        round_trip(AgentMessage::DockerSnapshot(DockerSnapshot {
+            ts_unix_ms: 1,
+            state: ModuleState::Restricted,
+            detail: Some("EACCES on /var/run/docker.sock".into()),
+            engine_version: None,
+            containers: vec![DockerContainerInfo {
+                id: cid(),
+                name: "crabeye-agent".into(),
+                image: "crabeye/agent".into(),
+                state: ContainerState::Running,
+                status: "Up".into(),
+                health: None,
+                created_unix_ms: 0,
+                pid: None,
+                restart_count: 2,
+                compose_project: None,
+                compose_service: None,
+                ports: vec![],
+                protected_reason: Some("name starts with crabeye-".into()),
+            }],
+            stacks: vec![],
+        }));
+        round_trip(AgentMessage::LogBatch(LogBatch {
+            source: LogSource::Unit { unit: nginx() },
+            seq: 0,
+            lines: vec![LogLine {
+                ts_unix_ms: None,
+                stream: LogStream::Journal,
+                priority: Some(3),
+                text: "failed".into(),
+                truncated: false,
+            }],
+            dropped_lines: 0,
+        }));
+        round_trip(AgentMessage::ContainerStats(ContainerStats {
+            id: cid(),
+            ts_unix_ms: 1,
+            cpu_pct: 3.5,
+            mem_used_bytes: 1,
+            mem_limit_bytes: 2,
+            net_rx_bytes: 3,
+            net_tx_bytes: 4,
+            blk_read_bytes: 5,
+            blk_write_bytes: 6,
+            pids: 7,
+        }));
+        round_trip(AgentMessage::StreamError {
+            topic: StreamTopic::Docker,
+            message: "docker socket closed".into(),
+        });
+    }
+
+    #[test]
+    fn phase2_hub_and_ui_messages_round_trip() {
+        let topic = StreamTopic::Logs {
+            source: LogSource::Unit { unit: nginx() },
+        };
+        round_trip(HubMessage::SetStream {
+            topic: topic.clone(),
+            enabled: true,
+        });
+        assert_eq!(
+            encode(&HubMessage::SetStream {
+                topic: StreamTopic::SystemdUnits,
+                enabled: false
+            })
+            .expect("encode"),
+            r#"{"type":"SetStream","data":{"topic":{"kind":"SystemdUnits"},"enabled":false}}"#
+        );
+        round_trip(UiClientMessage::Subscribe {
+            node_id: "n".into(),
+            topic: topic.clone(),
+        });
+        round_trip(UiClientMessage::Unsubscribe {
+            node_id: "n".into(),
+            topic: topic.clone(),
+        });
+        round_trip(UiServerMessage::LogBatch {
+            node_id: "n".into(),
+            batch: LogBatch {
+                source: LogSource::Container { id: cid() },
+                seq: 3,
+                lines: vec![],
+                dropped_lines: 42,
+            },
+        });
+        round_trip(UiServerMessage::StreamError {
+            node_id: "n".into(),
+            topic,
+            message: "journalctl: permission denied".into(),
+        });
+        round_trip(UiServerMessage::SystemdUnits {
+            node_id: "n".into(),
+            snapshot: SystemdUnitsSnapshot {
+                ts_unix_ms: 1,
+                scopes: vec![],
+                units: vec![],
+                skipped_invalid_names: 0,
+                truncated: 0,
+            },
+        });
+        round_trip(UiServerMessage::DockerSnapshot {
+            node_id: "n".into(),
+            snapshot: DockerSnapshot {
+                ts_unix_ms: 1,
+                state: ModuleState::Unavailable,
+                detail: None,
+                engine_version: None,
+                containers: vec![],
+                stacks: vec![],
+            },
+        });
+        round_trip(UiServerMessage::ContainerStats {
+            node_id: "n".into(),
+            stats: ContainerStats {
+                id: cid(),
+                ts_unix_ms: 1,
+                cpu_pct: 0.0,
+                mem_used_bytes: 0,
+                mem_limit_bytes: 0,
+                net_rx_bytes: 0,
+                net_tx_bytes: 0,
+                blk_read_bytes: 0,
+                blk_write_bytes: 0,
+                pids: 0,
+            },
+        });
+    }
+
+    #[test]
+    fn phase1_ui_subscribe_shape_is_unchanged() {
+        assert_eq!(
+            encode(&UiClientMessage::SubscribeNode {
+                node_id: "n".into()
+            })
+            .expect("encode"),
+            r#"{"type":"SubscribeNode","data":{"node_id":"n"}}"#
+        );
+    }
+
+    #[test]
+    fn ws_ticket_shape() {
+        assert_eq!(WS_TICKET_TTL_MS, 30_000);
+        round_trip(WsTicket {
+            ticket: "ce_wst_abc".into(),
+            expires_in_ms: WS_TICKET_TTL_MS,
+        });
     }
 }

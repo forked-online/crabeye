@@ -553,6 +553,7 @@ async fn audit_pending_is_written_before_dispatch() {
             status: ActionStatus::Denied,
             message: "blocked: protected remote-access daemon 'sshd' (pid 812)".into(),
             finished_at_ms: 5,
+            report: None,
         }),
     )
     .await;

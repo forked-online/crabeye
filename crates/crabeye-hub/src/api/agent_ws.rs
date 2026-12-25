@@ -161,6 +161,13 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                     Ok(AgentMessage::ActionResult(r)) => {
                         st.broker.on_action_result(r);
                     }
+                    // Phase 2 frames: broker routing lands with the hub milestone.
+                    Ok(AgentMessage::CapabilitiesChanged { .. }
+                        | AgentMessage::SystemdUnits(_)
+                        | AgentMessage::DockerSnapshot(_)
+                        | AgentMessage::LogBatch(_)
+                        | AgentMessage::ContainerStats(_)
+                        | AgentMessage::StreamError { .. }) => {}
                     Err(e) => {
                         tracing::warn!(node = %node.name, "invalid agent frame: {e}");
                         break;

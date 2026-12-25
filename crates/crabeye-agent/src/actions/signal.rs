@@ -129,6 +129,8 @@ impl<S: SignalSender> ActionHandler for SignalGuard<S> {
                 start_time_ticks,
                 signal,
             } => Some(self.signal(*pid, *start_time_ticks, *signal)),
+            // Units, containers and stacks belong to the Phase 2 handlers.
+            _ => None,
         }
     }
 }

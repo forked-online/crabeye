@@ -80,6 +80,8 @@ async fn session(st: AppState, socket: WebSocket) {
                         }
                         None
                     }
+                    // Phase 2 topics: refcounted routing lands with the hub milestone.
+                    Ok(UiClientMessage::Subscribe { .. } | UiClientMessage::Unsubscribe { .. }) => None,
                     Err(_) => break,
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,

@@ -65,6 +65,7 @@ impl ActionRunner {
             status: verdict.status,
             message: verdict.message,
             finished_at_ms: now_unix_ms(),
+            report: None,
         }
     }
 }

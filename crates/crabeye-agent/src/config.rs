@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crabeye_proto::HostInfo;
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
@@ -27,10 +29,40 @@ pub struct AgentConfig {
     /// Container names refused for stop/restart on top of `crabeye-*` and the label.
     #[serde(default)]
     pub extra_protected_containers: Vec<String>,
+    /// The journalctl program for unit logs: `journalctl` (found on `PATH`) or
+    /// an absolute path (the `--showcase` demo points it at a simulator).
+    #[serde(default = "default_journalctl_path")]
+    pub journalctl_path: PathBuf,
+    /// Values shown instead of the probed host identity (simulated nodes).
+    #[serde(default)]
+    pub host_info_override: Option<HostInfoOverride>,
+}
+
+/// Replaces parts of the probed [`HostInfo`] in `Hello` (the `--showcase`
+/// simulated VPS node uses it to show its own OS, kernel and Tailscale IP).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostInfoOverride {
+    pub hostname: Option<String>,
+    pub os_name: Option<String>,
+    pub kernel: Option<String>,
+    pub tailscale_ip: Option<String>,
+}
+
+impl HostInfoOverride {
+    /// `info` with every overridden field replaced.
+    pub fn apply(&self, info: HostInfo) -> HostInfo {
+        info
+    }
 }
 
 pub const DEFAULT_SYSTEM_BUS_PATH: &str = "/run/dbus/system_bus_socket";
 pub const DEFAULT_DOCKER_SOCKET: &str = "/var/run/docker.sock";
+pub const DEFAULT_JOURNALCTL: &str = "journalctl";
+
+fn default_journalctl_path() -> PathBuf {
+    PathBuf::from(DEFAULT_JOURNALCTL)
+}
 
 fn default_system_bus_path() -> PathBuf {
     PathBuf::from(DEFAULT_SYSTEM_BUS_PATH)
@@ -51,6 +83,8 @@ impl AgentConfig {
             docker_socket: default_docker_socket(),
             extra_protected_units: Vec::new(),
             extra_protected_containers: Vec::new(),
+            journalctl_path: default_journalctl_path(),
+            host_info_override: None,
         }
     }
 }

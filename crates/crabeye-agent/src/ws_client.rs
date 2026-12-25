@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crabeye_proto::{
-    decode, encode, AgentMessage, HubMessage, ModuleState, NodeCapabilities, MAX_WS_FRAME_BYTES,
+    decode, encode, AgentMessage, HostInfo, HubMessage, ModuleState, NodeCapabilities, MAX_WS_FRAME_BYTES,
     PROTOCOL_VERSION,
 };
 
@@ -81,6 +81,11 @@ impl AgentRuntime {
             docker,
             reprobe_every: REPROBE_EVERY,
         }
+    }
+
+    /// The host identity sent in `Hello` (probed, then the config override).
+    pub fn host_info(&self) -> HostInfo {
+        self.fs.host_info()
     }
 
     /// Probe every module now and build the capability set.

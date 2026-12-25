@@ -4,6 +4,7 @@ One self-contained HTML tour per feature or module, so collaborators can learn a
 
 | Feature | Tour | Covers |
 |---|---|---|
+| Phase 1: processes & permissions | [tour](Phase1-Processes/tour.html) | Fleet vitals, process/capability inspector, guarded SIGTERM, audit log |
 
 ## What a tour contains
 1. **Verdict**: the headline result in numbers.

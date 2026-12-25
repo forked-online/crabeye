@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crabeye Phase 1 tour: processes, permissions and guarded signals</title>
+<style>
+  :root { --bg:#0b0f17; --card:#111827; --line:#1f2937; --ink:#e5e7eb; --muted:#94a3b8; --ok:#34d399; --warn:#fbbf24; --accent:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 system-ui, -apple-system, Segoe UI, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 28px 18px 60px; }
+  h1 { font-size: 26px; margin: 0 0 6px; } h2 { font-size: 19px; margin: 34px 0 10px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  .verdict { display:grid; grid-template-columns: repeat(auto-fit, minmax(180px,1fr)); gap:10px; margin:18px 0; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .kpi b { display:block; font-size:22px; color:var(--ok); }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  pre { background:#05080d; border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; }
+  table { border-collapse: collapse; width:100%; font-size:14px; } td, th { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  th { background:var(--card); }
+  figure { margin: 14px 0; } figure img { max-width:100%; border:1px solid var(--line); border-radius:8px; display:block; }
+  figcaption { color:var(--muted); font-size:13px; margin-top:4px; }
+  .muted { color: var(--muted); } .warn { color: var(--warn); } a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+<h1>Phase 1 tour: processes, Linux permissions and guarded signals</h1>
+<p class="muted">Epic #2 (issues #3 to #7), pull request #8. Verified 2026-12-25 on Node v26.8.2 and Rust 1.100.1, unprivileged.</p>
+
+<h2>1. Verdict</h2>
+<div class="verdict">
+  <div class="kpi"><b>121 / 121</b>Rust tests pass, clippy clean</div>
+  <div class="kpi"><b>50 / 50</b>UI tests pass on Node 26.8.2 (1 env-gated live test skipped)</div>
+  <div class="kpi"><b>10 / 10</b><code>scripts/demo.sh --check</code> live checks</div>
+  <div class="kpi"><b>95 px</b>row height of a 41-capability root process (was about 900 px)</div>
+</div>
+
+<h2>2. Feature</h2>
+<p>One live view of every process on a node: owner, risk tier, effective Linux capabilities, sandbox state and listening ports with network exposure. An operator can stop a process, but only through a confirmation modal, an audit entry written by the hub before dispatch, and agent-side guardrails (PID reuse check by <code>(pid, start_time_ticks)</code>, protected daemons, pid 1, the agent itself).</p>
+<p>Design decisions: <a href="../../agent-context/decisions/2026-12-25-architecture-and-phase1.md">architecture and Phase 1 ADR (D1 to D8)</a>.</p>
+
+<h2>3. Technical</h2>
+<pre>browser UI (apps/ui) ──REST + /ws/ui──▶ crabeye-hub (Axum, SQLite WAL, audit_log)
+                                          ▲ /ws/agent (agent dials out, Bearer token)
+                                    crabeye-agent (/proc readers, SignalGuard)</pre>
+<table>
+  <tr><th>Area</th><th>Code</th></tr>
+  <tr><td>Wire types, capability decoding, exposure and risk classifiers</td><td><code>crates/crabeye-proto/src/</code></td></tr>
+  <tr><td>/proc collectors, unprivileged <code>Restricted</code> fallback</td><td><code>crates/crabeye-agent/src/procfs/</code></td></tr>
+  <tr><td>Guarded signal action</td><td><code>crates/crabeye-agent/src/actions/signal.rs</code></td></tr>
+  <tr><td>Hub REST, WebSockets, broker, SQLite</td><td><code>crates/crabeye-hub/src/</code></td></tr>
+  <tr><td>Process table with compact capability chips</td><td><code>apps/ui/src/components/ProcessPermissionsTable.tsx</code></td></tr>
+  <tr><td>Confirmation modal and audit drawer</td><td><code>apps/ui/src/components/ActionConfirmModal.tsx</code>, <code>AuditLogDrawer.tsx</code></td></tr>
+</table>
+
+<h2>4. Tests</h2>
+<pre>$ cargo clippy --workspace --all-targets -- -D warnings   # 0 warnings
+$ cargo test --workspace                                   # 121 passed, 0 failed
+$ cd apps/ui &amp;&amp; node -v &amp;&amp; pnpm exec tsc --noEmit &amp;&amp; pnpm test
+v26.8.2
+ Tests  50 passed | 1 skipped (51)
+$ ./scripts/demo.sh --check
+==&gt; All checks passed</pre>
+<p class="muted">UI tests live beside each component (<code>*.test.tsx</code>); Rust tests in each crate's <code>tests/</code> folder and modules.</p>
+
+<h2>5. Staging evidence</h2>
+<p class="muted">Live headless Chromium 158 against a real host's <code>/proc</code>, demo run unprivileged. Screenshots show only demo-owned processes (the hub, the agent and a disposable <code>sleep 300</code>); the capability crops show chips only.</p>
+<table>
+  <tr><th>Check</th><th>Expected</th><th>Observed</th></tr>
+  <tr><td>Fleet card vitals</td><td>Real OS, kernel, CPU, RAM, load</td><td>Matched <code>/proc/loadavg</code> and <code>/proc/meminfo</code></td></tr>
+  <tr><td>Full-capability root row</td><td>At most 4 chips plus "+N more"</td><td>4 chips, "+37 more", 95 px; expands to 41 chips and back</td></tr>
+  <tr><td>Protected daemons</td><td>No Stop button; agent refuses via API too</td><td>"Protected" on hub and agent rows; pid 1 and agent PID denied by the API</td></tr>
+  <tr><td>Stop flow</td><td>Modal with exact PID, ticks, user, command; SIGTERM kills the target</td><td>SUCCEEDED, row removed, <code>kill -0</code> fails afterwards</td></tr>
+  <tr><td>Audit log</td><td>Persisted entry in the drawer</td><td>SUCCEEDED entry with reason and actor</td></tr>
+  <tr><td>Phone layout (390 px)</td><td>No page-level sideways scroll</td><td>Page width 390 of 390; the table scrolls inside its own box</td></tr>
+</table>
+<figure><img src="img/01-fleet-vitals.webp" alt="Fleet sidebar with live vitals, KPI cards and the Restricted banner"><figcaption>Fleet sidebar with live vitals, KPI cards and the SocketVisibility::Restricted banner (unprivileged agent).</figcaption></figure>
+<figure><img src="img/02-protected-rows.webp" alt="crabeye-hub and crabeye-agent rows marked Protected"><figcaption>Hub and agent rows are Protected: no Stop button.</figcaption></figure>
+<figure><img src="img/03-compact-caps.webp" alt="Four capability chips and a +37 more toggle"><figcaption>41-capability root row: high-privilege chips first, then "+37 more".</figcaption></figure>
+<figure><img src="img/04-expanded-caps.webp" alt="All 41 capability chips expanded"><figcaption>Expanded with "Show less".</figcaption></figure>
+<figure><img src="img/05-confirm-modal.webp" alt="Confirmation modal for sleep 300"><figcaption>Confirmation modal for the disposable <code>sleep 300</code>.</figcaption></figure>
+<figure><img src="img/06-audit-drawer.webp" alt="Audit drawer with a SUCCEEDED entry"><figcaption>Audit drawer after SIGTERM.</figcaption></figure>
+
+<h2>6. Findings and gaps</h2>
+<ul>
+  <li>The UI WebSocket still sends the token as a query parameter; a single-use ticket replaces it in Phase 2.</li>
+  <li>The modal's default audit reason is demo text; it becomes a placeholder in Phase 2.</li>
+  <li>Tauri shell not built and the VPS side-by-side check not done (see <a href="../../agent-context/KNOWN-GAPS.md">KNOWN-GAPS</a>).</li>
+</ul>
+</main>
+</body>
+</html>

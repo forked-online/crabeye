@@ -362,6 +362,32 @@ async fn database_fault_during_auth_is_503_not_401() {
 }
 
 #[tokio::test]
+async fn fleet_database_fault_is_an_error_not_an_empty_fleet() {
+    // An empty list would tell every UI that all nodes vanished.
+    let hub = start_hub().await;
+    let c = reqwest::Client::new();
+    let ok = c
+        .get(hub.http("/api/nodes"))
+        .bearer_auth(&hub.ui_token)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(ok.status().as_u16(), 200);
+    let raw = rusqlite::Connection::open(hub._dir.path().join("hub.db")).expect("raw db");
+    raw.execute_batch("DROP TABLE vitals_samples; DROP TABLE audit_log; DROP TABLE nodes;")
+        .expect("break schema");
+    let res = c
+        .get(hub.http("/api/nodes"))
+        .bearer_auth(&hub.ui_token)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(res.status().as_u16(), 500);
+    let body = res.text().await.expect("body");
+    assert!(!body.contains("no such table"), "database text must not leak: {body}");
+}
+
+#[tokio::test]
 async fn hello_vitals_and_refcounted_process_stream() {
     let hub = start_hub().await;
     let mut agent = fake_agent(&hub).await;

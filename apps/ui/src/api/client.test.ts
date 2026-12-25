@@ -67,4 +67,13 @@ describe("createHubApi", () => {
     expect(err.status).toBe(502);
     expect(err.message).toBe("502 Bad Gateway");
   });
+
+  it("trims long plain-text error bodies and collapses whitespace", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("  busy\n\n  " + "y".repeat(400), { status: 503, statusText: "Service Unavailable" })));
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    const err = (await api.listNodes().catch((e: unknown) => e)) as Error;
+    expect(err.message.startsWith("503 busy yyy")).toBe(true);
+    expect(err.message.length).toBeLessThanOrEqual(4 + 160 + 1);
+    expect(err.message.endsWith("…")).toBe(true);
+  });
 });

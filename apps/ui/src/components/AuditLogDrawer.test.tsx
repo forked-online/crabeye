@@ -69,4 +69,9 @@ describe("AuditLogDrawer", () => {
     expect(document.activeElement).toBe(opener);
     opener.remove();
   });
+
+  it("is inert while a modal is open on top of it", () => {
+    render(<AuditLogDrawer open blocked entries={ENTRIES} nodeNames={{}} onClose={() => {}} />);
+    expect(screen.getByTestId("audit-drawer")).toHaveAttribute("inert");
+  });
 });

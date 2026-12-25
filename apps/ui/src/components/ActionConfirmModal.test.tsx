@@ -246,4 +246,14 @@ describe("ActionConfirmModal", () => {
     opener.remove();
     fallback.remove();
   });
+
+  it("keeps Tab and Shift+Tab on the dialog while every control is locked for a dispatch", () => {
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    const dialog = screen.getByRole("dialog");
+    expect(document.activeElement).toBe(dialog);
+    expect(fireEvent.keyDown(document, { key: "Tab" })).toBe(false); // default prevented
+    expect(document.activeElement).toBe(dialog);
+    expect(fireEvent.keyDown(document, { key: "Tab", shiftKey: true })).toBe(false);
+    expect(document.activeElement).toBe(dialog);
+  });
 });

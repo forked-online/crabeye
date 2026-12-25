@@ -359,6 +359,47 @@ describe("App", () => {
     expect(screen.queryByText("Failed to fetch")).toBeNull();
   });
 
+  it("does not re-target an open modal before anything is sent", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    const other = PROCESSES.find((p) => p.pid !== 6819 && !p.protected)!;
+    fireEvent.click(within(screen.getByTestId(`proc-row-${other.pid}`)).getByRole("button", { name: "Stop" }));
+    expect(screen.getByTestId("modal-meta")).toHaveTextContent("PID: 6819");
+  });
+
+  it("keeps the modal usable (never a locked page) when its node disappears from the fleet", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    api.push({ type: "Fleet", data: { nodes: NODES.filter((n) => n.id !== "n-1") } });
+    // Still the same modal, Confirm locked with a reason, and Cancel gets the page back.
+    expect(screen.getByTestId("modal-meta")).toHaveTextContent("PID: 6819");
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
+    expect(within(screen.getByRole("dialog")).getByText(/Node removed from the fleet/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.querySelector(".shell")).not.toHaveAttribute("inert");
+    expect(document.querySelector("header.topbar")).not.toHaveAttribute("inert");
+  });
+
+  it("makes the audit drawer inert while the modal is open", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    fireEvent.click(screen.getByRole("button", { name: /Audit Log/ }));
+    fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    expect(screen.getByTestId("audit-drawer")).toHaveAttribute("inert");
+  });
+
   it("re-subscribes when another node is selected", async () => {
     const api = fakeApi();
     render(<App api={api} />);

@@ -209,3 +209,56 @@ fn audit_lifecycle_pending_then_final() {
     assert_eq!(list[0].status, ActionStatus::Denied);
     assert_eq!(db.audit_list(1).expect("list").len(), 1);
 }
+
+// ---- Phase 2: migration 2 (verdict reports) ---------------------------------
+
+#[test]
+fn migration_2_adds_reports_and_keeps_phase1_rows() {
+    use crabeye_proto::{
+        ActionReport, ActionRequest, ActionStatus, ComposeProjectName, ContainerId,
+        DockerStackRestart, StackMember, StackRestartReport,
+    };
+    let dir = tempfile::tempdir().expect("tmp");
+    let path = dir.path().join("hub.db");
+    // A Phase 1 database: schema 1 and one finished SignalProcess row.
+    {
+        let raw = rusqlite::Connection::open(&path).expect("raw");
+        raw.execute_batch(
+            "CREATE TABLE nodes (id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, token_hash BLOB NOT NULL, revoked_at INTEGER, os_name TEXT, kernel TEXT, arch TEXT, tailscale_ip TEXT, host_info_json TEXT, capabilities_json TEXT, last_seen_ms INTEGER, online INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE ui_tokens (id TEXT PRIMARY KEY, label TEXT NOT NULL, token_hash BLOB NOT NULL, created_at_ms INTEGER NOT NULL, revoked_at_ms INTEGER);
+             CREATE TABLE vitals_samples (node_id TEXT NOT NULL, ts_ms INTEGER NOT NULL, cpu_pct REAL NOT NULL, load_1m REAL NOT NULL, mem_used_bytes INTEGER NOT NULL, mem_total_bytes INTEGER NOT NULL, swap_used_bytes INTEGER NOT NULL, uptime_secs INTEGER NOT NULL, PRIMARY KEY (node_id, ts_ms));
+             CREATE TABLE audit_log (id TEXT PRIMARY KEY, created_at_ms INTEGER NOT NULL, finished_at_ms INTEGER, actor TEXT NOT NULL, node_id TEXT NOT NULL, action_type TEXT NOT NULL, target_json TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL, result_message TEXT);
+             CREATE INDEX audit_log_created ON audit_log (created_at_ms);
+             INSERT INTO audit_log VALUES ('old', 1, 2, 'ui-token:demo', 'n1', 'SignalProcess(SIGTERM)', '{\"kind\":\"SignalProcess\",\"pid\":5,\"start_time_ticks\":7,\"signal\":\"SIGTERM\"}', 'r', 'succeeded', 'ok');
+             PRAGMA user_version = 1;",
+        )
+        .expect("phase 1 schema");
+    }
+    let db = Db::open(&path).expect("open migrates");
+    assert_eq!(db.schema_version().expect("v"), 2);
+    let old = db.audit_get("old").expect("db").expect("row");
+    assert_eq!(old.status, ActionStatus::Succeeded);
+    assert_eq!(old.report, None, "Phase 1 rows have no report");
+
+    let id = ContainerId::parse(&"ab".repeat(32)).expect("id");
+    let req = ActionRequest::DockerStackRestart(DockerStackRestart {
+        project: ComposeProjectName::parse("demo").expect("p"),
+    });
+    let pending = db.audit_create_pending("ui-token:demo", "n1", &req, "restart demo").expect("pending");
+    assert_eq!(pending.report, None);
+    let report = ActionReport::StackRestart(StackRestartReport {
+        project: "demo".into(),
+        restarted: vec![StackMember { id: id.clone(), name: "demo-web-1".into() }],
+        skipped_protected: vec![],
+        failed: vec![],
+    });
+    let done = db
+        .audit_finalize_with_report(&pending.id, ActionStatus::Succeeded, "restarted 1 of 1", 9, Some(&report))
+        .expect("finalize");
+    assert_eq!(done.report.as_ref(), Some(&report));
+    assert_eq!(db.audit_list(10).expect("list")[0].report.as_ref(), Some(&report));
+    assert!(
+        db.audit_finalize_with_report(&pending.id, ActionStatus::Failed, "again", 10, None).is_err(),
+        "still finalized exactly once"
+    );
+}

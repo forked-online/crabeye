@@ -1,6 +1,6 @@
 //! Audit log lifecycle: `pending` is written BEFORE dispatch, then finalized.
 
-use crabeye_proto::{ActionRequest, ActionStatus, AuditEntry};
+use crabeye_proto::{ActionReport, ActionRequest, ActionStatus, AuditEntry};
 use rusqlite::{params, OptionalExtension, Row};
 
 use super::{new_id, now_ms, Db, DbError};
@@ -89,6 +89,18 @@ impl Db {
         }
         self.audit_get(id)?
             .ok_or_else(|| DbError::NotFound(id.to_string()))
+    }
+
+    /// P2-M5 red: the report is not persisted yet.
+    pub fn audit_finalize_with_report(
+        &self,
+        id: &str,
+        status: ActionStatus,
+        message: &str,
+        finished_at_ms: i64,
+        _report: Option<&ActionReport>,
+    ) -> Result<AuditEntry, DbError> {
+        self.audit_finalize(id, status, message, finished_at_ms)
     }
 
     pub fn audit_get(&self, id: &str) -> Result<Option<AuditEntry>, DbError> {

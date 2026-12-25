@@ -29,6 +29,9 @@ export interface HubApi {
  */
 export const REQUEST_TIMEOUT_MS = 15_000;
 
+/** P2-M5 red: stack restarts use the ordinary timeout for now. */
+export const STACK_RESTART_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
+
 export class HubError extends Error {
   constructor(
     readonly status: number,

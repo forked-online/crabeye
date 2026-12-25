@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createHubApi, REQUEST_TIMEOUT_MS } from "./client";
+import { createHubApi, REQUEST_TIMEOUT_MS, STACK_RESTART_TIMEOUT_MS } from "./client";
 
 describe("createHubApi", () => {
   afterEach(() => {
@@ -75,5 +75,103 @@ describe("createHubApi", () => {
     expect(err.message.startsWith("503 busy yyy")).toBe(true);
     expect(err.message.length).toBeLessThanOrEqual(4 + 160 + 1);
     expect(err.message.endsWith("…")).toBe(true);
+  });
+});
+
+describe("live connection (ws-ticket)", () => {
+  class FakeWebSocket {
+    static OPEN = 1;
+    static instances: FakeWebSocket[] = [];
+    readyState = 0;
+    sent: string[] = [];
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor(readonly url: string) {
+      FakeWebSocket.instances.push(this);
+    }
+    send(data: string) {
+      this.sent.push(data);
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    FakeWebSocket.instances = [];
+  });
+
+  it("fetches a single-use ticket with the bearer header and never puts the token in the URL", async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ ticket: "ce_wst_abc", expires_in_ms: 30000 }), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const api = createHubApi("http://hub.test/", "ce_ui_secret");
+    const conn = api.connect({ onMessage: () => {} });
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://hub.test/api/ws-ticket");
+    expect(init.method).toBe("POST");
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer ce_ui_secret");
+    const ws = FakeWebSocket.instances[0]!;
+    expect(ws.url).toBe("ws://hub.test/ws/ui?ticket=ce_wst_abc");
+    expect(ws.url).not.toContain("ce_ui_secret");
+    expect(ws.url).not.toContain("token=");
+    conn.close();
+  });
+
+  it("gets a fresh ticket for every reconnect", async () => {
+    vi.useFakeTimers();
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ticket: `ce_wst_${++n}`, expires_in_ms: 30000 }), { status: 200 })));
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    const onClose = vi.fn();
+    const conn = api.connect({ onMessage: () => {}, onClose });
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    FakeWebSocket.instances[0]!.onclose?.();
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2100);
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    expect(FakeWebSocket.instances[1]!.url).toBe("ws://hub.test/ws/ui?ticket=ce_wst_2");
+    conn.close();
+  });
+
+  it("treats a refused ticket like a dropped socket (the app then checks the token) and opens nothing", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("unauthorized", { status: 401 })));
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const api = createHubApi("http://hub.test", "ce_ui_revoked");
+    const onClose = vi.fn();
+    const conn = api.connect({ onMessage: () => {}, onClose });
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(FakeWebSocket.instances).toHaveLength(0);
+    conn.close();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+
+  it("gives a stack restart longer than the hub's 60 s stack wait", async () => {
+    expect(STACK_RESTART_TIMEOUT_MS).toBeGreaterThan(60_000);
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_url: string, init?: RequestInit) => new Promise((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new DOMException("aborted", "AbortError"))))),
+    );
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    const outcome = api
+      .submitAction("n-1", { request: { kind: "DockerStackRestart", project: "demo" }, reason: "r" })
+      .then(
+        () => "resolved",
+        (e: unknown) => e,
+      );
+    let settled = false;
+    void outcome.then(() => (settled = true));
+    await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS + 10);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(STACK_RESTART_TIMEOUT_MS);
+    expect(((await outcome) as Error).message).toMatch(/no answer within 65 s/);
   });
 });

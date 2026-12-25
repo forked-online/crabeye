@@ -15,6 +15,9 @@ use crate::db::now_ms;
 
 const MAX_REASON_CHARS: usize = 500;
 
+/// Audit message for a Phase 2 action aimed at a Phase 1 agent (P2-M5 red: unused).
+pub const AGENT_TOO_OLD: &str = "agent too old for this action; nothing was dispatched";
+
 fn internal(e: impl std::fmt::Display) -> Response {
     tracing::error!("internal error: {e}");
     (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()

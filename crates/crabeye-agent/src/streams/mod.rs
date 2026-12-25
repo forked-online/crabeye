@@ -4,7 +4,16 @@
 //! Backpressure: log lines go into a bounded [`ring::LogRing`] (drop oldest,
 //! cumulative `dropped_lines`); a 100 ms batcher sends at most one
 //! `LogBatch` of at most 64 KiB per tick, and only when the bounded stream
-//! lane has room. Snapshots use the ordinary (unbounded) lane.
+//! lane has room (a slot is reserved before lines leave the ring, so nothing
+//! popped is ever lost uncounted). Unit and Docker snapshots go to a
+//! latest-only [`LatestLane`] in a hub session (a slow hub gets the newest
+//! snapshot, never a queue of stale ones); errors and results use the
+//! ordinary (unbounded) lane.
+//!
+//! Every stream start has its own epoch (see [`batcher::next_epoch`]). A
+//! container log stream that Docker ends (the container stopped) sends
+//! [`CONTAINER_STOPPED_NOTICE`] and re-attaches with a new epoch when the
+//! container runs again; the UI de-duplicates the repeated tail.
 
 pub mod batcher;
 pub mod ring;
@@ -12,20 +21,20 @@ pub mod ring;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::stream::{self, BoxStream};
 use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crabeye_proto::{
     AgentMessage, ContainerId, ContainerStats, LogLine, LogSource, LogStream, StreamTopic,
-    UnitRef, LOG_BATCH_INTERVAL_MS, LOG_BATCH_MAX_BYTES, LOG_INITIAL_TAIL_LINES,
-    LOG_RING_MAX_BYTES, LOG_RING_MAX_LINES,
+    UnitRef, CONTAINER_STOPPED_NOTICE, LOG_BATCH_INTERVAL_MS, LOG_BATCH_MAX_BYTES,
+    LOG_INITIAL_TAIL_LINES, LOG_RING_MAX_BYTES, LOG_RING_MAX_LINES, LOG_STREAM_REATTACH_NOTICE,
 };
 
 use crate::actions::now_unix_ms;
@@ -41,6 +50,110 @@ pub const STREAM_LANE_CAPACITY: usize = 8;
 pub const DOCKER_SNAPSHOT_MIN_GAP: Duration = Duration::from_millis(250);
 /// One stats sample forwarded per this gap (Docker sends about 1/s).
 pub const STATS_EVERY: Duration = Duration::from_secs(2);
+/// Most log topics (journalctl children / Docker log streams) one agent runs
+/// at once; past this a new one gets a `StreamError`.
+pub const MAX_LOG_TOPICS: usize = 32;
+/// How often a stopped container is checked before its log stream re-attaches.
+pub const REATTACH_POLL: Duration = Duration::from_secs(1);
+
+/// The message a log topic past [`MAX_LOG_TOPICS`] gets.
+pub fn too_many_log_topics_message() -> String {
+    format!(
+        "this agent already streams {MAX_LOG_TOPICS} logs at once (its limit); close another log panel and retry"
+    )
+}
+
+/// Latest-only slots for unit and Docker snapshots. A put replaces what is
+/// still waiting, so a slow hub connection holds at most one snapshot of each
+/// kind (it would otherwise queue full snapshots without bound).
+#[derive(Clone, Default)]
+pub struct LatestLane {
+    inner: Arc<LatestInner>,
+}
+
+#[derive(Default)]
+struct LatestInner {
+    slots: Mutex<LatestSlots>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct LatestSlots {
+    units: Option<AgentMessage>,
+    docker: Option<AgentMessage>,
+    replaced: u64,
+}
+
+impl LatestLane {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue `msg` (a `SystemdUnits` or `DockerSnapshot`), replacing a waiting
+    /// one of the same kind. Any other message is refused (returned).
+    pub fn put(&self, msg: AgentMessage) -> Result<(), Box<AgentMessage>> {
+        {
+            let mut slots = self.inner.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let slot = match &msg {
+                AgentMessage::SystemdUnits(_) => &mut slots.units,
+                AgentMessage::DockerSnapshot(_) => &mut slots.docker,
+                _ => return Err(Box::new(msg)),
+            };
+            // Red: not latest-only yet.
+            let _ = slot.replace(msg);
+        }
+        self.inner.notify.notify_one();
+        Ok(())
+    }
+
+    /// Everything waiting, units first.
+    pub fn take(&self) -> Vec<AgentMessage> {
+        let mut slots = self.inner.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.units.take().into_iter().chain(slots.docker.take()).collect()
+    }
+
+    /// Wait until something was put (returns at once if a put is pending).
+    pub async fn ready(&self) {
+        self.inner.notify.notified().await;
+    }
+
+    /// Snapshots replaced before they were sent, since this lane was made.
+    pub fn replaced(&self) -> u64 {
+        self.inner.slots.lock().unwrap_or_else(|e| e.into_inner()).replaced
+    }
+}
+
+/// Where snapshot frames go: the latest-only lane in a hub session, else `out`.
+#[derive(Clone)]
+enum SnapshotSink {
+    Out(mpsc::UnboundedSender<AgentMessage>),
+    Latest(LatestLane),
+}
+
+impl SnapshotSink {
+    fn send(&self, msg: AgentMessage) {
+        match self {
+            SnapshotSink::Out(tx) => {
+                let _ = tx.send(msg);
+            }
+            SnapshotSink::Latest(lane) => {
+                let _ = lane.put(msg);
+            }
+        }
+    }
+}
+
+/// How [`pump_logs`] ended.
+#[derive(Debug)]
+pub enum PumpEnd {
+    /// The producer ended cleanly and every line was sent; the batcher can
+    /// still send a notice for this epoch.
+    Ended(batcher::Batcher),
+    /// The producer reported an error (already sent as a `StreamError`).
+    Failed,
+    /// The hub session is gone.
+    Closed,
+}
 
 /// What a log producer yields.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +184,8 @@ pub struct StreamContext {
     pub ring_max_lines: usize,
     pub ring_max_bytes: usize,
     pub stats_every: Duration,
+    /// Poll interval while waiting for a stopped container to run again.
+    pub reattach_poll: Duration,
 }
 
 impl StreamContext {
@@ -87,6 +202,7 @@ impl StreamContext {
             ring_max_lines: LOG_RING_MAX_LINES,
             ring_max_bytes: LOG_RING_MAX_BYTES,
             stats_every: STATS_EVERY,
+            reattach_poll: REATTACH_POLL,
         }
     }
 }
@@ -96,6 +212,7 @@ impl StreamContext {
 pub struct TopicManager {
     ctx: Arc<StreamContext>,
     lanes: Lanes,
+    latest: Option<LatestLane>,
     tasks: HashMap<StreamTopic, JoinHandle<()>>,
 }
 
@@ -108,10 +225,24 @@ impl Drop for TopicManager {
 }
 
 impl TopicManager {
+    /// Snapshots go to `lanes.out` as they are made.
     pub fn new(ctx: Arc<StreamContext>, lanes: Lanes) -> Self {
         Self {
             ctx,
             lanes,
+            latest: None,
+            tasks: HashMap::new(),
+        }
+    }
+
+    /// Snapshots go to `latest` (latest-only); the session writer drains it.
+    pub fn with_latest(ctx: Arc<StreamContext>, lanes: Lanes, latest: LatestLane) -> Self {
+        // Red: the latest-only lane is not used yet.
+        let _ = latest;
+        Self {
+            ctx,
+            lanes,
+            latest: None,
             tasks: HashMap::new(),
         }
     }
@@ -128,7 +259,11 @@ impl TopicManager {
         if self.tasks.contains_key(&topic) {
             return;
         }
-        let task = tokio::spawn(run_topic(self.ctx.clone(), self.lanes.clone(), topic.clone()));
+        let sink = match &self.latest {
+            Some(l) => SnapshotSink::Latest(l.clone()),
+            None => SnapshotSink::Out(self.lanes.out.clone()),
+        };
+        let task = tokio::spawn(run_topic(self.ctx.clone(), self.lanes.clone(), sink, topic.clone()));
         self.tasks.insert(topic, task);
     }
 
@@ -142,7 +277,7 @@ impl TopicManager {
     }
 }
 
-async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, topic: StreamTopic) {
+async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, sink: SnapshotSink, topic: StreamTopic) {
     match topic.clone() {
         StreamTopic::SystemdUnits => {
             let Some(m) = ctx.systemd.clone() else {
@@ -150,12 +285,11 @@ async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, topic: StreamTopic) {
                 return;
             };
             let changes = m.change_stream().await;
-            let out = lanes.out.clone();
             debounced(changes, UNIT_SNAPSHOT_MIN_GAP, RESYNC_EVERY, move || {
                 let m = m.clone();
-                let out = out.clone();
+                let sink = sink.clone();
                 async move {
-                    let _ = out.send(AgentMessage::SystemdUnits(m.snapshot().await));
+                    sink.send(AgentMessage::SystemdUnits(m.snapshot().await));
                 }
             })
             .await;
@@ -166,17 +300,17 @@ async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, topic: StreamTopic) {
                 return;
             };
             let changes = m.change_stream().await;
-            let out = lanes.out.clone();
             debounced(changes, DOCKER_SNAPSHOT_MIN_GAP, RESYNC_EVERY, move || {
                 let m = m.clone();
-                let out = out.clone();
+                let sink = sink.clone();
                 async move {
-                    let _ = out.send(AgentMessage::DockerSnapshot(m.snapshot().await));
+                    sink.send(AgentMessage::DockerSnapshot(m.snapshot().await));
                 }
             })
             .await;
         }
         StreamTopic::Logs { source } => {
+            // Red: the old behaviour (one producer, no re-attach).
             let producer = match &source {
                 LogSource::Unit { unit } => journal_log_stream(&ctx, unit),
                 LogSource::Container { id } => match ctx.docker.as_ref() {
@@ -184,7 +318,8 @@ async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, topic: StreamTopic) {
                     None => error_stream("Docker is not available on this agent"),
                 },
             };
-            pump_logs(&ctx, source, producer, lanes).await;
+            let _ = pump_logs(&ctx, source, producer, lanes).await;
+            let _ = (follow_container_logs, too_many_log_topics_message);
         }
         StreamTopic::ContainerStats { id } => {
             let Some(d) = ctx.docker.clone() else {
@@ -192,6 +327,66 @@ async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, topic: StreamTopic) {
                 return;
             };
             run_stats(&ctx, &d, id, lanes).await;
+        }
+    }
+}
+
+/// Follow a container's logs across stops and restarts: when Docker ends the
+/// stream, send a notice, wait for the container to run again, re-attach with
+/// a new epoch. Ends when the container is removed or the session closes.
+async fn follow_container_logs(
+    ctx: &StreamContext,
+    docker: &DockerModule,
+    id: &ContainerId,
+    source: LogSource,
+    lanes: Lanes,
+) {
+    let topic = StreamTopic::Logs {
+        source: source.clone(),
+    };
+    loop {
+        let producer = docker_log_stream(docker, id).await;
+        let mut batcher = match pump_logs(ctx, source.clone(), producer, lanes.clone()).await {
+            PumpEnd::Ended(b) => b,
+            PumpEnd::Failed | PumpEnd::Closed => return,
+        };
+        let running = match docker.engine().await {
+            Some(e) => match e.inspect(id.as_str()).await {
+                Ok(i) => i.state == "running",
+                Err(crate::docker::engine::EngineError::NotFound(_)) => {
+                    stream_error(&lanes, topic, "the container was removed; its log stream ended");
+                    return;
+                }
+                Err(_) => false,
+            },
+            None => false,
+        };
+        let notice = if running {
+            LOG_STREAM_REATTACH_NOTICE
+        } else {
+            CONTAINER_STOPPED_NOTICE
+        };
+        if lanes.out.send(batcher.notice_frame(notice)).is_err() {
+            return;
+        }
+        // Wait (at least one poll, so a stream that keeps ending cannot spin).
+        loop {
+            tokio::time::sleep(ctx.reattach_poll).await;
+            if lanes.out.is_closed() {
+                return;
+            }
+            let Some(e) = docker.engine().await else {
+                continue;
+            };
+            match e.inspect(id.as_str()).await {
+                Ok(i) if i.state == "running" => break,
+                Ok(_) => {}
+                Err(crate::docker::engine::EngineError::NotFound(_)) => {
+                    stream_error(&lanes, topic, "the container was removed; its log stream ended");
+                    return;
+                }
+                Err(_) => {}
+            }
         }
     }
 }
@@ -207,14 +402,15 @@ fn error_stream(message: &str) -> BoxStream<'static, LogEvent> {
     stream::iter([LogEvent::Error(message.to_string())]).boxed()
 }
 
-/// Ring + 100 ms batcher between a producer and the bounded lane. Returns when
-/// the producer ends and every line has been sent (or the lane closed).
+/// Ring + 100 ms batcher between a producer and the bounded lane, for one
+/// stream start (one epoch). Returns when the producer ends and every line has
+/// been sent, after a producer error, or when the lane closed.
 pub async fn pump_logs(
     ctx: &StreamContext,
     source: LogSource,
     mut producer: BoxStream<'static, LogEvent>,
     lanes: Lanes,
-) {
+) -> PumpEnd {
     let mut ring = ring::LogRing::new(ctx.ring_max_lines, ctx.ring_max_bytes);
     let mut batcher = batcher::Batcher::new(source.clone(), ctx.batch_max_bytes);
     let mut tick = tokio::time::interval(ctx.batch_interval);
@@ -234,10 +430,10 @@ pub async fn pump_logs(
                 None => ended = true,
             },
             _ = tick.tick() => {
+                // Red: the old capacity check, and no end reasons.
                 if lanes.stream.is_closed() {
-                    return;
+                    return PumpEnd::Ended(batcher);
                 }
-                // A full lane sends nothing this tick: lines wait (and age out).
                 if lanes.stream.capacity() > 0 {
                     if let Some(frame) = batcher.next_frame(&mut ring) {
                         if lanes.stream.try_send(frame).is_err() {
@@ -246,7 +442,7 @@ pub async fn pump_logs(
                     }
                 }
                 if ended && ring.is_empty() {
-                    return;
+                    return PumpEnd::Ended(batcher);
                 }
             }
         }

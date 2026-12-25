@@ -35,7 +35,7 @@ describe("frameTopic", () => {
       frameTopic({ type: "DockerSnapshot", data: { node_id: "n", snapshot: { ts_unix_ms: 1, state: "Available", detail: null, engine_version: null, containers: [], stacks: [] } } }),
     ).toEqual({ nodeId: "n", topic: { kind: "Docker" } });
     const source = { kind: "Container", id: CID } as const;
-    expect(frameTopic({ type: "LogBatch", data: { node_id: "n", batch: { source, seq: 0, lines: [], dropped_lines: 0 } } })).toEqual({ nodeId: "n", topic: { kind: "Logs", source } });
+    expect(frameTopic({ type: "LogBatch", data: { node_id: "n", batch: { source, epoch: 1, seq: 0, lines: [], dropped_lines: 0, replay: false, notice: null } } })).toEqual({ nodeId: "n", topic: { kind: "Logs", source } });
     const stats = { id: CID, ts_unix_ms: 1, cpu_pct: 0, mem_used_bytes: 0, mem_limit_bytes: 0, net_rx_bytes: 0, net_tx_bytes: 0, blk_read_bytes: 0, blk_write_bytes: 0, pids: 0 };
     expect(frameTopic({ type: "ContainerStats", data: { node_id: "n", stats } })).toEqual({ nodeId: "n", topic: { kind: "ContainerStats", id: CID } });
     expect(frameTopic({ type: "StreamError", data: { node_id: "n", topic: { kind: "Docker" }, message: "x" } })).toEqual({ nodeId: "n", topic: { kind: "Docker" } });

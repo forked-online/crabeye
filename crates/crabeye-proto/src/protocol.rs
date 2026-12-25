@@ -831,6 +831,9 @@ mod tests {
                 truncated: false,
             }],
             dropped_lines: 0,
+            epoch: 7,
+            replay: false,
+            notice: None,
         }));
         round_trip(AgentMessage::ContainerStats(ContainerStats {
             id: cid(),
@@ -882,6 +885,9 @@ mod tests {
                 seq: 3,
                 lines: vec![],
                 dropped_lines: 42,
+                epoch: 9,
+                replay: true,
+                notice: Some("container stopped; logs resume when it starts".into()),
             },
         });
         round_trip(UiServerMessage::StreamError {

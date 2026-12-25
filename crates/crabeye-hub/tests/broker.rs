@@ -192,6 +192,9 @@ mod topics {
                 })
                 .collect(),
             dropped_lines: dropped,
+            epoch: 1,
+            replay: false,
+            notice: None,
         }
     }
 
@@ -298,6 +301,44 @@ mod topics {
         b.unsubscribe_topic("n1", &logs());
         assert!(b.subscribe_topic("n1", &logs()).is_none());
         assert!(b.subscribe_topic("n1", &logs()).is_none(), "replay was dropped at 0");
+    }
+
+    #[tokio::test]
+    async fn the_replay_is_marked_and_holds_only_the_current_epoch() {
+        let b = Broker::new(2000);
+        let mut ui = b.ui_events();
+        b.subscribe_topic("n1", &logs());
+        b.on_log_batch("n1", batch(0, 0, 50, 0));
+        b.on_log_batch("n1", batch(1, 50, 10, 0));
+        // Live frames pass through unmarked.
+        match ui.try_recv() {
+            Ok(UiServerMessage::LogBatch { batch, .. }) => assert!(!batch.replay),
+            other => panic!("{other:?}"),
+        }
+        match b.subscribe_topic("n1", &logs()) {
+            Some(UiServerMessage::LogBatch { batch, .. }) => {
+                assert!(batch.replay, "a replay is marked as one");
+                assert_eq!((batch.epoch, batch.seq, batch.lines.len()), (1, 1, 60));
+            }
+            other => panic!("{other:?}"),
+        }
+        // The agent restarts the stream (new epoch, seq 0, the tail again):
+        // the replay forgets the old epoch's lines instead of doubling them.
+        let mut restarted = batch(0, 10, 50, 0);
+        restarted.epoch = 2;
+        b.on_log_batch("n1", restarted);
+        let mut notice = batch(1, 0, 0, 0);
+        notice.epoch = 2;
+        notice.notice = Some("container stopped; logs resume when it starts".into());
+        b.on_log_batch("n1", notice);
+        match b.subscribe_topic("n1", &logs()) {
+            Some(UiServerMessage::LogBatch { batch, .. }) => {
+                assert!(batch.replay);
+                assert_eq!((batch.epoch, batch.seq, batch.lines.len()), (2, 1, 50));
+                assert_eq!(batch.lines[0].text, "l10");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

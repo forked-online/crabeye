@@ -78,13 +78,38 @@ pub struct LogLine {
 #[ts(export)]
 pub struct LogBatch {
     pub source: LogSource,
+    /// Which stream start this batch belongs to: the agent picks a new epoch
+    /// every time it (re)starts a stream (a new `journalctl -n 200 -f`, a
+    /// Docker log re-attach), unique and increasing within one agent process
+    /// (it starts from the agent's clock in Unix ms). A new epoch means `seq`
+    /// restarted at 0 and the first lines repeat the 200-line tail; the UI
+    /// de-duplicates them against what it already shows. 0 from older agents.
+    #[serde(default)]
+    pub epoch: u64,
     /// 0 for the first batch after the stream (re)started, then +1 per batch.
     /// A gap tells the UI that batches were lost between agent and UI.
     pub seq: u64,
     pub lines: Vec<LogLine>,
     /// Lines dropped (oldest first) since this stream started, cumulative.
     pub dropped_lines: u64,
+    /// Set by the hub on the batch it replays to a late subscriber (its last
+    /// lines of this epoch, carrying the latest `seq`); never set by agents.
+    #[serde(default)]
+    pub replay: bool,
+    /// Something the viewer should know about the stream itself, e.g.
+    /// [`CONTAINER_STOPPED_NOTICE`]. Usually on a batch with no lines.
+    #[serde(default)]
+    pub notice: Option<String>,
 }
+
+/// The notice a container log stream sends when the container stops; the
+/// agent re-attaches (a new epoch) when it starts again.
+pub const CONTAINER_STOPPED_NOTICE: &str = "container stopped; logs resume when it starts";
+
+/// The notice when Docker ends a log stream while the container still runs;
+/// the agent re-attaches (a new epoch).
+pub const LOG_STREAM_REATTACH_NOTICE: &str =
+    "the log stream ended while the container is running; re-attaching";
 
 /// Cut `text` to at most [`LOG_LINE_MAX_BYTES`] on a char boundary.
 /// Returns the kept text and whether anything was cut.
@@ -178,9 +203,20 @@ mod tests {
                 truncated: false,
             }],
             dropped_lines: 1234,
+            epoch: 1_766_620_800_123,
+            replay: true,
+            notice: Some(CONTAINER_STOPPED_NOTICE.into()),
         };
         let text = serde_json::to_string(&batch).expect("ser");
         assert_eq!(serde_json::from_str::<LogBatch>(&text).expect("de"), batch);
+    }
+
+    #[test]
+    fn a_batch_from_an_older_agent_decodes_with_epoch_0_and_no_replay_or_notice() {
+        let old = r#"{"source":{"kind":"Unit","unit":{"scope":{"kind":"System"},"name":"nginx.service"}},
+            "seq":3,"lines":[],"dropped_lines":0}"#;
+        let b: LogBatch = serde_json::from_str(old).expect("old batch");
+        assert_eq!((b.epoch, b.replay, b.notice), (0, false, None));
     }
 
     #[test]

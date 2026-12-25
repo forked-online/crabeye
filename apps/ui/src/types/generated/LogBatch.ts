@@ -8,6 +8,15 @@ import type { LogSource } from "./LogSource";
  */
 export type LogBatch = { source: LogSource, 
 /**
+ * Which stream start this batch belongs to: the agent picks a new epoch
+ * every time it (re)starts a stream (a new `journalctl -n 200 -f`, a
+ * Docker log re-attach), unique and increasing within one agent process
+ * (it starts from the agent's clock in Unix ms). A new epoch means `seq`
+ * restarted at 0 and the first lines repeat the 200-line tail; the UI
+ * de-duplicates them against what it already shows. 0 from older agents.
+ */
+epoch: number, 
+/**
  * 0 for the first batch after the stream (re)started, then +1 per batch.
  * A gap tells the UI that batches were lost between agent and UI.
  */
@@ -15,4 +24,14 @@ seq: number, lines: Array<LogLine>,
 /**
  * Lines dropped (oldest first) since this stream started, cumulative.
  */
-dropped_lines: number, };
+dropped_lines: number, 
+/**
+ * Set by the hub on the batch it replays to a late subscriber (its last
+ * lines of this epoch, carrying the latest `seq`); never set by agents.
+ */
+replay: boolean, 
+/**
+ * Something the viewer should know about the stream itself, e.g.
+ * [`CONTAINER_STOPPED_NOTICE`]. Usually on a batch with no lines.
+ */
+notice: string | null, };

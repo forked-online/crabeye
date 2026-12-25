@@ -307,6 +307,9 @@ fn log_batch(seq: u64, n: usize) -> LogBatch {
             })
             .collect(),
         dropped_lines: seq,
+        epoch: 1,
+        replay: false,
+        notice: None,
     }
 }
 

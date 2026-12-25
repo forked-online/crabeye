@@ -24,6 +24,7 @@ pub const UI_BROADCAST_CAPACITY: usize = 1024;
 #[derive(Debug, Default)]
 struct Replay {
     lines: VecDeque<LogLine>,
+    epoch: u64,
     seq: u64,
     dropped: u64,
 }
@@ -228,7 +229,8 @@ impl Broker {
 
     /// One more UI on `(node_id, topic)`; on 0 -> 1 the agent starts it.
     /// Returns what a late joiner gets right away: the cached snapshot or one
-    /// replay `LogBatch` (latest `seq`, current `dropped_lines`).
+    /// replay `LogBatch` (`replay: true`, the current epoch, latest `seq`,
+    /// current `dropped_lines`).
     pub fn subscribe_topic(&self, node_id: &str, topic: &StreamTopic) -> Option<UiServerMessage> {
         let mut inner = self.lock();
         let key = (node_id.to_string(), topic.clone());
@@ -259,9 +261,12 @@ impl Broker {
                     node_id: node_id.to_string(),
                     batch: LogBatch {
                         source: source.clone(),
+                        epoch: 0,
                         seq: r.seq,
                         lines: r.lines.iter().cloned().collect(),
                         dropped_lines: r.dropped,
+                        replay: false,
+                        notice: None,
                     },
                 }),
             StreamTopic::ContainerStats { .. } => None,

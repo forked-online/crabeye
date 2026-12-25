@@ -1,8 +1,21 @@
 //! Turns a [`LogRing`] into `LogBatch` frames of at most `max_bytes` encoded.
 
+use std::sync::atomic::AtomicU64;
+
 use crabeye_proto::{encode, AgentMessage, LogBatch, LogSource};
 
 use super::ring::LogRing;
+
+static LAST_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// A new stream epoch: the agent's clock in Unix ms, bumped past the last one
+/// handed out, so epochs are unique and increasing within this process and
+/// (clock permitting) across agent restarts. Always below 2^53.
+pub fn next_epoch() -> u64 {
+    // Red: no epochs yet.
+    let _ = &LAST_EPOCH;
+    0
+}
 
 /// Room kept for the frame envelope (type tag, source, seq, counters).
 const ENVELOPE_RESERVE: usize = 512;
@@ -11,21 +24,44 @@ const ENVELOPE_RESERVE: usize = 512;
 pub struct Batcher {
     source: LogSource,
     max_bytes: usize,
+    epoch: u64,
     seq: u64,
     sent_dropped: u64,
     source_len: usize,
 }
 
 impl Batcher {
+    /// A batcher for a new stream start (a fresh [`next_epoch`], `seq` 0).
     pub fn new(source: LogSource, max_bytes: usize) -> Self {
         let source_len = serde_json::to_string(&source).map_or(256, |s| s.len());
         Self {
             source,
             max_bytes,
+            epoch: next_epoch(),
             seq: 0,
             sent_dropped: 0,
             source_len,
         }
+    }
+
+    /// This stream start's epoch (on every frame).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// A frame with no lines and `notice` (the next `seq` of this epoch).
+    pub fn notice_frame(&mut self, notice: &str) -> AgentMessage {
+        let msg = AgentMessage::LogBatch(LogBatch {
+            source: self.source.clone(),
+            epoch: self.epoch,
+            seq: self.seq,
+            lines: Vec::new(),
+            dropped_lines: self.sent_dropped,
+            replay: false,
+            notice: Some(notice.to_string()),
+        });
+        self.seq += 1;
+        msg
     }
 
     /// The next frame, or `None` when there is nothing new to say. Lines leave
@@ -56,9 +92,12 @@ impl Batcher {
         }
         let mut msg = AgentMessage::LogBatch(LogBatch {
             source: self.source.clone(),
+            epoch: self.epoch,
             seq: self.seq,
             lines,
             dropped_lines: dropped,
+            replay: false,
+            notice: None,
         });
         // The estimate is conservative; the encoded frame is the real check.
         while encode(&msg).map_or(usize::MAX, |t| t.len()) > self.max_bytes {

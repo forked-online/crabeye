@@ -33,7 +33,7 @@ pub use protocol::{
 pub use streams::{
     truncate_log_text, LogBatch, LogLine, LogSource, LogStream, StreamTopic,
     LOG_BATCH_INTERVAL_MS, LOG_BATCH_MAX_BYTES, LOG_INITIAL_TAIL_LINES, LOG_LINE_MAX_BYTES,
-    LOG_RING_MAX_BYTES, LOG_RING_MAX_LINES,
+    LOG_RING_MAX_BYTES, LOG_RING_MAX_LINES, CONTAINER_STOPPED_NOTICE, LOG_STREAM_REATTACH_NOTICE,
 };
 pub use systemd::{
     blocked_unit_actions, is_actionable_unit_type, is_protected_unit, name_action_refusal,

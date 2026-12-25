@@ -12,14 +12,14 @@ use crabeye_agent::docker::{DockerModule, DockerSettings};
 use crabeye_agent::streams::batcher::Batcher;
 use crabeye_agent::streams::ring::LogRing;
 use crabeye_agent::streams::{
-    journal_log_stream, pump_logs, spawn_log_command, Lanes, LineParser, LogEvent, StreamContext,
-    TopicManager,
+    journal_log_stream, pump_logs, spawn_log_command, Lanes, LatestLane, LineParser, LogEvent,
+    PumpEnd, StreamContext, TopicManager, MAX_LOG_TOPICS,
 };
 use crabeye_agent::systemd::{SystemdModule, SystemdSettings};
 use crabeye_proto::{
     encode, AgentMessage, ContainerId, LogLine, LogSource, LogStream, ModuleState, StreamTopic,
-    UnitName, UnitRef, UnitScope, LOG_BATCH_MAX_BYTES, LOG_LINE_MAX_BYTES, LOG_RING_MAX_BYTES,
-    LOG_RING_MAX_LINES,
+    UnitName, UnitRef, UnitScope, CONTAINER_STOPPED_NOTICE, LOG_BATCH_MAX_BYTES,
+    LOG_LINE_MAX_BYTES, LOG_RING_MAX_BYTES, LOG_RING_MAX_LINES,
 };
 use futures_util::stream::{self, BoxStream, StreamExt};
 use support::fake_docker::{container, hex_id, FakeDocker};
@@ -450,4 +450,236 @@ async fn docker_topics_stream_snapshots_logs_and_rate_limited_stats() {
     // The fake sends 10/s; one per 350 ms leaves.
     assert!((2..=5).contains(&samples), "{samples} samples in 1.2 s");
     assert!(fake.unexpected().is_empty());
+}
+
+// ---- round 1: epochs, container log re-attach, lanes, topic cap (G2-M1, M2, L1, L2, L10) ----
+
+#[test]
+fn every_stream_start_has_a_new_increasing_epoch_on_every_frame() {
+    let mut a = Batcher::new(source(), LOG_BATCH_MAX_BYTES);
+    let mut b = Batcher::new(source(), LOG_BATCH_MAX_BYTES);
+    assert!(a.epoch() > 0, "epochs start from the agent's clock");
+    assert!(b.epoch() > a.epoch(), "a later stream start has a larger epoch");
+    assert!(b.epoch() < (1u64 << 53), "exact as a JS number");
+    let mut ring = LogRing::new(10, 1 << 20);
+    ring.push(line(1));
+    let f = a.next_frame(&mut ring).expect("frame");
+    assert_eq!((batch(&f).epoch, batch(&f).seq, batch(&f).replay), (a.epoch(), 0, false));
+    // A notice continues the epoch's seq and carries no lines.
+    let n = a.notice_frame(CONTAINER_STOPPED_NOTICE);
+    let nb = batch(&n);
+    assert_eq!((nb.epoch, nb.seq, nb.lines.len()), (a.epoch(), 1, 0));
+    assert_eq!(nb.notice.as_deref(), Some(CONTAINER_STOPPED_NOTICE));
+    ring.push(line(2));
+    let g = b.next_frame(&mut ring).expect("frame");
+    assert_eq!((batch(&g).epoch, batch(&g).seq), (b.epoch(), 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn pump_logs_says_how_it_ended() {
+    let c = ctx();
+    let (l, _out, mut rx) = lanes(8);
+    let producer = stream::iter(vec![LogEvent::Line(line(1))]).boxed();
+    match pump_logs(&c, source(), producer, l).await {
+        PumpEnd::Ended(b) => assert_eq!(batch(&rx.recv().await.expect("batch")).epoch, b.epoch()),
+        other => panic!("{other:?}"),
+    }
+    let (l, _out, _rx) = lanes(8);
+    let producer = stream::iter(vec![LogEvent::Error("boom".into())]).boxed();
+    assert!(matches!(pump_logs(&c, source(), producer, l).await, PumpEnd::Failed));
+    let (l, _out, rx) = lanes(8);
+    drop(rx);
+    let producer = stream::iter(vec![LogEvent::Line(line(1))]).chain(stream::pending()).boxed();
+    assert!(matches!(pump_logs(&c, source(), producer, l).await, PumpEnd::Closed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lines_are_delivered_or_counted_while_other_senders_compete_for_the_lane() {
+    // Two pumps and a stats-like sender share a lane of 1 (G2-L1): a line that
+    // left a ring is never lost uncounted.
+    let (l, _out, mut rx) = lanes(1);
+    let c = Arc::new(ctx());
+    let mk = |tag: &'static str| {
+        stream::iter((0..3000).map(move |i| {
+            LogEvent::Line(LogLine {
+                text: format!("{tag} {i}"),
+                ..line(i)
+            })
+        }))
+        .chain(stream::pending())
+        .boxed()
+    };
+    let src_b = LogSource::Container {
+        id: ContainerId::parse(&hex_id(9)).expect("id"),
+    };
+    let (c1, l1) = (c.clone(), l.clone());
+    let p1 = tokio::spawn(async move { pump_logs(&c1, source(), mk("a"), l1).await });
+    let (c2, l2, sb) = (c.clone(), l.clone(), src_b.clone());
+    let p2 = tokio::spawn(async move { pump_logs(&c2, sb, mk("b"), l2).await });
+    let l3 = l.clone();
+    let noise = tokio::spawn(async move {
+        loop {
+            let _ = l3.stream.try_send(AgentMessage::Heartbeat { ts_unix_ms: 0 });
+            tokio::task::yield_now().await;
+        }
+    });
+    let mut got: std::collections::HashMap<bool, (usize, u64)> = Default::default();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(AgentMessage::LogBatch(b))) =
+            tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+        {
+            let e = got.entry(b.source == source()).or_default();
+            e.0 += b.lines.len();
+            e.1 = e.1.max(b.dropped_lines);
+        }
+        if got.values().map(|(n, d)| *n as u64 + d).sum::<u64>() == 6000 {
+            break;
+        }
+    }
+    p1.abort();
+    p2.abort();
+    noise.abort();
+    for (is_a, (n, dropped)) in got {
+        assert_eq!(n as u64 + dropped, 3000, "source a={is_a}: delivered {n} + dropped {dropped}");
+    }
+}
+
+fn container_logs(id: &ContainerId) -> StreamTopic {
+    StreamTopic::Logs {
+        source: LogSource::Container { id: id.clone() },
+    }
+}
+
+#[tokio::test]
+async fn a_container_log_stream_survives_a_stop_and_a_start() {
+    let mut web = container(1, "web", "running");
+    web.logs = (0..5).map(|i| (false, format!("before {i}"))).collect();
+    let fake = FakeDocker::start(vec![web]).await;
+    let mut c = StreamContext::new(None, Some(docker_at(fake.socket.clone())));
+    c.reattach_poll = Duration::from_millis(50);
+    let (l, mut out, mut rx) = lanes(8);
+    let mut tm = TopicManager::new(Arc::new(c), l);
+    let id = ContainerId::parse(&hex_id(1)).expect("id");
+    tm.set(container_logs(&id), true);
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("batch").expect("open");
+    let first = batch(&first).clone();
+    assert_eq!((first.seq, first.lines.len()), (0, 5));
+
+    // Docker ends the follow when the container stops: a notice, not silence.
+    fake.set_state(&hex_id(1), "exited");
+    let notice = match next_out(&mut out).await {
+        AgentMessage::LogBatch(b) if b.notice.is_some() => b,
+        other => panic!("expected the stopped notice, got {other:?}"),
+    };
+    assert_eq!(notice.notice.as_deref(), Some(CONTAINER_STOPPED_NOTICE));
+    assert_eq!((notice.epoch, notice.seq), (first.epoch, 1));
+    assert_eq!(tm.active(), vec![container_logs(&id)], "the topic keeps waiting");
+
+    // It runs again: the agent re-attaches with a new epoch (seq 0, the tail).
+    fake.push_log(&hex_id(1), true, "after restart");
+    fake.set_state(&hex_id(1), "running");
+    let again = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("re-attached").expect("open");
+    let again = batch(&again);
+    assert!(again.epoch > first.epoch, "{} > {}", again.epoch, first.epoch);
+    assert_eq!(again.seq, 0);
+    assert_eq!(again.lines.last().map(|l| l.text.as_str()), Some("after restart"));
+    assert_eq!(again.lines.len(), 6, "the tail repeats; the UI de-duplicates it");
+
+    // Removed: a StreamError, and the topic ends.
+    fake.set_state(&hex_id(1), "exited");
+    let _ = next_out(&mut out).await; // the stopped notice
+    fake.remove(&hex_id(1));
+    match next_out(&mut out).await {
+        AgentMessage::StreamError { message, .. } => assert!(message.contains("removed"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_journalctl_that_exits_cleanly_is_reported() {
+    let mut c = StreamContext::new(None, None);
+    c.journalctl = OsString::from("true");
+    let (l, mut out, _rx) = lanes(8);
+    let mut tm = TopicManager::new(Arc::new(c), l);
+    tm.set(StreamTopic::Logs { source: source() }, true);
+    match next_out(&mut out).await {
+        AgentMessage::StreamError { message, .. } => {
+            assert!(message.contains("journalctl exited"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn log_topics_are_capped_per_agent() {
+    let n = u8::try_from(MAX_LOG_TOPICS + 1).expect("small");
+    let containers = (1..=n).map(|i| container(i, &format!("c{i}"), "running")).collect();
+    let fake = FakeDocker::start(containers).await;
+    let c = StreamContext::new(None, Some(docker_at(fake.socket.clone())));
+    let (l, mut out, _rx) = lanes(8);
+    let mut tm = TopicManager::new(Arc::new(c), l);
+    for i in 1..=n {
+        tm.set(container_logs(&ContainerId::parse(&hex_id(i)).expect("id")), true);
+    }
+    assert_eq!(tm.active().len(), MAX_LOG_TOPICS);
+    match next_out(&mut out).await {
+        AgentMessage::StreamError { topic, message } => {
+            assert_eq!(topic, container_logs(&ContainerId::parse(&hex_id(n)).expect("id")));
+            assert!(message.contains("32"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Stopping one frees a slot.
+    tm.set(container_logs(&ContainerId::parse(&hex_id(1)).expect("id")), false);
+    tm.set(container_logs(&ContainerId::parse(&hex_id(n)).expect("id")), true);
+    assert_eq!(tm.active().len(), MAX_LOG_TOPICS);
+    // Other topics are not capped by the log limit.
+    tm.set(StreamTopic::Docker, true);
+    assert_eq!(tm.active().len(), MAX_LOG_TOPICS + 1);
+}
+
+#[tokio::test]
+async fn snapshots_wait_in_a_latest_only_lane() {
+    let lane = LatestLane::new();
+    let snap = |n: usize| crabeye_proto::SystemdUnitsSnapshot {
+        ts_unix_ms: n as i64,
+        scopes: vec![],
+        units: vec![],
+        skipped_invalid_names: 0,
+        truncated: 0,
+    };
+    for i in 0..5 {
+        lane.put(AgentMessage::SystemdUnits(snap(i))).expect("snapshot");
+    }
+    assert!(lane.put(AgentMessage::Heartbeat { ts_unix_ms: 1 }).is_err(), "only snapshots");
+    tokio::time::timeout(Duration::from_secs(1), lane.ready()).await.expect("ready");
+    let got = lane.take();
+    assert_eq!(got.len(), 1, "one snapshot of a kind waits at most");
+    assert!(matches!(&got[0], AgentMessage::SystemdUnits(s) if s.ts_unix_ms == 4), "the newest");
+    assert_eq!(lane.replaced(), 4);
+    assert!(lane.take().is_empty());
+
+    // In a session the topic manager puts snapshots there, not on `out`.
+    let dir = tempfile::tempdir().expect("tmp");
+    let c = Arc::new(StreamContext::new(
+        Some(missing_systemd(dir.path())),
+        Some(docker_at(dir.path().join("no-docker.sock"))),
+    ));
+    let (l, mut out, _rx) = lanes(8);
+    let lane = LatestLane::new();
+    let mut tm = TopicManager::with_latest(c, l, lane.clone());
+    tm.set(StreamTopic::SystemdUnits, true);
+    tm.set(StreamTopic::Docker, true);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut kinds = Vec::new();
+    while kinds.len() < 2 && tokio::time::Instant::now() < deadline {
+        let _ = tokio::time::timeout(Duration::from_millis(200), lane.ready()).await;
+        for m in lane.take() {
+            kinds.push(matches!(m, AgentMessage::SystemdUnits(_)));
+        }
+    }
+    kinds.sort();
+    assert_eq!(kinds, vec![false, true], "a Docker and a unit snapshot");
+    assert!(out.try_recv().is_err(), "nothing went to the unbounded lane");
 }

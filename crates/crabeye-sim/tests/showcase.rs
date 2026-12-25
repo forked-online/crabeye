@@ -11,12 +11,14 @@ use futures_util::StreamExt;
 
 use crabeye_agent::config::AgentConfig;
 use crabeye_agent::docker::{DockerModule, DockerSettings};
-use crabeye_agent::streams::{docker_log_stream, journal_log_stream, LogEvent, StreamContext};
+use crabeye_agent::streams::{
+    docker_log_stream, journal_log_stream, Lanes, LogEvent, StreamContext, TopicManager,
+};
 use crabeye_agent::systemd::{SystemdModule, SystemdSettings};
 use crabeye_proto::{
-    ActionReport, ActionStatus, ComposeProjectName, ContainerState, DockerContainerAction,
-    ModuleState, SystemdUnitAction, SystemdUnitsSnapshot, UnitActiveState, UnitName, UnitRef,
-    UnitScope,
+    ActionReport, ActionStatus, AgentMessage, ComposeProjectName, ContainerState,
+    DockerContainerAction, LogSource, ModuleState, StreamTopic, SystemdUnitAction,
+    SystemdUnitsSnapshot, UnitActiveState, UnitName, UnitRef, UnitScope, CONTAINER_STOPPED_NOTICE,
 };
 use crabeye_sim::runtime::SimPaths;
 
@@ -551,6 +553,57 @@ async fn unit_and_container_logs_flow_through_the_agent_streams() {
         Ok(Some(LogEvent::Line(l))) => assert!(l.ts_unix_ms.is_some() && !l.text.is_empty()),
         other => panic!("no container log line: {other:?}"),
     }
+
+    // Like Docker, the simulated Engine ends a follow when the container
+    // stops; the agent topic sends the stopped notice and re-attaches (a new
+    // epoch) when it starts again.
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (st_tx, mut st_rx) = tokio::sync::mpsc::channel(8);
+    let mut ctx2 = StreamContext::new(None, Some(docker.clone()));
+    ctx2.reattach_poll = Duration::from_millis(100);
+    let mut tm = TopicManager::new(
+        Arc::new(ctx2),
+        Lanes {
+            out: out_tx,
+            stream: st_tx,
+        },
+    );
+    let topic = StreamTopic::Logs {
+        source: LogSource::Container { id: web.id.clone() },
+    };
+    tm.set(topic.clone(), true);
+    let first = match tokio::time::timeout(Duration::from_secs(5), st_rx.recv()).await {
+        Ok(Some(AgentMessage::LogBatch(b))) => b,
+        other => panic!("{other:?}"),
+    };
+    let v = docker
+        .execute_container(&web.id, &web.name, DockerContainerAction::Stop)
+        .await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
+    let notice = loop {
+        match tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await {
+            Ok(Some(AgentMessage::LogBatch(b))) if b.notice.is_some() => break b,
+            Ok(Some(_)) => continue,
+            other => panic!("no stopped notice: {other:?}"),
+        }
+    };
+    assert_eq!(notice.notice.as_deref(), Some(CONTAINER_STOPPED_NOTICE));
+    assert_eq!(notice.epoch, first.epoch);
+    let v = docker
+        .execute_container(&web.id, &web.name, DockerContainerAction::Start)
+        .await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
+    let again = loop {
+        match tokio::time::timeout(Duration::from_secs(5), st_rx.recv()).await {
+            Ok(Some(AgentMessage::LogBatch(b))) if b.epoch != first.epoch => break b,
+            Ok(Some(_)) => continue,
+            other => panic!("no re-attach: {other:?}"),
+        }
+    };
+    assert!(again.epoch > first.epoch);
+    assert_eq!(again.seq, 0);
+    assert!(!again.lines.is_empty());
+    tm.set(topic, false);
 }
 
 #[test]

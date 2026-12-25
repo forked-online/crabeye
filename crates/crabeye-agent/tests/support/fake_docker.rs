@@ -248,7 +248,29 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
                 Ok::<Bytes, Infallible>(frame(stderr, &format!("{ts} {text}\n")))
             }));
             let body = if follow {
-                Body::from_stream(frames.chain(stream::pending()))
+                // Like Docker: a follow ends once the container is no longer running.
+                let st = app.state.clone();
+                let cid = (*id).to_string();
+                let until_stopped = stream::unfold((), move |()| {
+                    let st = st.clone();
+                    let cid = cid.clone();
+                    async move {
+                        loop {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            let running = st
+                                .lock()
+                                .expect("lock")
+                                .containers
+                                .iter()
+                                .find(|c| c.id == cid || c.name == cid)
+                                .is_some_and(|c| c.state == "running");
+                            if !running {
+                                return None::<(Result<Bytes, Infallible>, ())>;
+                            }
+                        }
+                    }
+                });
+                Body::from_stream(frames.chain(until_stopped))
             } else {
                 Body::from_stream(frames)
             };
@@ -345,6 +367,27 @@ impl FakeDocker {
         if let Some(c) = st.containers.iter_mut().find(|c| c.id == id) {
             c.name = new_name.into();
         }
+    }
+
+    /// Set a container's state as Docker would after it stopped or started.
+    pub fn set_state(&self, id: &str, state: &str) {
+        let mut st = self.state.lock().expect("lock");
+        if let Some(c) = st.containers.iter_mut().find(|c| c.id == id) {
+            c.state = state.into();
+        }
+    }
+
+    /// Append a log line to a container's history.
+    pub fn push_log(&self, id: &str, stderr: bool, text: &str) {
+        let mut st = self.state.lock().expect("lock");
+        if let Some(c) = st.containers.iter_mut().find(|c| c.id == id) {
+            c.logs.push((stderr, text.into()));
+        }
+    }
+
+    /// Remove a container (inspect and logs answer 404 afterwards).
+    pub fn remove(&self, id: &str) {
+        self.state.lock().expect("lock").containers.retain(|c| c.id != id);
     }
 
     pub fn emit_event(&self, action: &str, id: &str) {

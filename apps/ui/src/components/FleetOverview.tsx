@@ -2,6 +2,8 @@ import type { ModuleState } from "../types/generated/ModuleState";
 import type { NodeCapabilities } from "../types/generated/NodeCapabilities";
 import type { NodeSummary } from "../types/generated/NodeSummary";
 import { formatUptime, gib } from "../lib/format";
+import type { PendingView } from "../lib/useNow";
+import { CountdownChip } from "./FirewallCountdown";
 
 interface Props {
   nodes: NodeSummary[];
@@ -11,6 +13,8 @@ interface Props {
   stale?: boolean;
   /** The node list could not be read from the hub. */
   loadFailed?: boolean;
+  /** Phase 3: pending firewall changes per node (a counting chip on the card). */
+  pending?: Record<string, PendingView>;
 }
 
 const MODULES: { label: string; key: keyof NodeCapabilities; name: string }[] = [
@@ -34,7 +38,7 @@ function Bar({ label, pct, text }: { label: string; pct: number; text: string })
   );
 }
 
-export function FleetOverview({ nodes, selectedId, onSelect, stale = false, loadFailed = false }: Props) {
+export function FleetOverview({ nodes, selectedId, onSelect, stale = false, loadFailed = false, pending = {} }: Props) {
   return (
     <aside className="fleet" aria-label="Tailscale fleet">
       <div className="sec-lbl">
@@ -73,6 +77,7 @@ export function FleetOverview({ nodes, selectedId, onSelect, stale = false, load
                 <span className={`badge ${n.online ? "t-Sandboxed" : "t-Standard"}`}>{n.online ? "ONLINE" : "OFFLINE"}</span>
               )}
             </div>
+            {pending[n.id] && <CountdownChip nodeName={n.name} view={pending[n.id]!} />}
             <div className="node-meta">
               {info ? `${info.os_name} · kernel ${info.kernel}` : "awaiting first Hello"}
               {v ? ` · up ${formatUptime(v.uptime_secs)}` : ""}

@@ -7,6 +7,11 @@ import { DockerTab } from "./components/DockerTab";
 import { LogPanel } from "./components/LogPanel";
 import { ServicesTab } from "./components/ServicesTab";
 import { SecurityTab } from "./components/SecurityTab";
+import { FirewallCountdown, FirewallResolvedBanner } from "./components/FirewallCountdown";
+import { confirmChangeTarget, rollbackChangeTarget } from "./components/securityTargets";
+import { countdownLabel } from "./lib/security";
+import type { PendingView } from "./lib/useNow";
+import type { FirewallChangeResolution } from "./types/generated/FirewallChangeResolution";
 import { FleetOverview } from "./components/FleetOverview";
 import { ProcessPermissionsTable } from "./components/ProcessPermissionsTable";
 import type { AuditEntry } from "./types/generated/AuditEntry";
@@ -181,6 +186,12 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<AuditEntry | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  // Phase 3 dead-man's switch: the pending firewall change per node (as received) and the last outcome per node.
+  const [pendings, setPendings] = useState<Record<string, PendingView>>({});
+  const pendingsRef = useRef(pendings);
+  pendingsRef.current = pendings;
+  const [resolutions, setResolutions] = useState<Record<string, FirewallChangeResolution>>({});
+  const [focusConfirm, setFocusConfirm] = useState(0);
   // Page-level errors per source, so one request succeeding clears only its own error.
   // A network failure (no HTTP status) is hidden while the hub is unreachable; HTTP errors never are.
   const [errors, setErrors] = useState<Partial<Record<"nodes" | "audit", { msg: string; network: boolean }>>>({});
@@ -243,12 +254,45 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     [signOutIf401, setErr],
   );
 
+  /** A pending change arrived (frame or 202 report): it replaces the node's previous one and clears its old outcome. */
+  const notePending = useCallback((nodeId: string, pending: PendingView["pending"]) => {
+    setPendings((cur) => ({ ...cur, [nodeId]: { pending, receivedAt: Date.now() } }));
+    setResolutions((cur) => {
+      if (!(nodeId in cur)) return cur;
+      const next = { ...cur };
+      delete next[nodeId];
+      return next;
+    });
+  }, []);
+
+  const noteResolved = useCallback((nodeId: string, resolution: FirewallChangeResolution) => {
+    setPendings((cur) => {
+      if (!(nodeId in cur)) return cur;
+      const next = { ...cur };
+      delete next[nodeId];
+      return next;
+    });
+    setResolutions((cur) => ({ ...cur, [nodeId]: resolution }));
+  }, []);
+
   const refreshAudit = useCallback(() => {
     api.listAudit().then((a) => {
       setAudit(a);
       setErr("audit", null);
+      // A FirewallResolved broadcast can be missed (socket down): the change row's final state settles it.
+      for (const [nodeId, view] of Object.entries(pendingsRef.current)) {
+        const row = a.find((e) => e.id === view.pending.change_id);
+        if (!row || row.status === "pending") continue;
+        if (row.report?.kind === "FirewallResolution") noteResolved(nodeId, row.report);
+        else
+          setPendings((cur) => {
+            const next = { ...cur };
+            delete next[nodeId];
+            return next;
+          });
+      }
     }, fail("audit"));
-  }, [api, fail, setErr]);
+  }, [api, fail, setErr, noteResolved]);
 
   // Initial load + live socket.
   useEffect(() => {
@@ -295,6 +339,13 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           case "Audit":
             refreshAudit();
             break;
+          case "FirewallPending":
+            notePending(msg.data.node_id, msg.data.pending);
+            break;
+          case "FirewallResolved":
+            noteResolved(msg.data.node_id, msg.data.resolution);
+            refreshAudit();
+            break;
         }
       },
     });
@@ -305,7 +356,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       conn.close();
       live.current = null;
     };
-  }, [api, fail, refreshAudit, setErr, signOutIf401, streams, pickInitial]);
+  }, [api, fail, refreshAudit, setErr, signOutIf401, streams, pickInitial, notePending, noteResolved]);
 
   // The log panel starts below the top bar on wide screens: publish its height.
   useEffect(() => {
@@ -362,6 +413,11 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     return () => conn.unsubscribe(selectedId);
   }, [selectedId]);
 
+  // After a 202 apply the modal closes and focus goes to Confirm connectivity (speed matters).
+  useEffect(() => {
+    if (focusConfirm) document.getElementById("fw-confirm")?.focus();
+  }, [focusConfirm]);
+
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => setToast(null), 3200);
@@ -390,8 +446,20 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         stackMembers === undefined
           ? await api.submitAction(targetNode.id, submission)
           : await api.submitAction(targetNode.id, submission, { stackMembers });
-      setOutcome(entry);
       const req = choice.request;
+      if (entry.status === "pending" && entry.report?.kind === "FirewallPending") {
+        // Applied, awaiting confirmation: the countdown bar takes over from the modal.
+        const { kind: _kind, ...pending } = entry.report;
+        notePending(targetNode.id, pending);
+        setTarget(null);
+        setTargetNode(null);
+        setOutcome(null);
+        setFocusConfirm((n) => n + 1);
+        setToast(`Audit logged + firewall change applied on ${targetNode.name}: confirm connectivity within ${countdownLabel(pending.remaining_ms)}`);
+        refreshAudit();
+        return;
+      }
+      setOutcome(entry);
       if (entry.status === "succeeded" && req.kind === "SignalProcess" && target.kind === "process") {
         const gone = target.process;
         setSnapshot((s) => (s ? { ...s, processes: s.processes.filter((p) => !(p.pid === gone.pid && p.start_time_ticks === gone.start_time_ticks)) } : s));
@@ -482,6 +550,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   }
 
   const actionsDisabledReason = stale ? hubDownReason : node?.online ? null : "Node offline";
+  const selectedPending = selectedId ? pendings[selectedId] : undefined;
   const tabInfo = TABS.find((t) => t.id === tab)!;
   const v = node?.latest_vitals;
   return (
@@ -520,8 +589,37 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         </div>
       </header>
 
+      {(selectedPending || Object.keys(resolutions).length > 0) && (
+        <div className="fw-stack" inert={!!target}>
+          {node && selectedPending && (
+            <FirewallCountdown
+              key={selectedPending.pending.change_id}
+              nodeName={node.name}
+              view={selectedPending}
+              staleReason={stale ? hubDownReason : null}
+              disabledReason={actionsDisabledReason}
+              onConfirm={() => openModal(confirmChangeTarget(selectedPending))}
+              onRollback={() => openModal(rollbackChangeTarget(selectedPending))}
+            />
+          )}
+          {Object.entries(resolutions).map(([nodeId, r]) => (
+            <FirewallResolvedBanner
+              key={`${nodeId}-${r.change_id}`}
+              nodeName={nodeNames[nodeId] ?? nodeId}
+              resolution={r}
+              onDismiss={() =>
+                setResolutions((cur) => {
+                  const next = { ...cur };
+                  delete next[nodeId];
+                  return next;
+                })
+              }
+            />
+          ))}
+        </div>
+      )}
       <div className="shell" inert={!!target}>
-        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={selectNode} stale={stale} loadFailed={!!errors.nodes} />
+        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={selectNode} stale={stale} loadFailed={!!errors.nodes} pending={pendings} />
         <main>
           {/* While the hub is unreachable the header already says so: hide network failures, keep HTTP errors. */}
           {[...new Set(Object.values(errors).flatMap((e) => (e && !(stale && e.network) ? [e.msg] : [])))].map((msg) => (
@@ -663,7 +761,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                     streams={streams}
                     actionsDisabledReason={actionsDisabledReason}
                     unavailable={node.online ? null : "This node is offline; no live security snapshot."}
-                    pending={null}
+                    pending={pendings[node.id]?.pending ?? null}
                     onAction={openModal}
                     onPid={showPid}
                     onContainer={() => {

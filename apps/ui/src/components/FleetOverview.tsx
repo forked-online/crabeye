@@ -43,7 +43,7 @@ export function FleetOverview({ nodes, selectedId, onSelect, stale = false, load
       </div>
       {nodes.length === 0 &&
         (loadFailed ? (
-          <div className="empty">Could not load the fleet from the hub. See the error message on the right.</div>
+          <div className="empty">Could not load the fleet from the hub. The reason is shown with the page errors.</div>
         ) : (
           <div className="empty">No nodes enrolled yet. Run `crabeye-hub token create` and start an agent.</div>
         ))}

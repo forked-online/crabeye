@@ -410,8 +410,10 @@ async fn fleet_database_fault_never_pushes_an_empty_fleet_to_ui_sockets() {
     let deadline = Instant::now() + Duration::from_millis(800);
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
         match recv::<UiServerMessage>(&mut ui, left).await {
+            // A healthy tick may still land just before the schema break; only an
+            // empty fleet (the bug) can come out of a broken database.
             Some(UiServerMessage::Fleet { nodes }) => {
-                panic!("pushed a fleet of {} nodes during a database fault", nodes.len())
+                assert!(!nodes.is_empty(), "pushed an empty fleet during a database fault")
             }
             Some(_) => {}
             None => break,

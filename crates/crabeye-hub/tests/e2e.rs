@@ -746,10 +746,7 @@ fn start_ticks(pid: u32) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_agent_full_flow() {
     let hub = start_hub().await;
-    let cfg = AgentConfig {
-        hub_url: hub.agent_url(),
-        token: hub.agent_token.clone(),
-    };
+    let cfg = AgentConfig::new(hub.agent_url(), hub.agent_token.clone());
     let (stop_agent, agent_stopped) = oneshot::channel::<()>();
     let agent = tokio::spawn(run_forever(cfg, AgentRuntime::host(), async {
         let _ = agent_stopped.await;

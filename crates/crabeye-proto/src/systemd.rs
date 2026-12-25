@@ -43,7 +43,8 @@ pub const PROTECTED_UNIT_STEMS: &[&str] = &[
 ];
 
 /// Unit name prefixes that are protected (`systemd-journald.service`,
-/// `user@1000.service` which hosts a user's bus and manager).
+/// `user@1000.service` which hosts a user's bus and manager, and every
+/// `crabeye-*` unit, like `crabeye-*` containers).
 pub const PROTECTED_UNIT_PREFIXES: &[&str] = &["systemd-", "user@", "user-runtime-dir@"];
 
 /// Why a name was rejected by [`UnitName::parse`], [`crate::ContainerId::parse`]
@@ -515,10 +516,27 @@ mod tests {
             "docker.service",
             "sshd-keygen-helper.service",
             "postgresql@16-main.service",
-            "crabeye-demo-worker.service",
+            "crabeyes.service",
         ] {
             assert!(!is_protected_unit(&unit(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn every_crabeye_unit_is_protected() {
+        // Q4 (decided): every `crabeye-*` unit is protected, like `crabeye-*` containers.
+        for name in [
+            "crabeye-demo-worker.service",
+            "crabeye-agent.socket",
+            "crabeye_backup.timer",
+            "Crabeye-Hub.service",
+            "crabeye.service",
+        ] {
+            assert!(is_protected_unit(&unit(name)), "{name}");
+        }
+        let r = unit_protection_reason(&unit("crabeye-demo-worker.service"), &[]).expect("protected");
+        assert!(r.contains("Crabeye"), "{r}");
+        assert!(!r.contains("user's session"), "reason names the right rule: {r}");
     }
 
     #[test]

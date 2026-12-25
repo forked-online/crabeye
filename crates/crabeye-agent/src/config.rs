@@ -1,7 +1,7 @@
 //! Agent TOML config (`/etc/crabeye/agent.toml`).
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -12,6 +12,47 @@ pub struct AgentConfig {
     pub hub_url: String,
     /// Per-node enrollment token from `crabeye-hub token create`.
     pub token: String,
+    /// D-Bus system bus socket (PID 1's systemd).
+    #[serde(default = "default_system_bus_path")]
+    pub system_bus_path: PathBuf,
+    /// User buses to probe, besides `$XDG_RUNTIME_DIR/bus` when that is set.
+    #[serde(default)]
+    pub user_bus_paths: Vec<PathBuf>,
+    /// Docker Engine socket.
+    #[serde(default = "default_docker_socket")]
+    pub docker_socket: PathBuf,
+    /// Units refused for stop/restart on top of the built-in list (full names or stems).
+    #[serde(default)]
+    pub extra_protected_units: Vec<String>,
+    /// Container names refused for stop/restart on top of `crabeye-*` and the label.
+    #[serde(default)]
+    pub extra_protected_containers: Vec<String>,
+}
+
+pub const DEFAULT_SYSTEM_BUS_PATH: &str = "/run/dbus/system_bus_socket";
+pub const DEFAULT_DOCKER_SOCKET: &str = "/var/run/docker.sock";
+
+fn default_system_bus_path() -> PathBuf {
+    PathBuf::from(DEFAULT_SYSTEM_BUS_PATH)
+}
+
+fn default_docker_socket() -> PathBuf {
+    PathBuf::from(DEFAULT_DOCKER_SOCKET)
+}
+
+impl AgentConfig {
+    /// A config with every optional key at its default.
+    pub fn new(hub_url: impl Into<String>, token: impl Into<String>) -> Self {
+        Self {
+            hub_url: hub_url.into(),
+            token: token.into(),
+            system_bus_path: default_system_bus_path(),
+            user_bus_paths: Vec::new(),
+            docker_socket: default_docker_socket(),
+            extra_protected_units: Vec::new(),
+            extra_protected_containers: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

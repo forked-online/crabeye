@@ -1,0 +1,588 @@
+//! P2-M2: systemd over D-Bus against a private dbus-daemon + fake Manager,
+//! journal argv/parsing, debounce, polkit rule drift. Unprivileged only.
+
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crabeye_agent::actions::{ActionRunner, Verdict};
+use crabeye_agent::config::parse_config;
+use crabeye_agent::systemd::journal::{journal_args, journal_failure_message, parse_journal_line};
+use crabeye_agent::systemd::watch::debounced;
+use crabeye_agent::systemd::{
+    SystemdActionHandler, SystemdModule, SystemdSettings, JOB_STILL_RUNNING,
+};
+use crabeye_proto::{
+    ActionRequest, ActionStatus, LogStream, ModuleState, SystemdUnitAction, UnitActiveState,
+    UnitName, UnitRef, UnitScope, LOG_LINE_MAX_BYTES, PROTECTED_UNIT_PREFIXES,
+    PROTECTED_UNIT_STEMS,
+};
+use futures_util::StreamExt;
+use support::fake_systemd::{unit, FakeSystemd, JobScript, PrivateBus};
+
+fn my_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
+}
+
+fn settings(system: PathBuf, users: Vec<PathBuf>) -> SystemdSettings {
+    SystemdSettings {
+        system_bus_path: system,
+        user_bus_paths: users,
+        extra_protected_units: Vec::new(),
+        agent_uid: my_uid(),
+        job_timeout: Duration::from_secs(3),
+        connect_timeout: Duration::from_secs(2),
+    }
+}
+
+fn uref(scope: UnitScope, name: &str) -> UnitRef {
+    UnitRef {
+        scope,
+        name: UnitName::parse(name).expect("unit name"),
+    }
+}
+
+fn sys(name: &str) -> UnitRef {
+    uref(UnitScope::System, name)
+}
+
+fn demo_units() -> Vec<support::fake_systemd::FakeUnit> {
+    vec![
+        unit("nginx.service", "active", 4242),
+        unit("sshd.service", "active", 812),
+        unit("cron.timer", "active", 0),
+        unit("dbus.socket", "active", 0),
+        unit("backup.service", "inactive", 0),
+        unit("weird-state.service", "hibernating", 0),
+        unit("home.mount", "active", 0),
+        // Outside the allowed charset (escaped names): skipped and counted.
+        unit("systemd-fsck@dev-disk-by\\x2duuid-1234.service", "active", 0),
+        unit("-.service", "active", 0),
+    ]
+}
+
+/// A private bus with the fake Manager; `None` only if dbus-daemon is absent.
+async fn fake_system() -> Option<(PrivateBus, FakeSystemd)> {
+    let bus = PrivateBus::start()?;
+    let fake = FakeSystemd::serve(&bus, demo_units()).await;
+    Some((bus, fake))
+}
+
+fn missing(dir: &Path) -> PathBuf {
+    dir.join("absent/bus")
+}
+
+// ---- probing (E16, E17, E18, capability states) ----------------------------
+
+#[tokio::test]
+async fn missing_system_bus_is_unavailable() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let m = SystemdModule::new(settings(missing(dir.path()), vec![missing(dir.path())]));
+    let statuses = m.probe().await;
+    assert_eq!(statuses.len(), 1, "a missing user bus is not reported: {statuses:?}");
+    assert_eq!(statuses[0].scope, UnitScope::System);
+    assert_eq!(statuses[0].state, ModuleState::Unavailable);
+    assert!(
+        statuses[0].detail.as_deref().unwrap_or("").starts_with("no "),
+        "{statuses:?}"
+    );
+    assert_eq!(
+        m.capabilities().await,
+        (ModuleState::Unavailable, ModuleState::Unavailable)
+    );
+    let snap = m.snapshot().await;
+    assert!(snap.units.is_empty());
+    assert_eq!(snap.scopes, statuses);
+}
+
+#[tokio::test]
+async fn eacces_on_the_bus_socket_is_restricted() {
+    if my_uid() == 0 {
+        eprintln!("SKIP: root ignores socket permissions, EACCES cannot be produced");
+        return;
+    }
+    let Some((bus, _fake)) = fake_system().await else {
+        return;
+    };
+    std::fs::set_permissions(&bus.socket, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    let m = SystemdModule::new(settings(bus.socket.clone(), vec![]));
+    let statuses = m.probe().await;
+    std::fs::set_permissions(&bus.socket, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    assert_eq!(statuses[0].state, ModuleState::Restricted, "{statuses:?}");
+    assert!(
+        statuses[0].detail.as_deref().unwrap_or("").contains("ermission denied"),
+        "{statuses:?}"
+    );
+}
+
+#[tokio::test]
+async fn bus_without_systemd_is_unavailable() {
+    let Some(bus) = PrivateBus::start() else {
+        return;
+    };
+    let m = SystemdModule::new(settings(bus.socket.clone(), vec![]));
+    let statuses = m.probe().await;
+    assert_eq!(statuses[0].state, ModuleState::Unavailable, "{statuses:?}");
+    assert_eq!(
+        statuses[0].detail.as_deref(),
+        Some("no systemd on the bus (PID 1 is not systemd)")
+    );
+}
+
+#[tokio::test]
+async fn fake_manager_is_available_and_scopes_are_independent() {
+    let Some((bus, _fake)) = fake_system().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tmp");
+    let m = SystemdModule::new(settings(bus.socket.clone(), vec![missing(dir.path())]));
+    m.probe().await;
+    assert_eq!(
+        m.capabilities().await,
+        (ModuleState::Available, ModuleState::Unavailable)
+    );
+    // The same fake as a user bus (owned by this uid) and no system bus.
+    let m = SystemdModule::new(settings(missing(dir.path()), vec![bus.socket.clone()]));
+    let statuses = m.probe().await;
+    assert_eq!(
+        m.capabilities().await,
+        (ModuleState::Unavailable, ModuleState::Available)
+    );
+    assert!(statuses
+        .iter()
+        .any(|s| s.scope == UnitScope::User { uid: my_uid() } && s.state == ModuleState::Available));
+}
+
+// ---- listing (E11, MainPID, protection advisory) ----------------------------
+
+#[tokio::test]
+async fn snapshot_lists_units_with_pids_and_skips_invalid_names() {
+    let Some((bus, _fake)) = fake_system().await else {
+        return;
+    };
+    let m = SystemdModule::new(settings(bus.socket.clone(), vec![]));
+    let snap = m.snapshot().await;
+    let names: Vec<&str> = snap.units.iter().map(|u| u.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec![
+            "backup.service",
+            "cron.timer",
+            "dbus.socket",
+            "nginx.service",
+            "sshd.service",
+            "weird-state.service"
+        ],
+        "sorted, only .service/.socket/.timer, invalid names skipped"
+    );
+    assert_eq!(snap.skipped_invalid_names, 2);
+    assert_eq!(snap.truncated, 0);
+    let nginx = snap.units.iter().find(|u| u.name.as_str() == "nginx.service").expect("nginx");
+    assert_eq!(nginx.scope, UnitScope::System);
+    assert_eq!(nginx.main_pid, Some(4242));
+    assert_eq!(nginx.active_state, UnitActiveState::Active);
+    assert_eq!(nginx.sub_state, "running");
+    assert_eq!(nginx.unit_file_state.as_deref(), Some("enabled"));
+    assert_eq!(nginx.active_enter_unix_ms, Some(1_766_620_800_000));
+    assert!(nginx.protected_reason.is_none());
+    let backup = snap.units.iter().find(|u| u.name.as_str() == "backup.service").expect("backup");
+    assert_eq!(backup.main_pid, None, "MainPID 0 -> None");
+    let sshd = snap.units.iter().find(|u| u.name.as_str() == "sshd.service").expect("sshd");
+    assert!(sshd.protected_reason.is_some());
+    let weird = snap.units.iter().find(|u| u.name.as_str() == "weird-state.service").expect("w");
+    assert_eq!(weird.active_state, UnitActiveState::Unknown, "E64 at the agent");
+    assert_eq!(snap.scopes[0].state, ModuleState::Available);
+}
+
+#[tokio::test]
+async fn change_signals_reach_the_change_stream() {
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let m = SystemdModule::new(settings(bus.socket.clone(), vec![]));
+    let mut changes = m.change_stream().await;
+    fake.add_unit(unit("late.service", "active", 77)).await;
+    let got = tokio::time::timeout(Duration::from_secs(5), changes.next()).await;
+    assert!(matches!(got, Ok(Some(()))), "UnitNew marks the list dirty");
+    let snap = m.snapshot().await;
+    assert!(snap.units.iter().any(|u| u.name.as_str() == "late.service"));
+}
+
+// ---- actions (E1, E3, E5, E14, E19, E20, E21) --------------------------------
+
+#[tokio::test]
+async fn protected_units_are_refused_for_stop_and_restart_without_bus_contact() {
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let m = SystemdModule::new(settings(bus.socket.clone(), vec![]));
+    for name in [
+        "sshd.service",
+        "ssh.service",
+        "tailscaled.service",
+        "crabeye-agent.service",
+        "crabeye-hub.service",
+        "dbus.service",
+        "systemd-journald.service",
+        "crabeye-demo-worker.service",
+    ] {
+        for action in [SystemdUnitAction::Stop, SystemdUnitAction::Restart] {
+            let v = m.execute(&sys(name), action).await;
+            assert_eq!(v.status, ActionStatus::Denied, "{name} {action:?}: {v:?}");
+            assert!(v.message.contains("protected unit"), "{v:?}");
+        }
+    }
+    assert!(fake.calls().is_empty(), "no bus call for a refused unit: {:?}", fake.calls());
+    // Start and Reload of a protected unit are allowed (bringing sshd back is the point).
+    let v = m.execute(&sys("sshd.service"), SystemdUnitAction::Start).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    let v = m.execute(&sys("sshd.service"), SystemdUnitAction::Reload).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    assert_eq!(fake.calls(), vec!["StartUnit(sshd.service)", "ReloadUnit(sshd.service)"]);
+}
+
+#[tokio::test]
+async fn extra_protected_units_come_from_the_config() {
+    let cfg = parse_config(
+        "hub_url = \"ws://127.0.0.1:1/ws/agent\"\ntoken = \"t\"\nextra_protected_units = [\"orca.service\", \"Postgres\"]\nsystem_bus_path = \"/nonexistent/crabeye-test/bus\"\n",
+    )
+    .expect("config");
+    let m = SystemdModule::new(SystemdSettings::from_config(&cfg));
+    for name in ["orca.service", "postgres.service", "postgres.socket"] {
+        let v = m.execute(&sys(name), SystemdUnitAction::Restart).await;
+        assert_eq!(v.status, ActionStatus::Denied, "{name}: {v:?}");
+        assert!(v.message.contains("extra_protected_units"), "{v:?}");
+    }
+    // Not protected, and the bus is missing: refused for a different reason.
+    let v = m.execute(&sys("nginx.service"), SystemdUnitAction::Restart).await;
+    assert_ne!(v.status, ActionStatus::Succeeded, "{v:?}");
+}
+
+#[tokio::test]
+async fn restart_runs_a_job_and_waits_for_job_removed() {
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let m = SystemdModule::new(settings(bus.socket.clone(), vec![]));
+    let v = m.execute(&sys("nginx.service"), SystemdUnitAction::Restart).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    assert!(v.message.contains("done"), "{v:?}");
+    let v = m.execute(&sys("nginx.service"), SystemdUnitAction::Stop).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    assert_eq!(
+        fake.calls(),
+        vec!["RestartUnit(nginx.service)", "StopUnit(nginx.service)"]
+    );
+    fake.set_script(JobScript::Result("failed".into()));
+    let v = m.execute(&sys("backup.service"), SystemdUnitAction::Start).await;
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(v.message.contains("'failed'"), "{v:?}");
+}
+
+#[tokio::test]
+async fn polkit_access_denied_is_denied_and_no_such_unit_is_failed() {
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let m = SystemdModule::new(settings(bus.socket.clone(), vec![]));
+    fake.set_script(JobScript::AccessDenied);
+    let v = m.execute(&sys("nginx.service"), SystemdUnitAction::Stop).await;
+    assert_eq!(v.status, ActionStatus::Denied, "{v:?}");
+    assert!(v.message.contains("AccessDenied"), "{v:?}");
+    fake.set_script(JobScript::NoSuchUnit);
+    let v = m.execute(&sys("ghost.service"), SystemdUnitAction::Start).await;
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(v.message.contains("NoSuchUnit"), "{v:?}");
+}
+
+#[tokio::test]
+async fn a_job_that_never_finishes_is_failed_with_outcome_unknown() {
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let mut s = settings(bus.socket.clone(), vec![]);
+    s.job_timeout = Duration::from_millis(300);
+    let m = SystemdModule::new(s);
+    fake.set_script(JobScript::Never);
+    let v = m.execute(&sys("nginx.service"), SystemdUnitAction::Restart).await;
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(v.message.contains(JOB_STILL_RUNNING), "{v:?}");
+    assert_eq!(
+        JOB_STILL_RUNNING,
+        "outcome unknown: the job was still running; check the unit's state"
+    );
+}
+
+#[tokio::test]
+async fn a_scope_the_agent_did_not_probe_is_denied() {
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let m = SystemdModule::new(settings(bus.socket.clone(), vec![]));
+    let v = m
+        .execute(&uref(UnitScope::User { uid: 4321 }, "orca.service"), SystemdUnitAction::Start)
+        .await;
+    assert_eq!(v.status, ActionStatus::Denied, "{v:?}");
+    assert!(v.message.contains("not managed by this agent"), "{v:?}");
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn another_uids_user_bus_is_read_only() {
+    // Q1: list it if the bus lets us, refuse actions (a per-user agent is needed).
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tmp");
+    let mut s = settings(missing(dir.path()), vec![bus.socket.clone()]);
+    let owner = my_uid();
+    s.agent_uid = owner.wrapping_add(1);
+    let m = SystemdModule::new(s);
+    let statuses = m.probe().await;
+    let user = statuses
+        .iter()
+        .find(|st| st.scope == UnitScope::User { uid: owner })
+        .expect("user scope reported");
+    assert_eq!(user.state, ModuleState::Restricted);
+    assert!(user.detail.as_deref().unwrap_or("").contains("read-only"), "{user:?}");
+    let snap = m.snapshot().await;
+    assert!(
+        snap.units
+            .iter()
+            .any(|u| u.scope == UnitScope::User { uid: owner } && u.name.as_str() == "nginx.service"),
+        "read-only scope is still listed"
+    );
+    let v = m
+        .execute(&uref(UnitScope::User { uid: owner }, "nginx.service"), SystemdUnitAction::Start)
+        .await;
+    assert_eq!(v.status, ActionStatus::Denied, "{v:?}");
+    assert!(v.message.contains("read-only"), "{v:?}");
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_user_bus_that_rejects_our_credentials_is_restricted() {
+    // The bus accepts only ANONYMOUS; the agent offers EXTERNAL only.
+    let Some(bus) = PrivateBus::start_with_auth("ANONYMOUS", true) else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tmp");
+    let mut s = settings(missing(dir.path()), vec![bus.socket.clone()]);
+    s.agent_uid = my_uid().wrapping_add(1);
+    let m = SystemdModule::new(s);
+    let statuses = m.probe().await;
+    let user = statuses
+        .iter()
+        .find(|st| matches!(st.scope, UnitScope::User { .. }))
+        .expect("user scope reported");
+    assert_eq!(user.state, ModuleState::Restricted, "{user:?}");
+    let detail = user.detail.as_deref().unwrap_or("");
+    assert!(
+        detail.contains(&format!("uid {} bus rejects agent uid {}", my_uid(), my_uid().wrapping_add(1))),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn the_runner_routes_systemd_requests_to_the_async_handler() {
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let m = Arc::new(SystemdModule::new(settings(bus.socket.clone(), vec![])));
+    let runner = Arc::new(ActionRunner::new(vec![]).with_async(Arc::new(SystemdActionHandler::new(m))));
+    let r = runner
+        .clone()
+        .run(
+            "a1".into(),
+            ActionRequest::SystemdUnit {
+                unit: sys("nginx.service"),
+                action: SystemdUnitAction::Restart,
+            },
+        )
+        .await;
+    assert_eq!(r.action_id, "a1");
+    assert_eq!(r.status, ActionStatus::Succeeded, "{r:?}");
+    let r = runner
+        .run(
+            "a2".into(),
+            ActionRequest::SystemdUnit {
+                unit: sys("sshd.service"),
+                action: SystemdUnitAction::Restart,
+            },
+        )
+        .await;
+    assert_eq!(r.status, ActionStatus::Denied, "{r:?}");
+    assert_eq!(fake.calls(), vec!["RestartUnit(nginx.service)"]);
+    let v = Verdict::succeeded("x");
+    assert!(v.report.is_none());
+}
+
+// ---- journal (E12, E13) -------------------------------------------------------
+
+#[test]
+fn journal_argv_per_scope_is_exact_and_shell_free() {
+    let tail = ["-n", "200", "-o", "json", "--no-pager"];
+    let system = journal_args(&sys("nginx.service"), 998, false);
+    let mut want: Vec<String> = vec!["-u".into(), "nginx.service".into()];
+    want.extend(tail.map(String::from));
+    assert_eq!(system, want);
+
+    let own = journal_args(&uref(UnitScope::User { uid: 998 }, "orca.service"), 998, true);
+    let mut want: Vec<String> = vec!["--user".into(), "-u".into(), "orca.service".into()];
+    want.extend(tail.map(String::from));
+    want.push("-f".into());
+    assert_eq!(own, want);
+
+    let other = journal_args(&uref(UnitScope::User { uid: 1000 }, "orca.service"), 998, false);
+    let mut want: Vec<String> = vec![
+        "_SYSTEMD_USER_UNIT=orca.service".into(),
+        "_UID=1000".into(),
+    ];
+    want.extend(tail.map(String::from));
+    assert_eq!(other, want);
+    assert!(!other.iter().any(|a| a == "--user" || a == "--user-unit"));
+
+    // A template instance with ':' and '@' stays one argument.
+    let inst = journal_args(&sys("sshd@0-10.0.0.1:22.service"), 0, false);
+    assert_eq!(inst[1], "sshd@0-10.0.0.1:22.service");
+    assert_eq!(inst.len(), 7);
+}
+
+#[test]
+fn journal_json_lines_become_log_lines() {
+    let l = parse_journal_line(
+        r#"{"MESSAGE":"Started nginx","PRIORITY":"6","__REALTIME_TIMESTAMP":"1766620800123456","_PID":"1"}"#,
+    );
+    assert_eq!(l.text, "Started nginx");
+    assert_eq!(l.priority, Some(6));
+    assert_eq!(l.ts_unix_ms, Some(1_766_620_800_123));
+    assert_eq!(l.stream, LogStream::Journal);
+    assert!(!l.truncated);
+
+    let bytes = parse_journal_line(r#"{"MESSAGE":[104,105,255],"PRIORITY":"3"}"#);
+    assert_eq!(bytes.text, "hi\u{fffd}");
+    assert_eq!(bytes.priority, Some(3));
+
+    let plain = parse_journal_line("-- No entries --");
+    assert_eq!(plain.text, "-- No entries --");
+    assert_eq!(plain.ts_unix_ms, None);
+
+    let long = format!(r#"{{"MESSAGE":"{}"}}"#, "é".repeat(LOG_LINE_MAX_BYTES));
+    let cut = parse_journal_line(&long);
+    assert!(cut.truncated);
+    assert!(cut.text.len() <= LOG_LINE_MAX_BYTES);
+
+    let bad_priority = parse_journal_line(r#"{"MESSAGE":"x","PRIORITY":"99"}"#);
+    assert_eq!(bad_priority.priority, None);
+}
+
+#[test]
+fn journal_permission_failure_names_the_group() {
+    let m = journal_failure_message(
+        "No journal files were opened due to insufficient permissions.",
+    );
+    assert!(m.contains("systemd-journal"), "{m}");
+    let m = journal_failure_message("Failed to add match 'x': Invalid argument\nmore");
+    assert_eq!(m, "journalctl failed: Failed to add match 'x': Invalid argument");
+}
+
+// ---- debounce (E22) -----------------------------------------------------------
+
+#[tokio::test(start_paused = true)]
+async fn change_storms_produce_at_most_one_snapshot_per_500ms() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let changes = tokio_stream_from(rx);
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let e = emitted.clone();
+    let task = tokio::spawn(debounced(
+        changes,
+        Duration::from_millis(500),
+        Duration::from_secs(30),
+        move || {
+            let e = e.clone();
+            async move {
+                e.fetch_add(1, Ordering::SeqCst);
+            }
+        },
+    ));
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(emitted.load(Ordering::SeqCst), 1, "initial snapshot");
+    // 230 signals over 1.15 s (the last one lands after the 1 s snapshot).
+    for _ in 0..230 {
+        tx.send(()).expect("send");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let during = emitted.load(Ordering::SeqCst);
+    assert!(
+        (2..=4).contains(&during),
+        "1.15 s of storm -> at most one snapshot per 500 ms, got {during} (incl. initial)"
+    );
+    // The storm ends: one trailing snapshot carries the final state.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let after = emitted.load(Ordering::SeqCst);
+    assert_eq!(after, during + 1, "trailing snapshot after the last change");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(emitted.load(Ordering::SeqCst), after, "quiet: nothing until the resync");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(emitted.load(Ordering::SeqCst), after + 1, "30 s resync");
+    task.abort();
+}
+
+fn tokio_stream_from(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<()>,
+) -> futures_util::stream::BoxStream<'static, ()> {
+    futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed()
+}
+
+// ---- polkit rule drift --------------------------------------------------------
+
+fn js_array(text: &str, var: &str) -> Vec<String> {
+    let start = text
+        .find(&format!("var {var} = ["))
+        .unwrap_or_else(|| panic!("{var} not in the rule file"));
+    let rest = &text[start..];
+    let open = rest.find('[').expect("[") + 1;
+    let close = rest.find(']').expect("]");
+    rest[open..close]
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+#[test]
+fn polkit_rule_lists_match_the_agent_guardrail() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/polkit/50-crabeye-systemd.rules");
+    let text = std::fs::read_to_string(&path).expect("deploy/polkit/50-crabeye-systemd.rules");
+    let mut stems = js_array(&text, "PROTECTED_STEMS");
+    let mut want: Vec<String> = PROTECTED_UNIT_STEMS.iter().map(|s| s.to_string()).collect();
+    stems.sort();
+    want.sort();
+    assert_eq!(stems, want, "stems drifted from crabeye-proto");
+    let mut prefixes = js_array(&text, "PROTECTED_PREFIXES");
+    let mut want: Vec<String> = PROTECTED_UNIT_PREFIXES.iter().map(|s| s.to_string()).collect();
+    prefixes.sort();
+    want.sort();
+    assert_eq!(prefixes, want, "prefixes drifted from crabeye-proto");
+    assert!(text.contains("org.freedesktop.systemd1.manage-units"));
+    assert!(text.contains("subject.user == \"crabeye\""));
+}
+
+#[test]
+fn config_accepts_phase2_keys_with_defaults() {
+    let c = parse_config("hub_url = \"ws://h/ws/agent\"\ntoken = \"t\"\n").expect("cfg");
+    assert_eq!(c.system_bus_path, PathBuf::from("/run/dbus/system_bus_socket"));
+    assert_eq!(c.docker_socket, PathBuf::from("/var/run/docker.sock"));
+    assert!(c.user_bus_paths.is_empty());
+    let c = parse_config(
+        "hub_url = \"ws://h/ws/agent\"\ntoken = \"t\"\nuser_bus_paths = [\"/run/user/1000/bus\"]\ndocker_socket = \"/tmp/d.sock\"\nextra_protected_containers = [\"db\"]\n",
+    )
+    .expect("cfg");
+    assert_eq!(c.user_bus_paths, vec![PathBuf::from("/run/user/1000/bus")]);
+    assert_eq!(c.docker_socket, PathBuf::from("/tmp/d.sock"));
+    assert_eq!(c.extra_protected_containers, vec!["db".to_string()]);
+}

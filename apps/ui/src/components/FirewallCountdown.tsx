@@ -18,7 +18,7 @@ interface BarProps {
 /** What the screen reader hears: every 15 s, then every second of the last 10 s. */
 function announcement(secs: number, nodeName: string): string | null {
   if (secs <= 0) return `Time is up: the agent is rolling the firewall change on ${nodeName} back`;
-  if (secs <= 10 || secs % 15 === 0) return `${secs} seconds left to confirm the firewall change on ${nodeName}`;
+  if (secs <= 10 || secs % 15 === 0) return `${secs} second${secs === 1 ? "" : "s"} left to confirm the firewall change on ${nodeName}`;
   return null;
 }
 

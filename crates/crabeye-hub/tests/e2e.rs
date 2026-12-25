@@ -746,9 +746,13 @@ fn start_ticks(pid: u32) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_agent_full_flow() {
     let hub = start_hub().await;
-    let cfg = AgentConfig::new(hub.agent_url(), hub.agent_token.clone());
+    let mut cfg = AgentConfig::new(hub.agent_url(), hub.agent_token.clone());
+    // Never the host's system bus or Docker socket in tests: missing temp paths.
+    cfg.system_bus_path = hub._dir.path().join("no-system-bus");
+    cfg.docker_socket = hub._dir.path().join("no-docker.sock");
+    let rt = AgentRuntime::for_config(&cfg);
     let (stop_agent, agent_stopped) = oneshot::channel::<()>();
-    let agent = tokio::spawn(run_forever(cfg, AgentRuntime::host(), async {
+    let agent = tokio::spawn(run_forever(cfg, rt, async {
         let _ = agent_stopped.await;
     }));
 

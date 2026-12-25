@@ -21,8 +21,14 @@ use crabeye_proto::{
 
 use crate::actions::{now_unix_ms, ActionRunner, NixSignalSender, SignalGuard};
 use crate::config::AgentConfig;
+use crate::docker::{DockerActionHandler, DockerModule, DockerSettings};
 use crate::procfs::vitals::VitalsSampler;
 use crate::procfs::{ProcFs, ProcessCollector, SelfIdentity};
+use crate::streams::{Lanes, StreamContext, TopicManager, STREAM_LANE_CAPACITY};
+use crate::systemd::{SystemdActionHandler, SystemdModule, SystemdSettings};
+
+/// How often bus/socket probes re-run (a `CapabilitiesChanged` goes out on change).
+pub const REPROBE_EVERY: Duration = Duration::from_secs(30);
 
 /// Everything a session needs besides the config.
 #[derive(Clone)]
@@ -31,20 +37,67 @@ pub struct AgentRuntime {
     pub me: SelfIdentity,
     pub runner: Arc<ActionRunner>,
     pub heartbeat_every: Duration,
+    pub systemd: Option<Arc<SystemdModule>>,
+    pub docker: Option<Arc<DockerModule>>,
+    pub streams: Arc<StreamContext>,
+    pub reprobe_every: Duration,
 }
 
 impl AgentRuntime {
-    /// Real host `/proc`, real `kill(2)`.
+    /// Real host `/proc`, real `kill(2)`, the default bus and Docker paths.
     pub fn host() -> Self {
+        Self::for_config(&AgentConfig::new("ws://127.0.0.1:7474/ws/agent", "unused"))
+    }
+
+    /// Real host `/proc` and `kill(2)`; systemd and Docker at the paths in `cfg`.
+    pub fn for_config(cfg: &AgentConfig) -> Self {
+        let systemd = Arc::new(SystemdModule::new(SystemdSettings::from_config(cfg)));
+        let docker = Arc::new(DockerModule::new(DockerSettings::from_config(cfg)));
+        Self::with_modules(Some(systemd), Some(docker))
+    }
+
+    /// Real `/proc` and `kill(2)` with the given modules (tests pass fakes).
+    pub fn with_modules(
+        systemd: Option<Arc<SystemdModule>>,
+        docker: Option<Arc<DockerModule>>,
+    ) -> Self {
         let fs = ProcFs::host();
         let me = SelfIdentity::current();
         let guard = SignalGuard::new(fs.clone(), me, NixSignalSender);
+        let mut runner = ActionRunner::new(vec![Box::new(guard)]);
+        if let Some(s) = &systemd {
+            runner = runner.with_async(Arc::new(SystemdActionHandler::new(s.clone())));
+        }
+        if let Some(d) = &docker {
+            runner = runner.with_async(Arc::new(DockerActionHandler::new(d.clone())));
+        }
         Self {
             fs,
             me,
-            runner: Arc::new(ActionRunner::new(vec![Box::new(guard)])),
+            runner: Arc::new(runner),
             heartbeat_every: Duration::from_secs(10),
+            streams: Arc::new(StreamContext::new(systemd.clone(), docker.clone())),
+            systemd,
+            docker,
+            reprobe_every: REPROBE_EVERY,
         }
+    }
+
+    /// Probe every module now and build the capability set.
+    pub async fn probe_capabilities(&self) -> NodeCapabilities {
+        let processes = self.process_module_state();
+        let (sys, user) = match &self.systemd {
+            Some(s) => {
+                s.probe().await;
+                s.capabilities().await
+            }
+            None => (ModuleState::Unavailable, ModuleState::Unavailable),
+        };
+        let docker = match &self.docker {
+            Some(d) => d.probe().await.0,
+            None => ModuleState::Unavailable,
+        };
+        NodeCapabilities::phase2(processes, sys, user, docker)
     }
 
     /// `Restricted` when other users' `fd/` tables are unreadable (no CAP_DAC_READ_SEARCH).
@@ -119,11 +172,12 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
     let host_info = tokio::task::spawn_blocking(move || fs.host_info())
         .await
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
+    let capabilities = rt.probe_capabilities().await;
     let hello = AgentMessage::Hello {
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
         protocol_version: PROTOCOL_VERSION,
         host_info,
-        capabilities: NodeCapabilities::phase1(rt.process_module_state()),
+        capabilities,
     };
     sink.send(text(&hello)?)
         .await
@@ -138,10 +192,19 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
         _ => return Err(ClientError::Protocol("no Welcome from hub".into())),
     };
 
-    // Writer task: everything outbound goes through one channel.
+    // Writer task: two lanes. The unbounded lane (vitals, heartbeats,
+    // snapshots, results) goes first; the bounded lane carries log batches and
+    // stats, so a slow hub fills the agent's log rings instead of its memory.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentMessage>();
+    let (stream_tx, mut stream_rx) = mpsc::channel::<AgentMessage>(STREAM_LANE_CAPACITY);
     let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        loop {
+            let next = tokio::select! {
+                biased;
+                m = out_rx.recv() => m,
+                m = stream_rx.recv() => m,
+            };
+            let Some(msg) = next else { break };
             let frame = match text(&msg) {
                 Ok(frame) => frame,
                 Err(e) => {
@@ -161,6 +224,17 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
     let mut vitals_tick = ticker(vitals_every);
     let mut hb_tick = ticker(rt.heartbeat_every);
     let mut proc_tick: Option<Interval> = None;
+    let mut topics = TopicManager::new(
+        rt.streams.clone(),
+        Lanes {
+            out: out_tx.clone(),
+            stream: stream_tx.clone(),
+        },
+    );
+    drop(stream_tx);
+    let mut reprobe_tick = ticker(rt.reprobe_every);
+    reprobe_tick.reset();
+    let last_caps = Arc::new(tokio::sync::Mutex::new(capabilities));
 
     let snapshot = |collector: Arc<Mutex<ProcessCollector>>,
                     tx: mpsc::UnboundedSender<AgentMessage>| {
@@ -196,6 +270,19 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
             _ = tick_opt(&mut proc_tick) => {
                 snapshot(collector.clone(), out_tx.clone());
             }
+            _ = reprobe_tick.tick() => {
+                let rt = rt.clone();
+                let tx = out_tx.clone();
+                let last = last_caps.clone();
+                tokio::spawn(async move {
+                    let mut last = last.lock().await;
+                    let now = rt.probe_capabilities().await;
+                    if now != *last {
+                        *last = now;
+                        let _ = tx.send(AgentMessage::CapabilitiesChanged { capabilities: now });
+                    }
+                });
+            }
             incoming = stream.next() => {
                 let t = match incoming {
                     Some(Ok(Message::Text(t))) => t,
@@ -215,8 +302,8 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                     Ok(HubMessage::ExecuteAction { action_id, request }) => {
                         let runner = rt.runner.clone();
                         let tx = out_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let result = runner.execute(&action_id, &request);
+                        tokio::spawn(async move {
+                            let result = runner.run(action_id, request).await;
                             tracing::info!(action_id = %result.action_id, status = ?result.status, "{}", result.message);
                             if tx.send(AgentMessage::ActionResult(result)).is_err() {
                                 tracing::warn!("hub connection closed before the action result could be sent; the hub times the action out");
@@ -224,16 +311,16 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                         });
                     }
                     Ok(HubMessage::Welcome { .. }) => {}
-                    // Phase 2 topics: the hub only sends these to agents that advertise
-                    // the module, which this agent does not do yet.
                     Ok(HubMessage::SetStream { topic, enabled }) => {
-                        tracing::debug!(?topic, enabled, "stream topic not handled by this agent yet");
+                        tracing::debug!(?topic, enabled, "stream topic");
+                        topics.set(topic, enabled);
                     }
                     Err(e) => break Err(ClientError::Protocol(e.to_string())),
                 }
             }
         }
     };
+    drop(topics);
     drop(out_tx);
     writer.abort();
     end

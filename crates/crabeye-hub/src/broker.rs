@@ -4,15 +4,31 @@
 //! Nothing here is persisted: process lists live only while at least one UI
 //! client watches the node.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crabeye_proto::{
-    ActionRequest, ActionResult, HostVitals, HubMessage, ProcessInfo, SocketVisibility,
-    UiServerMessage,
+    ActionRequest, ActionResult, ContainerStats, DockerSnapshot, HostVitals, HubMessage, LogBatch,
+    LogLine, LogSource, ProcessInfo, SocketVisibility, StreamTopic, SystemdUnitsSnapshot,
+    UiServerMessage, LOG_INITIAL_TAIL_LINES, MIN_PROTOCOL_PHASE2, PROTOCOL_VERSION,
 };
+
+/// Lines kept per active log topic for a UI that subscribes late.
+pub const LOG_REPLAY_LINES: usize = LOG_INITIAL_TAIL_LINES;
+/// Capacity of the hub -> UI broadcast (log batches are the busiest frames).
+pub const UI_BROADCAST_CAPACITY: usize = 1024;
+
+/// The last lines of one active log topic.
+#[derive(Debug, Default)]
+struct Replay {
+    lines: VecDeque<LogLine>,
+    seq: u64,
+    dropped: u64,
+}
+
+type TopicKey = (String, StreamTopic);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum BrokerError {
@@ -23,6 +39,7 @@ pub enum BrokerError {
 struct AgentHandle {
     conn_id: u64,
     tx: mpsc::UnboundedSender<HubMessage>,
+    protocol_version: u32,
 }
 
 #[derive(Default)]
@@ -33,6 +50,47 @@ struct Inner {
     vitals: HashMap<String, HostVitals>,
     snapshots: HashMap<String, UiServerMessage>,
     pending: HashMap<String, oneshot::Sender<ActionResult>>,
+    topic_subs: HashMap<TopicKey, usize>,
+    unit_cache: HashMap<String, SystemdUnitsSnapshot>,
+    docker_cache: HashMap<String, DockerSnapshot>,
+    log_replay: HashMap<(String, LogSource), Replay>,
+}
+
+impl Inner {
+    fn subscribed(&self, node_id: &str, topic: &StreamTopic) -> bool {
+        self.topic_subs
+            .get(&(node_id.to_string(), topic.clone()))
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
+
+    fn drop_topic_cache(&mut self, node_id: &str, topic: &StreamTopic) {
+        match topic {
+            StreamTopic::SystemdUnits => {
+                self.unit_cache.remove(node_id);
+            }
+            StreamTopic::Docker => {
+                self.docker_cache.remove(node_id);
+            }
+            StreamTopic::Logs { source } => {
+                self.log_replay.remove(&(node_id.to_string(), source.clone()));
+            }
+            StreamTopic::ContainerStats { .. } => {}
+        }
+    }
+
+    /// Phase 2 frames go only to agents that speak protocol 2.
+    fn send_topic(&self, node_id: &str, topic: &StreamTopic, enabled: bool) {
+        if let Some(agent) = self.agents.get(node_id) {
+            if agent.protocol_version >= MIN_PROTOCOL_PHASE2 {
+                let _ = agent.tx.send(HubMessage::SetStream {
+                    topic: topic.clone(),
+                    enabled,
+                });
+            }
+        }
+    }
 }
 
 pub struct Broker {
@@ -43,7 +101,7 @@ pub struct Broker {
 
 impl Broker {
     pub fn new(process_interval_ms: u64) -> Self {
-        let (ui_tx, _) = broadcast::channel(256);
+        let (ui_tx, _) = broadcast::channel(UI_BROADCAST_CAPACITY);
         Self {
             inner: Mutex::new(Inner::default()),
             ui_tx,
@@ -62,18 +120,40 @@ impl Broker {
         }
     }
 
-    /// Register a (re)connected agent. A newer connection replaces an older one.
+    /// Register a (re)connected agent speaking this hub's protocol.
     pub fn register_agent(&self, node_id: &str, tx: mpsc::UnboundedSender<HubMessage>) -> u64 {
+        self.register_agent_with_protocol(node_id, tx, PROTOCOL_VERSION)
+    }
+
+    /// Register a (re)connected agent; a newer connection replaces an older
+    /// one. Streams with UI subscribers are re-enabled on the new connection
+    /// (Phase 2 topics only for protocol >= 2).
+    pub fn register_agent_with_protocol(
+        &self,
+        node_id: &str,
+        tx: mpsc::UnboundedSender<HubMessage>,
+        protocol_version: u32,
+    ) -> u64 {
         let mut inner = self.lock();
         inner.next_conn += 1;
         let conn_id = inner.next_conn;
         if inner.subscribers.get(node_id).copied().unwrap_or(0) > 0 {
             let _ = tx.send(self.stream_msg(true));
         }
-        inner
-            .agents
-            .insert(node_id.to_string(), AgentHandle { conn_id, tx });
+        inner.agents.insert(
+            node_id.to_string(),
+            AgentHandle {
+                conn_id,
+                tx,
+                protocol_version,
+            },
+        );
         conn_id
+    }
+
+    /// The protocol version the node's live connection announced.
+    pub fn agent_protocol(&self, _node_id: &str) -> Option<u32> {
+        None
     }
 
     /// Remove the agent only if `conn_id` is still the live connection.
@@ -82,6 +162,10 @@ impl Broker {
         if inner.agents.get(node_id).map(|a| a.conn_id) == Some(conn_id) {
             inner.agents.remove(node_id);
             inner.snapshots.remove(node_id);
+            // Topic subscriptions stay (UIs still want them); stale data goes.
+            inner.unit_cache.remove(node_id);
+            inner.docker_cache.remove(node_id);
+            inner.log_replay.retain(|(n, _), _| n != node_id);
             true
         } else {
             false
@@ -126,6 +210,31 @@ impl Broker {
     pub fn subscriber_count(&self, node_id: &str) -> usize {
         self.lock().subscribers.get(node_id).copied().unwrap_or(0)
     }
+
+    /// P2-M4 red: topic refcounting is not implemented yet.
+    pub fn subscribe_topic(&self, _node_id: &str, _topic: &StreamTopic) -> Option<UiServerMessage> {
+        None
+    }
+
+    pub fn unsubscribe_topic(&self, _node_id: &str, _topic: &StreamTopic) {}
+
+    pub fn topic_count(&self, _node_id: &str, _topic: &StreamTopic) -> usize {
+        0
+    }
+
+    pub fn active_topics(&self) -> Vec<(String, StreamTopic)> {
+        Vec::new()
+    }
+
+    pub fn on_units(&self, _node_id: &str, _snapshot: SystemdUnitsSnapshot) {}
+
+    pub fn on_docker(&self, _node_id: &str, _snapshot: DockerSnapshot) {}
+
+    pub fn on_log_batch(&self, _node_id: &str, _batch: LogBatch) {}
+
+    pub fn on_stats(&self, _node_id: &str, _stats: ContainerStats) {}
+
+    pub fn on_stream_error(&self, _node_id: &str, _topic: StreamTopic, _message: String) {}
 
     pub fn on_vitals(&self, node_id: &str, v: HostVitals) {
         self.lock().vitals.insert(node_id.to_string(), v);

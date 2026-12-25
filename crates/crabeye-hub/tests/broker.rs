@@ -141,3 +141,174 @@ async fn snapshots_fan_out_and_are_dropped_when_unwatched() {
         "process lists are not kept once nobody watches"
     );
 }
+
+// ---- Phase 2 topics (E43, E45, E46, protocol gate) --------------------------
+
+mod topics {
+    use super::drain;
+    use crabeye_hub::broker::Broker;
+    use crabeye_proto::{
+        HubMessage, LogBatch, LogLine, LogSource, LogStream, ModuleState, StreamTopic,
+        SystemdScopeStatus, SystemdUnitsSnapshot, UiServerMessage, UnitName, UnitRef, UnitScope,
+    };
+    use tokio::sync::mpsc;
+
+    fn set(topic: &StreamTopic, enabled: bool) -> HubMessage {
+        HubMessage::SetStream {
+            topic: topic.clone(),
+            enabled,
+        }
+    }
+
+    fn logs() -> StreamTopic {
+        StreamTopic::Logs {
+            source: LogSource::Unit {
+                unit: UnitRef {
+                    scope: UnitScope::System,
+                    name: UnitName::parse("nginx.service").expect("name"),
+                },
+            },
+        }
+    }
+
+    fn source() -> LogSource {
+        match logs() {
+            StreamTopic::Logs { source } => source,
+            _ => unreachable!(),
+        }
+    }
+
+    fn batch(seq: u64, from: usize, n: usize, dropped: u64) -> LogBatch {
+        LogBatch {
+            source: source(),
+            seq,
+            lines: (from..from + n)
+                .map(|i| LogLine {
+                    ts_unix_ms: None,
+                    stream: LogStream::Journal,
+                    priority: None,
+                    text: format!("l{i}"),
+                    truncated: false,
+                })
+                .collect(),
+            dropped_lines: dropped,
+        }
+    }
+
+    fn units() -> SystemdUnitsSnapshot {
+        SystemdUnitsSnapshot {
+            ts_unix_ms: 1,
+            scopes: vec![SystemdScopeStatus {
+                scope: UnitScope::System,
+                state: ModuleState::Unavailable,
+                detail: Some("no bus".into()),
+            }],
+            units: vec![],
+            skipped_invalid_names: 0,
+            truncated: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn topic_refcount_sends_set_stream_only_on_zero_crossings() {
+        let b = Broker::new(2000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        b.register_agent("n1", tx);
+        let t = StreamTopic::SystemdUnits;
+        assert!(b.subscribe_topic("n1", &t).is_none());
+        assert!(b.subscribe_topic("n1", &t).is_none(), "no cache yet");
+        assert_eq!(b.topic_count("n1", &t), 2);
+        assert_eq!(drain(&mut rx), vec![set(&t, true)], "0 -> 1 only");
+        b.unsubscribe_topic("n1", &t);
+        assert!(drain(&mut rx).is_empty(), "2 -> 1 is silent");
+        b.unsubscribe_topic("n1", &t);
+        assert_eq!(drain(&mut rx), vec![set(&t, false)], "1 -> 0 stops the stream");
+        b.unsubscribe_topic("n1", &t);
+        assert_eq!(b.topic_count("n1", &t), 0, "never negative");
+        assert!(drain(&mut rx).is_empty());
+        // Topics are independent of each other and of the process stream.
+        b.subscribe_topic("n1", &logs());
+        b.subscribe_topic("n1", &StreamTopic::Docker);
+        assert_eq!(drain(&mut rx), vec![set(&logs(), true), set(&StreamTopic::Docker, true)]);
+        assert_eq!(b.subscriber_count("n1"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_reconnecting_agent_gets_every_subscribed_topic_again() {
+        let b = Broker::new(2000);
+        b.subscribe_topic("n1", &StreamTopic::SystemdUnits);
+        b.subscribe_topic("n1", &logs());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        b.register_agent("n1", tx);
+        let mut got = drain(&mut rx);
+        got.sort_by_key(|m| format!("{m:?}"));
+        let mut want = vec![set(&logs(), true), set(&StreamTopic::SystemdUnits, true)];
+        want.sort_by_key(|m| format!("{m:?}"));
+        assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn a_phase1_agent_never_gets_set_stream() {
+        let b = Broker::new(2000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        b.register_agent_with_protocol("old", tx, 1);
+        assert_eq!(b.agent_protocol("old"), Some(1));
+        b.subscribe_topic("old", &StreamTopic::SystemdUnits);
+        b.unsubscribe_topic("old", &StreamTopic::SystemdUnits);
+        assert!(drain(&mut rx).is_empty(), "a protocol 1 agent cannot decode SetStream");
+        b.subscribe_topic("old", &StreamTopic::Docker);
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        b.register_agent_with_protocol("old", tx2, 1);
+        assert!(drain(&mut rx2).is_empty());
+    }
+
+    #[tokio::test]
+    async fn late_joiners_get_the_cached_snapshot_and_a_log_replay() {
+        let b = Broker::new(2000);
+        let mut ui = b.ui_events();
+        // Frames for a topic nobody watches are dropped, not cached.
+        b.on_units("n1", units());
+        assert!(ui.try_recv().is_err());
+        b.subscribe_topic("n1", &StreamTopic::SystemdUnits);
+        b.on_units("n1", units());
+        assert!(matches!(ui.try_recv(), Ok(UiServerMessage::SystemdUnits { .. })));
+        match b.subscribe_topic("n1", &StreamTopic::SystemdUnits) {
+            Some(UiServerMessage::SystemdUnits { node_id, snapshot }) => {
+                assert_eq!(node_id, "n1");
+                assert_eq!(snapshot, units());
+            }
+            other => panic!("{other:?}"),
+        }
+
+        b.subscribe_topic("n1", &logs());
+        b.on_log_batch("n1", batch(0, 0, 150, 0));
+        b.on_log_batch("n1", batch(1, 150, 150, 7));
+        match b.subscribe_topic("n1", &logs()) {
+            Some(UiServerMessage::LogBatch { batch, .. }) => {
+                assert_eq!(batch.lines.len(), 200, "replay ring holds the last 200 lines");
+                assert_eq!(batch.lines[0].text, "l100");
+                assert_eq!(batch.lines[199].text, "l299");
+                assert_eq!(batch.seq, 1, "latest seq");
+                assert_eq!(batch.dropped_lines, 7, "current dropped count");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The last UI leaves: caches go, a new first subscriber gets nothing stale.
+        b.unsubscribe_topic("n1", &logs());
+        b.unsubscribe_topic("n1", &logs());
+        assert!(b.subscribe_topic("n1", &logs()).is_none());
+        assert!(b.subscribe_topic("n1", &logs()).is_none(), "replay was dropped at 0");
+    }
+
+    #[tokio::test]
+    async fn an_agent_going_away_drops_its_caches_but_keeps_subscriptions() {
+        let b = Broker::new(2000);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let conn = b.register_agent("n1", tx);
+        b.subscribe_topic("n1", &StreamTopic::SystemdUnits);
+        b.on_units("n1", units());
+        assert!(b.unregister_agent("n1", conn));
+        assert_eq!(b.topic_count("n1", &StreamTopic::SystemdUnits), 1);
+        assert!(b.subscribe_topic("n1", &StreamTopic::SystemdUnits).is_none(), "no stale snapshot");
+    }
+}

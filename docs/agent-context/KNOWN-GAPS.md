@@ -1,7 +1,7 @@
 # Known gaps
 
-- **VPS (`vmi3115148`) OS/glibc unverified**: Required before producing release binaries for remote agent deployment (check via SSH when ready to deploy Milestone 5).
-- **Tauri Linux & Android build prerequisites unverified**: Native `webkit2gtk`, Android NDK, and `aarch64-linux-android` targets have not been checked yet; verify before Milestone 5 Tauri packaging.
+- **VPS (`vmi3115148`) OS/glibc unverified**: Required before producing release binaries for remote agent deployment (check via SSH before deploying the agent there).
+- **Tauri Linux & Android build prerequisites unverified**: Native `webkit2gtk`, Android NDK, and `aarch64-linux-android` targets have not been checked yet; verify before Tauri packaging.
 - **Local vs remote default branch naming**: Local repo originally started on `master`, while `origin/HEAD` tracks `origin/main` (`8270ee8`). Always branch feature work off `origin/main`.
 - **Screenshots cover a sandbox host, not `agent-hub`**: live Chromium QA ran against a cloud sandbox's real `/proc` (Ubuntu 24.04, ext4). Real Omarchy/Btrfs host screenshots are still to be taken on `agent-hub`.
 - **Tauri shell never built**: `apps/ui/src-tauri/` config was checked with `tauri info` only; no `webkit2gtk` / NDK in the sandbox. Run `pnpm tauri dev` on a desktop before relying on it.
@@ -14,3 +14,4 @@
 - **Fleet database faults on a live socket are quiet in the UI**: if `list_nodes` keeps failing, the UI socket skips fleet pushes (never an empty fleet) and REST answers 500, but a tab already connected just keeps its last fleet with no banner, and the hub logs one error per UI session per push interval (2 s). A rate-limited log and a degraded signal to the UI are still to do.
 - **Lagged UI sockets drop broadcasts silently**: `ui_ws.rs` skips `RecvError::Lagged` without a log or resync, so a slow tab can miss Audit events until it reconnects (Fleet recovers on the next tick).
 - **Empty or unreadable fleet main pane**: the main pane still says "Select a node." and the pill reads "0/0 Nodes Online" when the fleet is empty or could not be read; the sidebar and banner carry the real reason.
+- **Phase 2 carry-overs from the PR #8 review** (CTO/QA non-blocking items): (1) single-use `POST /api/ws-ticket` instead of the long-lived token in `/ws/ui?token=` (see the WebSocket token item above); (2) `ActionConfirmModal.tsx` default audit reason (`"Demo: stop disposable worker process"`) becomes an input placeholder; (3) synchronous `rusqlite` `Mutex<Connection>` calls inside async hub handlers move to `tokio::task::spawn_blocking`.

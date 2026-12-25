@@ -82,18 +82,22 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [outcome, setOutcome] = useState<AuditEntry | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   // Page-level errors per source, so one request succeeding clears only its own error.
-  const [errors, setErrors] = useState<Partial<Record<"nodes" | "audit", string>>>({});
+  // A network failure (no HTTP status) is hidden while the hub is unreachable; HTTP errors never are.
+  const [errors, setErrors] = useState<Partial<Record<"nodes" | "audit", { msg: string; network: boolean }>>>({});
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const live = useRef<LiveConnection | null>(null);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedId;
 
-  const setErr = useCallback((source: "nodes" | "audit", msg: string | null) => {
+  const setErr = useCallback((source: "nodes" | "audit", e: unknown) => {
     setErrors((cur) => {
-      if ((cur[source] ?? null) === msg) return cur;
       const next = { ...cur };
-      if (msg === null) delete next[source];
-      else next[source] = msg;
+      if (e === null) {
+        if (!(source in cur)) return cur;
+        delete next[source];
+      } else {
+        next[source] = { msg: e instanceof Error ? e.message : String(e), network: (e as { status?: number }).status === undefined };
+      }
       return next;
     });
   }, []);
@@ -109,7 +113,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
 
   const fail = useCallback(
     (source: "nodes" | "audit") => (e: unknown) => {
-      if (!signOutIf401(e)) setErr(source, e instanceof Error ? e.message : String(e));
+      if (!signOutIf401(e)) setErr(source, e);
     },
     [signOutIf401, setErr],
   );
@@ -142,7 +146,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         api.listNodes().then(
           () => setErr("nodes", null),
           (e: unknown) => {
-            signOutIf401(e);
+            // 401: sign out. Other HTTP errors (e.g. 503) are worth showing; network errors are not.
+            if (!signOutIf401(e) && (e as { status?: number }).status !== undefined) setErr("nodes", e);
           },
         );
       },
@@ -259,13 +264,12 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       <div className="shell">
         <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} stale={stale} />
         <main>
-          {/* While the hub is unreachable the header already says so; raw fetch errors add nothing. */}
-          {!stale &&
-            [...new Set(Object.values(errors))].map((msg) => (
-              <div key={msg} className="restricted-alert error" role="status">
-                {msg}
-              </div>
-            ))}
+          {/* While the hub is unreachable the header already says so: hide network failures, keep HTTP errors. */}
+          {[...new Set(Object.values(errors).flatMap((e) => (e && !(stale && e.network) ? [e.msg] : [])))].map((msg) => (
+            <div key={msg} className="restricted-alert error" role="status">
+              {msg}
+            </div>
+          ))}
           {node ? (
             <>
               <div className="node-hdr">
@@ -315,6 +319,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           busy={busy}
           outcome={outcome}
           error={dispatchError}
+          unavailableReason={stale ? "Hub unreachable" : node.online ? null : "Node offline"}
           focusFallback={() => document.getElementById("proc-search") ?? document.getElementById("audit-btn")}
           onConfirm={dispatch}
           onClose={() => {

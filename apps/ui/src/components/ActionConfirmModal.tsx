@@ -12,17 +12,19 @@ interface Props {
   outcome: AuditEntry | null;
   /** Why the last dispatch has no verdict (network or HTTP error), already worded for the operator. */
   error?: string | null;
+  /** Set when the node went offline or the hub became unreachable after the modal opened. */
+  unavailableReason?: string | null;
   /** Where focus goes on close when the element that opened the modal is gone (e.g. the stopped row). */
   focusFallback?: () => HTMLElement | null;
   onConfirm(choice: { signal: Signal; reason: string }): void;
   onClose(): void;
 }
 
-export function ActionConfirmModal({ nodeName, process, busy, outcome, error = null, focusFallback, onConfirm, onClose }: Props) {
+export function ActionConfirmModal({ nodeName, process, busy, outcome, error = null, unavailableReason = null, focusFallback, onConfirm, onClose }: Props) {
   const [signal, setSignal] = useState<Signal>("SIGTERM");
   const [reason, setReason] = useState("Demo: stop disposable worker process");
   const blocked = process.protected;
-  const canSend = !busy && !blocked && !outcome && reason.trim().length > 0;
+  const canSend = !busy && !blocked && !outcome && !unavailableReason && reason.trim().length > 0;
   const dialogRef = useRef<HTMLDivElement>(null);
   const pressedOnBackdrop = useRef(false);
   const releasedOnBackdrop = useRef(false);
@@ -70,7 +72,8 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialogRef.current?.querySelector<HTMLElement>("select, input, button")?.focus();
     return () => {
-      if (opener?.isConnected) opener.focus();
+      // The opener may be gone (its row left the table) or disabled (node offline).
+      if (opener?.isConnected && !opener.hasAttribute("disabled")) opener.focus();
       else fallbackRef.current?.()?.focus();
     };
   }, []);
@@ -81,7 +84,12 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
       closeBtnRef.current?.focus();
       return;
     }
-    if (busy) return;
+    if (busy) {
+      // Both buttons are disabled while dispatching: park focus on the dialog itself.
+      const active = document.activeElement;
+      if (!(active instanceof HTMLElement) || !dialogRef.current?.contains(active) || active.hasAttribute("disabled")) dialogRef.current?.focus();
+      return;
+    }
     const active = document.activeElement;
     if (!(active instanceof HTMLElement) || !dialogRef.current?.contains(active)) confirmRef.current?.focus();
   }, [busy, outcome]);
@@ -105,7 +113,7 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
         if (onBackdrop && !busy) onClose();
       }}
     >
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" ref={dialogRef}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" ref={dialogRef} tabIndex={-1}>
         <h3 id="confirm-title">Confirm Process Signal</h3>
         <div className="modal-note">
           Agent enforces <code>(pid, start_time_ticks)</code> verification and protected-daemon guardrails before signaling. Hub records{" "}
@@ -132,6 +140,11 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
           <label htmlFor="reasonInput">Audit reason (persisted to SQLite)</label>
           <input id="reasonInput" value={reason} maxLength={500} onChange={(e) => setReason(e.target.value)} disabled={!!outcome} />
         </div>
+        {unavailableReason && !outcome && (
+          <div className="prot-note" role="status">
+            {unavailableReason}: nothing can be sent right now.
+          </div>
+        )}
         {error && !outcome && (
           <div className="prot-note" role="alert">
             {error}

@@ -23,6 +23,12 @@ export interface HubApi {
   connect(handlers: LiveHandlers): LiveConnection;
 }
 
+/**
+ * Longest a REST call may take. Above the hub's 10 s action wait, so a slow
+ * agent verdict is not cut off, but a half-open connection cannot hang the UI.
+ */
+export const REQUEST_TIMEOUT_MS = 15_000;
+
 export class HubError extends Error {
   constructor(
     readonly status: number,
@@ -38,7 +44,18 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
   const auth = { Authorization: `Bearer ${token}` };
 
   async function json<T>(path: string, init?: RequestInit): Promise<T> {
-    const res = await fetch(`${base}${path}`, { ...init, headers: { ...auth, ...(init?.headers ?? {}) } });
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+    let res: Response;
+    try {
+      res = await fetch(`${base}${path}`, { ...init, signal: ctl.signal, headers: { ...auth, ...(init?.headers ?? {}) } });
+    } catch (e) {
+      // A plain Error with no HTTP status: callers treat it as "no reply from the hub".
+      if (ctl.signal.aborted) throw new Error(`no answer within ${REQUEST_TIMEOUT_MS / 1000} s`);
+      throw e;
+    } finally {
+      clearTimeout(timer);
+    }
     if (!res.ok) {
       throw new HubError(res.status, res.status === 401 ? "The Hub rejected this UI token (401)." : `${res.status} ${await res.text()}`);
     }

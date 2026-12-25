@@ -36,7 +36,9 @@ shell.
   Stack restarts are sequential, skip protected members, continue after a
   failure and return a structured `StackRestartReport` persisted in
   `audit_log.result_report_json` (migration 2) (D9). The hub waits 60 s for a
-  stack restart, 10 s otherwise (Q3).
+  stack restart, 25 s for a single container start/stop/restart (above
+  Docker's 10 s stop grace; amended 2026-12-25, the UI waits 30 s), 10 s
+  otherwise (Q3).
 - **Other users' user units are read-only** (Q1): listed if that bus lets the
   agent in, logs via `_SYSTEMD_USER_UNIT=` + `_UID=`, actions refused; acting
   on them needs a per-user agent.
@@ -71,7 +73,8 @@ shell.
   `dbus-daemon` with a fake zbus Manager and an axum fake Engine on temp Unix
   sockets; the demo shows Unavailable states on hosts without systemd/Docker.
 - Known gaps: per-user agent for other users' units, real-host verification of
-  zbus/bollard/polkit, single container stop near the 10 s hub wait.
+  zbus/bollard/polkit (the single container stop near the hub wait was fixed
+  by the 25 s container wait).
 
 ## Addendum (2026-12-25): showcase node
 - `demo.sh --showcase` demonstrates Phase 2 on hosts without systemd/Docker by

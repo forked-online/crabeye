@@ -317,7 +317,9 @@ writer task: the existing outbound WS writer
   `ALTER TABLE audit_log ADD COLUMN result_report_json TEXT` (NULL for Phase 1 rows), finalize stores
   `serde_json(report)`. Server-side validation is the typed deserialization (invalid names → axum's
   `Json` rejection, **422**, nothing audited) plus the existing reason check (1..=500 chars).
-  Stack restarts get a longer wait: `action_timeout_stack = 60 s` (Q3).
+  Stack restarts get a longer wait: `action_timeout_stack = 60 s` (Q3). Single container
+  actions wait `action_timeout_container = 25 s` (above Docker's 10 s stop grace; the UI request
+  timeout for them is 30 s), others 10 s.
 - `CapabilitiesChanged` → `record_hello`-style update of `capabilities_json` + fleet push.
 
 ## 6. Capability state mapping (agent probes)
@@ -538,7 +540,7 @@ M2 and M3 can run in parallel after the shared `streams/` module lands (M2 owns 
 
 ## 14. Open questions (decided 2026-12-25)
 
-Decisions: **Q1** read-only (units of another uid's user bus are listed when that bus lets the agent in, logs via `_SYSTEMD_USER_UNIT=<name> _UID=<uid>`; actions refused by the agent; a per-user agent is the way to act, see KNOWN-GAPS). **Q2** `failed` with "outcome unknown: the job was still running; check the unit's state", no new status. **Q3** stack restart timeout 60 s, single actions keep 10 s. **Q4** every `crabeye-*`/`crabeye_*` unit (and `crabeye.service`) is protected: `PROTECTED_UNIT_PREFIXES` gains `crabeye-`, `crabeye_`; `PROTECTED_UNIT_STEMS` gains `crabeye` (contract change in P2-M2, red→green, polkit rule mirrors it).
+Decisions: **Q1** read-only (units of another uid's user bus are listed when that bus lets the agent in, logs via `_SYSTEMD_USER_UNIT=<name> _UID=<uid>`; actions refused by the agent; a per-user agent is the way to act, see KNOWN-GAPS). **Q2** `failed` with "outcome unknown: the job was still running; check the unit's state", no new status. **Q3** stack restart timeout 60 s, single actions keep 10 s (amended: single container actions wait 25 s, since Docker's stop grace alone is 10 s). **Q4** every `crabeye-*`/`crabeye_*` unit (and `crabeye.service`) is protected: `PROTECTED_UNIT_PREFIXES` gains `crabeye-`, `crabeye_`; `PROTECTED_UNIT_STEMS` gains `crabeye` (contract change in P2-M2, red→green, polkit rule mirrors it).
 
 
 - Q1 User units of another user (`orca.service`, uid 1000, home server): the user bus only accepts its

@@ -36,8 +36,23 @@ export const REQUEST_TIMEOUT_MS = 15_000;
  */
 export const STACK_RESTART_TIMEOUT_MS = 65_000;
 
-/** Single Docker container actions (see the hub's container wait). */
-export const CONTAINER_ACTION_TIMEOUT_MS = REQUEST_TIMEOUT_MS;
+/**
+ * A single container stop/restart: Docker waits up to 10 s before SIGKILL and
+ * the hub waits 25 s for the verdict, so the request may take that long.
+ */
+export const CONTAINER_ACTION_TIMEOUT_MS = 30_000;
+
+/** How long to wait for the hub's answer to an action. */
+export function actionTimeoutMs(request: ActionSubmission["request"]): number {
+  switch (request.kind) {
+    case "DockerStackRestart":
+      return STACK_RESTART_TIMEOUT_MS;
+    case "DockerContainer":
+      return CONTAINER_ACTION_TIMEOUT_MS;
+    default:
+      return REQUEST_TIMEOUT_MS;
+  }
+}
 
 export class HubError extends Error {
   constructor(
@@ -96,7 +111,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(submission),
         },
-        submission.request.kind === "DockerStackRestart" ? STACK_RESTART_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+        actionTimeoutMs(submission.request),
       ),
     connect(handlers) {
       const wanted = new Set<string>();

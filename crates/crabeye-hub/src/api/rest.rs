@@ -110,10 +110,10 @@ pub async fn submit_action(
             .broker
             .agent_protocol(&node_id)
             .is_some_and(|v| v < MIN_PROTOCOL_PHASE2);
-    let timeout = if matches!(request, ActionRequest::DockerStackRestart(_)) {
-        st.opts.action_timeout_stack
-    } else {
-        st.opts.action_timeout
+    let timeout = match &request {
+        ActionRequest::DockerStackRestart(_) => st.opts.action_timeout_stack,
+        ActionRequest::DockerContainer { .. } => st.opts.action_timeout_container,
+        _ => st.opts.action_timeout,
     };
 
     let (status, message, finished, report): (ActionStatus, String, i64, Option<ActionReport>) =

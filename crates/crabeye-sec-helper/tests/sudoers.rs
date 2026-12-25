@@ -52,7 +52,15 @@ fn shipped_units_never_fail_on_a_missing_optional_path() {
         "systemd/crabeye-sec-sweep.service",
         "systemd/crabeye-hub.service",
     ] {
-        for line in deploy(unit).lines().map(str::trim).filter(|l| !l.starts_with('#')) {
+        let text = deploy(unit);
+        // StateDirectory= directories are created before the sandbox is set up.
+        let created: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("StateDirectory="))
+            .flat_map(str::split_whitespace)
+            .map(|d| format!("/var/lib/{d}"))
+            .collect();
+        for line in text.lines().map(str::trim).filter(|l| !l.starts_with('#')) {
             let Some((key, value)) = line.split_once('=') else { continue };
             if !matches!(key.trim(), "ReadWritePaths" | "ReadOnlyPaths" | "InaccessiblePaths" | "ExecPaths" | "NoExecPaths") {
                 continue;
@@ -60,7 +68,7 @@ fn shipped_units_never_fail_on_a_missing_optional_path() {
             for path in value.split_whitespace() {
                 let bare = path.trim_start_matches(['-', '+']);
                 assert!(
-                    path.starts_with('-') || ALWAYS_THERE.contains(&bare),
+                    path.starts_with('-') || ALWAYS_THERE.contains(&bare) || created.iter().any(|c| c == bare),
                     "{unit}: {key}={path} fails the unit when the path is missing; prefix it with '-'"
                 );
             }

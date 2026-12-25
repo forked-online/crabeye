@@ -112,6 +112,8 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
         return Ok(HelperResult::Fail2ban(fail2ban::snapshot(ctx)));
     }
     let _lock = lock(ctx)?;
+    // What a crashed run left behind (only under the lock).
+    firewall::tidy(ctx);
     match op {
         HelperOp::Probe | HelperOp::Fail2banStatus => unreachable_op(),
         HelperOp::Fail2banBan { jail, ip, protected } => fail2ban::ban(ctx, jail, *ip, protected),

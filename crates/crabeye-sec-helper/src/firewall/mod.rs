@@ -29,7 +29,7 @@ use crabeye_proto::ModuleState;
 use crate::ctx::Ctx;
 use crate::fail2ban::tool_failure;
 use crate::tool::{self, ToolError, ToolOutput};
-use crate::whitelist::atomic_write;
+use crate::whitelist::{atomic_write, atomic_write_with};
 use crate::{err, HelperFailure};
 
 /// Confirm is still accepted this long after the deadline.
@@ -318,11 +318,28 @@ fn mkdir_private(path: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
-/// Create the state directories (0700).
+/// Create the state directories (0700) and check them: each must be a real
+/// directory (no symlink) owned by the helper's effective user and writable
+/// by nobody else. The helper restores snapshots from here as root, so a
+/// directory another user can write (one `StateDirectory=` made for the
+/// agent's user, say) could hold forged snapshots: refused (fail closed).
 pub fn ensure_state_dirs(ctx: &Ctx) -> Result<PathBuf, HelperFailure> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let dir = state_dir(ctx);
+    let euid = nix::unistd::geteuid().as_raw();
     for d in [dir.clone(), pending_dir(ctx), resolved_dir(ctx)] {
         mkdir_private(&d).map_err(|e| err(HelperErrorKind::Failed, format!("{}: {e}", d.display())))?;
+        let meta = std::fs::symlink_metadata(&d)
+            .map_err(|e| err(HelperErrorKind::Failed, format!("{}: {e}", d.display())))?;
+        if !meta.is_dir() || meta.uid() != euid || meta.permissions().mode() & 0o022 != 0 {
+            return Err(err(
+                HelperErrorKind::Failed,
+                format!(
+                    "state directory {} must be a directory owned by uid {euid} that no other user can write                      (install -d -m 0700 -o root -g root {SEC_STATE_DIR}); refusing to use it",
+                    d.display()
+                ),
+            ));
+        }
     }
     Ok(dir)
 }
@@ -337,30 +354,153 @@ fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
+/// Put `bytes` into `path` for a restore. Identical content is left alone
+/// (no write at all). Otherwise temp file + rename in the same directory;
+/// where the directory is read-only or the file is a bind mount (the agent's
+/// systemd sandbox: `ProtectSystem=strict` with `ReadWritePaths=` naming only
+/// the file, P3-B2) the file is rewritten in place (open without following a
+/// symlink, write, truncate, fsync), as `ufw` itself writes it.
+pub fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::OpenOptionsExt;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(std::io::Error::other(format!("{} is a symlink; refusing to follow it", path.display())));
+    }
+    if std::fs::read(path).is_ok_and(|cur| cur == bytes) {
+        return Ok(());
+    }
+    match atomic_write(path, bytes, mode) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if path.exists()
+                && matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied
+                        | ErrorKind::ReadOnlyFilesystem
+                        | ErrorKind::ResourceBusy
+                        | ErrorKind::CrossesDevices
+                ) =>
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(path)?;
+            f.write_all(bytes)?;
+            f.set_len(u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
+            f.sync_all()
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn io_fail(what: &str) -> impl Fn(std::io::Error) -> HelperFailure + '_ {
     move |e| err(HelperErrorKind::Failed, format!("{what}: {e}"))
 }
 
-/// Every pending record, oldest first (a record whose resolution already
-/// exists is a leftover of a crash between the two writes: removed).
-pub fn pending_records(ctx: &Ctx) -> Vec<PendingFirewallChange> {
+/// A pending directory's record as read back.
+#[derive(Debug, Clone)]
+enum Slot {
+    /// `record.json` parsed.
+    Record(PendingFirewallChange),
+    /// `record.json` exists but does not parse (P3-M3: fail closed). It was
+    /// written after the complete snapshot, so the change may be applied:
+    /// it is pending with its time up, rolled back from its snapshot.
+    Damaged(PendingFirewallChange),
+    /// No `record.json`: the run that made the directory stopped before the
+    /// record (written before anything changes), so nothing was applied.
+    Empty,
+}
+
+impl Slot {
+    fn pending(&self) -> Option<&PendingFirewallChange> {
+        match self {
+            Slot::Record(p) | Slot::Damaged(p) => Some(p),
+            Slot::Empty => None,
+        }
+    }
+}
+
+const RECORD: &str = "record.json";
+/// The requested change, written before the snapshot (names a damaged record's change).
+const CHANGE: &str = "change.json";
+
+/// The backend a snapshot directory was taken for (a damaged record's).
+fn snapshot_backend(dir: &Path) -> FirewallBackend {
+    if dir.join(SNAP_NFT).exists() || dir.join(SNAP_NFT_ABSENT).exists() {
+        FirewallBackend::Nftables
+    } else if dir.join(SNAP_SHOW).exists() {
+        FirewallBackend::Ufw
+    } else {
+        FirewallBackend::None
+    }
+}
+
+fn read_slot(dir: &Path, id: &ChangeId) -> Slot {
+    match std::fs::read(dir.join(RECORD)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Slot::Empty,
+        Ok(bytes) => match serde_json::from_slice::<PendingFirewallChange>(&bytes) {
+            Ok(rec) if &rec.change_id == id => Slot::Record(rec),
+            _ => Slot::Damaged(damaged_record(dir, id)),
+        },
+        Err(_) => Slot::Damaged(damaged_record(dir, id)),
+    }
+}
+
+fn damaged_record(dir: &Path, id: &ChangeId) -> PendingFirewallChange {
+    let change = std::fs::read(dir.join(CHANGE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<FirewallChange>(&b).ok())
+        .unwrap_or(FirewallChange::SetDefaultIncoming { policy: FirewallPolicy::Allow });
+    PendingFirewallChange {
+        change_id: id.clone(),
+        change,
+        backend: snapshot_backend(dir),
+        applied_at_unix_ms: 0,
+        deadline_unix_ms: 0,
+        timeout_ms: 0,
+        remaining_ms: 0,
+    }
+}
+
+/// Every pending directory with a parseable id, read only (no lock needed).
+fn slots(ctx: &Ctx) -> Vec<(PathBuf, ChangeId, Slot)> {
     let Ok(rd) = std::fs::read_dir(pending_dir(ctx)) else {
         return Vec::new();
     };
-    let mut out: Vec<PendingFirewallChange> = rd
-        .filter_map(Result::ok)
+    rd.filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .filter_map(|e| {
-            let text = std::fs::read_to_string(e.path().join("record.json")).ok()?;
-            let rec: PendingFirewallChange = serde_json::from_str(&text).ok()?;
-            if resolved_dir(ctx).join(format!("{}.json", rec.change_id)).exists() {
-                let _ = std::fs::remove_dir_all(e.path());
-                return None;
-            }
-            Some(rec)
+            let id = ChangeId::parse(&e.file_name().to_string_lossy()).ok()?;
+            let path = e.path();
+            let slot = read_slot(&path, &id);
+            Some((path, id, slot))
         })
+        .collect()
+}
+
+/// Every pending change (damaged records included, as expired), oldest
+/// first. A directory whose resolution exists is the leftover of a crash
+/// after the resolution was written (no longer pending).
+pub fn pending_records(ctx: &Ctx) -> Vec<PendingFirewallChange> {
+    let mut out: Vec<PendingFirewallChange> = slots(ctx)
+        .into_iter()
+        .filter(|(_, id, _)| !resolved_dir(ctx).join(format!("{id}.json")).exists())
+        .filter_map(|(_, _, slot)| slot.pending().cloned())
         .collect();
     out.sort_by_key(|p| p.applied_at_unix_ms);
     out
+}
+
+/// Under the state lock: remove what a crashed run left behind and nothing
+/// else: directories whose resolution exists, and directories without a
+/// record (nothing was applied before the record).
+pub fn tidy(ctx: &Ctx) {
+    for (path, id, slot) in slots(ctx) {
+        let resolved = resolved_dir(ctx).join(format!("{id}.json")).exists();
+        if resolved || matches!(slot, Slot::Empty) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn fresh(mut p: PendingFirewallChange, now: i64) -> PendingFirewallChange {
@@ -368,9 +508,12 @@ fn fresh(mut p: PendingFirewallChange, now: i64) -> PendingFirewallChange {
     p
 }
 
-fn load_record(ctx: &Ctx, id: &ChangeId) -> Option<PendingFirewallChange> {
-    let text = std::fs::read_to_string(pending_dir(ctx).join(id.as_str()).join("record.json")).ok()?;
-    serde_json::from_str(&text).ok()
+fn load_slot(ctx: &Ctx, id: &ChangeId) -> Slot {
+    let dir = pending_dir(ctx).join(id.as_str());
+    if !dir.is_dir() || resolved_dir(ctx).join(format!("{id}.json")).exists() {
+        return Slot::Empty;
+    }
+    read_slot(&dir, id)
 }
 
 fn load_resolution(ctx: &Ctx, id: &ChangeId) -> Option<FirewallChangeResolution> {
@@ -408,6 +551,8 @@ const SNAP_USER6: &str = "ufw-user6.rules";
 const SNAP_SHOW: &str = "ufw-show-added.txt";
 const SNAP_NFT: &str = "nft-table.nft";
 const SNAP_NFT_ABSENT: &str = "nft-absent";
+/// Suffix of the marker that says a snapshotted file did not exist.
+const ABSENT: &str = ".absent";
 
 fn take_snapshot(ctx: &Ctx, backend: FirewallBackend, dir: &Path, read: &Read) -> Result<(), HelperFailure> {
     match backend {
@@ -419,7 +564,11 @@ fn take_snapshot(ctx: &Ctx, backend: FirewallBackend, dir: &Path, read: &Read) -
             ] {
                 match std::fs::read(ctx.path(sys)) {
                     Ok(bytes) => write_synced(&dir.join(name), &bytes).map_err(io_fail("snapshot"))?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    // An explicit marker: a lost snapshot file must never read
+                    // as "the file did not exist" (the restore would delete it).
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        write_synced(&dir.join(format!("{name}{ABSENT}")), b"").map_err(io_fail("snapshot"))?
+                    }
                     Err(e) => return Err(err(HelperErrorKind::Failed, format!("snapshot of {sys}: {e}"))),
                 }
             }
@@ -451,21 +600,39 @@ fn rule_lines(text: &str) -> Vec<String> {
 pub fn restore(ctx: &Ctx, backend: FirewallBackend, dir: &Path) -> Result<(), String> {
     match backend {
         FirewallBackend::Ufw => {
+            // Check the whole snapshot before touching anything.
+            if !dir.join(SNAP_SHOW).is_file() {
+                return Err("the snapshot is incomplete (ufw-show-added.txt is missing); nothing restored".into());
+            }
+            let mut plan: Vec<(&str, PathBuf, Option<Vec<u8>>)> = Vec::new();
             for (sys, name) in [
                 (UFW_USER_RULES_PATH, SNAP_USER),
                 (UFW_USER6_RULES_PATH, SNAP_USER6),
                 (UFW_DEFAULTS_PATH, SNAP_DEFAULTS),
             ] {
-                let target = ctx.path(sys);
-                let mode = if sys == UFW_DEFAULTS_PATH { 0o644 } else { 0o640 };
-                match std::fs::read(dir.join(name)) {
-                    Ok(bytes) => atomic_write(&target, &bytes, mode).map_err(|e| format!("restoring {sys}: {e}"))?,
+                let content = match std::fs::read(dir.join(name)) {
+                    Ok(bytes) => Some(bytes),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        if target.exists() {
-                            std::fs::remove_file(&target).map_err(|e| format!("removing {sys}: {e}"))?;
+                        if !dir.join(format!("{name}{ABSENT}")).exists() {
+                            return Err(format!(
+                                "the snapshot of {sys} is missing (and was not recorded as absent); nothing restored"
+                            ));
                         }
+                        None
                     }
                     Err(e) => return Err(format!("reading the snapshot of {sys}: {e}")),
+                };
+                plan.push((sys, ctx.path(sys), content));
+            }
+            for (sys, target, content) in &plan {
+                let mode = if *sys == UFW_DEFAULTS_PATH { 0o644 } else { 0o640 };
+                match content {
+                    Some(bytes) => replace_file(target, bytes, mode).map_err(|e| format!("restoring {sys}: {e}"))?,
+                    None => match std::fs::remove_file(target) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(format!("removing {sys}: {e}")),
+                    },
                 }
             }
             ctx.crash_point("restore:files");
@@ -478,6 +645,21 @@ pub fn restore(ctx: &Ctx, backend: FirewallBackend, dir: &Path) -> Result<(), St
             let now = ufw(ctx, &tool::argv(["show", "added"])).map_err(|e| e.to_string())?;
             if !now.ok() || rule_lines(&now.stdout) != rule_lines(&saved) {
                 return Err("after the restore, UFW's rules differ from the snapshot".into());
+            }
+            // The default policy is part of the snapshot too.
+            let want = plan
+                .iter()
+                .find(|(sys, _, _)| *sys == UFW_DEFAULTS_PATH)
+                .and_then(|(_, _, c)| c.as_deref())
+                .and_then(|b| ufw::defaults_input_policy(&String::from_utf8_lossy(b)));
+            if let Some(want) = want {
+                let st = ufw(ctx, &tool::argv(["status", "verbose"])).map_err(|e| e.to_string())?;
+                let got = ufw::parse_status(&st.stdout).default_incoming;
+                if st.ok() && got.is_some() && got != Some(want) {
+                    return Err(format!(
+                        "after the restore, UFW's default incoming policy is {got:?}, the snapshot says {want:?}"
+                    ));
+                }
             }
             Ok(())
         }
@@ -692,6 +874,11 @@ pub fn apply(
     }
     mkdir_private(&dir).map_err(io_fail("pending directory"))?;
     ctx.crash_point("apply:dir");
+    let change_text = serde_json::to_vec(change).map_err(|e| err(HelperErrorKind::Failed, e.to_string()))?;
+    if let Err(e) = atomic_write(&dir.join(CHANGE), &change_text, 0o600) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(io_fail("pending directory")(e));
+    }
     if let Err(e) = take_snapshot(ctx, r.status.backend, &dir, &r) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
@@ -708,12 +895,15 @@ pub fn apply(
         timeout_ms,
         remaining_ms: timeout_ms,
     };
+    // Atomic (temp -> fsync -> rename -> fsync dir), P3-M3: record.json is
+    // always the previous or the new record, never a torn one.
     let write_record = |rec: &PendingFirewallChange, step: &str| -> Result<(), HelperFailure> {
         let text = serde_json::to_vec(rec).map_err(|e| err(HelperErrorKind::Failed, e.to_string()))?;
-        let mut f = std::fs::File::create(dir.join("record.json")).map_err(io_fail("pending record"))?;
-        ctx.crash_point(step);
-        f.write_all(&text).and_then(|()| f.sync_all()).map_err(io_fail("pending record"))?;
-        fsync_dir(&dir).map_err(io_fail("pending record"))
+        atomic_write_with(&dir.join(RECORD), &text, 0o600, |tmp, target| {
+            ctx.crash_point(step);
+            tmp.persist(target).map(|_| ()).map_err(|e| e.error)
+        })
+        .map_err(io_fail("pending record"))
     };
     if let Err(e) = write_record(&record, "record1:write") {
         let _ = std::fs::remove_dir_all(&dir);
@@ -730,9 +920,15 @@ pub fn apply(
         Ok(()) => {
             ctx.crash_point("apply:verified");
             let now = ctx.now_ms();
-            record.applied_at_unix_ms = now;
-            record.deadline_unix_ms = now.saturating_add(timeout);
-            write_record(&record, "record2:write")?;
+            let mut fresh_record = record.clone();
+            fresh_record.applied_at_unix_ms = now;
+            fresh_record.deadline_unix_ms = now.saturating_add(timeout);
+            // The change is applied: never answer an error now. If the
+            // rewrite fails, the first record (an earlier deadline) stands.
+            match write_record(&fresh_record, "record2:write") {
+                Ok(()) => record = fresh_record,
+                Err(e) => eprintln!("crabeye-sec-helper: keeping the first pending record of {id}: {}", e.message),
+            }
             Ok(HelperResult::Applied(record))
         }
         Err(why) => match restore(ctx, r.status.backend, &dir) {
@@ -768,8 +964,15 @@ fn already_resolved(ctx: &Ctx, id: &ChangeId) -> HelperFailure {
 }
 
 pub fn confirm(ctx: &Ctx, id: &ChangeId) -> Result<HelperResult, HelperFailure> {
-    let Some(rec) = load_record(ctx, id) else {
-        return Err(already_resolved(ctx, id));
+    let rec = match load_slot(ctx, id) {
+        Slot::Record(rec) => rec,
+        Slot::Damaged(_) => {
+            return Err(err(
+                HelperErrorKind::Expired,
+                format!("the pending record of change {id} is unreadable: it is rolled back, never kept"),
+            ))
+        }
+        Slot::Empty => return Err(already_resolved(ctx, id)),
     };
     let now = ctx.now_ms();
     if now > rec.deadline_unix_ms.saturating_add(CONFIRM_GRACE_MS) {
@@ -799,15 +1002,21 @@ fn outcome_of(cause: RollbackCause) -> (FirewallChangeOutcome, &'static str) {
     }
 }
 
-fn roll_back(ctx: &Ctx, rec: &PendingFirewallChange, outcome: FirewallChangeOutcome, why: &str) -> Result<FirewallChangeResolution, HelperFailure> {
+fn roll_back(ctx: &Ctx, slot: &Slot, outcome: FirewallChangeOutcome, why: &str) -> Result<FirewallChangeResolution, HelperFailure> {
+    let (rec, damaged) = match slot {
+        Slot::Record(r) => (r, false),
+        Slot::Damaged(r) => (r, true),
+        Slot::Empty => return Err(err(HelperErrorKind::NotFound, "no pending firewall change")),
+    };
     let dir = pending_dir(ctx).join(rec.change_id.as_str());
     restore(ctx, rec.backend, &dir)
         .map_err(|e| err(HelperErrorKind::Failed, format!("rollback failed: {e}")))?;
+    let note = if damaged { "; its pending record was unreadable, so the snapshot decided" } else { "" };
     let res = resolution(
         &rec.change_id,
         &rec.change,
         outcome,
-        format!("rolled back ({why}); previous rules restored"),
+        format!("rolled back ({why}); previous rules restored{note}"),
         ctx.now_ms(),
     );
     write_resolution(ctx, &res)?;
@@ -817,11 +1026,12 @@ fn roll_back(ctx: &Ctx, rec: &PendingFirewallChange, outcome: FirewallChangeOutc
 }
 
 pub fn rollback(ctx: &Ctx, id: &ChangeId, cause: RollbackCause) -> Result<HelperResult, HelperFailure> {
-    let Some(rec) = load_record(ctx, id) else {
+    let slot = load_slot(ctx, id);
+    if matches!(slot, Slot::Empty) {
         return Err(already_resolved(ctx, id));
-    };
+    }
     let (outcome, why) = outcome_of(cause);
-    roll_back(ctx, &rec, outcome, why).map(HelperResult::Resolved)
+    roll_back(ctx, &slot, outcome, why).map(HelperResult::Resolved)
 }
 
 pub fn pending_list(ctx: &Ctx) -> HelperResult {
@@ -849,9 +1059,11 @@ pub fn ack(ctx: &Ctx, id: &ChangeId) -> Result<HelperResult, HelperFailure> {
 /// [`SWEEP_GRACE_MS`] ago (the agent died and did not come back).
 pub fn sweep(ctx: &Ctx) -> HelperResult {
     let now = ctx.now_ms();
+    tidy(ctx);
     for rec in pending_records(ctx) {
         if now > rec.deadline_unix_ms.saturating_add(SWEEP_GRACE_MS) {
-            if let Err(e) = roll_back(ctx, &rec, FirewallChangeOutcome::RolledBackBySweeper, "the agent never confirmed it; restored by the sweeper") {
+            let slot = load_slot(ctx, &rec.change_id);
+            if let Err(e) = roll_back(ctx, &slot, FirewallChangeOutcome::RolledBackBySweeper, "the agent never confirmed it; restored by the sweeper") {
                 eprintln!("crabeye-sec-helper --sweep: {}: {}", rec.change_id, e.message);
             }
         }

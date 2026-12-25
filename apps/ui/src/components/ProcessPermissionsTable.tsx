@@ -135,6 +135,7 @@ export function ProcessPermissionsTable({ processes, visibility, onStop }: Props
           ))}
         </div>
         <input
+          id="proc-search"
           className="search"
           placeholder="Filter PID, name, user, CAP_*…"
           title="Matches PID, name, command, user, group, cgroup, risk tier, CAP_* and listening ports"
@@ -219,7 +220,7 @@ export function ProcessPermissionsTable({ processes, visibility, onStop }: Props
             })}
           </tbody>
         </table>
-        {rows.length === 0 && <div className="empty">No processes match this filter.</div>}
+        {rows.length === 0 && <div className="empty sticky-left">No processes match this filter.</div>}
       </div>
     </>
   );

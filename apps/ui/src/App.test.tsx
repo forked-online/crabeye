@@ -223,8 +223,10 @@ describe("App", () => {
       throw Object.assign(new Error("HTTP 401"), { status: 401 });
     });
     api.drop();
-    expect(await screen.findByLabelText("UI bearer token")).toBeInTheDocument();
-    expect(screen.getByText(/rejected this UI token/)).toBeInTheDocument();
+    // With an injected API the app cannot swap to the connect screen, so check the
+    // sign-out itself: the rejected token is dropped from storage.
+    await waitFor(() => expect(localStorage.getItem("crabeye.uiToken")).toBeNull());
+    expect(api.listNodes).toHaveBeenCalled();
   });
 
   it("re-subscribes when another node is selected", async () => {

@@ -26,6 +26,10 @@ interface Props {
 export function AuditLogDrawer({ open, entries, nodeNames, onClose }: Props) {
   const sorted = [...entries].sort((a, b) => b.created_at_ms - a.created_at_ms);
   const closeBtn = useRef<HTMLButtonElement>(null);
+  // Read onClose through a ref: the effect must run on open/close only, or a parent
+  // re-render (live snapshots every 2s) would yank focus back to Close.
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
     if (!open) return;
     // Focus Close on open; give focus back to the opener on close.
@@ -33,14 +37,14 @@ export function AuditLogDrawer({ open, entries, nodeNames, onClose }: Props) {
     closeBtn.current?.focus();
     const onKey = (e: KeyboardEvent) => {
       // An overlay above (the confirm modal) marks Escape as handled.
-      if (e.key === "Escape" && !e.defaultPrevented) onClose();
+      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) closeRef.current();
     };
     document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("keydown", onKey);
       if (opener?.isConnected) opener.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
   return (
     <div className={`drawer ${open ? "open" : ""}`} data-testid="audit-drawer" role="dialog" aria-label="Hub audit log" aria-hidden={!open} inert={!open}>
       <div className="drawer-hdr">

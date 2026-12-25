@@ -10,19 +10,26 @@ interface Props {
   process: ProcessInfo;
   busy: boolean;
   outcome: AuditEntry | null;
-  /** The last dispatch never reached the hub (network error); nothing was sent. */
+  /** Why the last dispatch has no verdict (network or HTTP error), already worded for the operator. */
   error?: string | null;
+  /** Where focus goes on close when the element that opened the modal is gone (e.g. the stopped row). */
+  focusFallback?: () => HTMLElement | null;
   onConfirm(choice: { signal: Signal; reason: string }): void;
   onClose(): void;
 }
 
-export function ActionConfirmModal({ nodeName, process, busy, outcome, error = null, onConfirm, onClose }: Props) {
+export function ActionConfirmModal({ nodeName, process, busy, outcome, error = null, focusFallback, onConfirm, onClose }: Props) {
   const [signal, setSignal] = useState<Signal>("SIGTERM");
   const [reason, setReason] = useState("Demo: stop disposable worker process");
   const blocked = process.protected;
   const canSend = !busy && !blocked && !outcome && reason.trim().length > 0;
   const dialogRef = useRef<HTMLDivElement>(null);
   const pressedOnBackdrop = useRef(false);
+  const releasedOnBackdrop = useRef(false);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+  const fallbackRef = useRef(focusFallback);
+  fallbackRef.current = focusFallback;
   const busyRef = useRef(busy);
   busyRef.current = busy;
   const closeRef = useRef(onClose);
@@ -34,6 +41,7 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (e.isComposing) return;
         e.preventDefault();
         e.stopPropagation();
         if (!busyRef.current) closeRef.current();
@@ -63,8 +71,20 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
     dialogRef.current?.querySelector<HTMLElement>("select, input, button")?.focus();
     return () => {
       if (opener?.isConnected) opener.focus();
+      else fallbackRef.current?.()?.focus();
     };
   }, []);
+  // Keep focus on a live control as the dialog changes: Close once there is a
+  // verdict, Confirm again after a dispatch that came back without one.
+  useEffect(() => {
+    if (outcome) {
+      closeBtnRef.current?.focus();
+      return;
+    }
+    if (busy) return;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement) || !dialogRef.current?.contains(active)) confirmRef.current?.focus();
+  }, [busy, outcome]);
 
   return (
     <div
@@ -72,12 +92,17 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
       data-testid="modal-backdrop"
       onMouseDown={(e) => {
         pressedOnBackdrop.current = e.target === e.currentTarget;
+        releasedOnBackdrop.current = false;
+      }}
+      onMouseUp={(e) => {
+        releasedOnBackdrop.current = e.target === e.currentTarget;
       }}
       onClick={(e) => {
-        // Only a press that started and ended on the backdrop closes (not a selection drag).
-        const fromBackdrop = pressedOnBackdrop.current;
+        // Only a press that started and ended on the backdrop closes (not a drag in either direction).
+        const onBackdrop = pressedOnBackdrop.current && releasedOnBackdrop.current && e.target === e.currentTarget;
         pressedOnBackdrop.current = false;
-        if (fromBackdrop && e.target === e.currentTarget && !busy) onClose();
+        releasedOnBackdrop.current = false;
+        if (onBackdrop && !busy) onClose();
       }}
     >
       <div className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" ref={dialogRef}>
@@ -109,21 +134,21 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
         </div>
         {error && !outcome && (
           <div className="prot-note" role="alert">
-            Could not reach the hub: {error}. Nothing was sent; you can retry.
+            {error}
           </div>
         )}
         {outcome && (
-          <div className="outcome" data-testid="modal-outcome">
+          <div className="outcome" data-testid="modal-outcome" role="status">
             <span className={`badge ${statusClass(outcome.status)}`}>{outcome.status.toUpperCase()}</span>
             <span className="mono">{outcome.result_message}</span>
           </div>
         )}
         <div className="modal-actions">
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" ref={closeBtnRef} onClick={onClose}>
             {outcome ? "Close" : "Cancel"}
           </button>
           {!outcome && (
-            <button type="button" className="btn btn-danger" disabled={!canSend} onClick={() => onConfirm({ signal, reason: reason.trim() })}>
+            <button type="button" className="btn btn-danger" ref={confirmRef} disabled={!canSend} onClick={() => onConfirm({ signal, reason: reason.trim() })}>
               {busy ? "Dispatching…" : "Confirm & Dispatch"}
             </button>
           )}

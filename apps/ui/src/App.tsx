@@ -74,38 +74,58 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [connected, setConnected] = useState(false);
   const [everConnected, setEverConnected] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const closeDrawer = useCallback(() => setDrawerOpen(false), []);
   const [target, setTarget] = useState<ProcessInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<AuditEntry | null>(null);
   const [toast, setToast] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  // Page-level errors per source, so one request succeeding clears only its own error.
+  const [errors, setErrors] = useState<Partial<Record<"nodes" | "audit", string>>>({});
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const live = useRef<LiveConnection | null>(null);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedId;
 
-  const fail = useCallback(
-    (e: unknown) => {
-      const status = (e as { status?: number }).status;
-      if (status === 401) onSignOut("The Hub rejected this UI token (401). Paste a valid token.");
-      else setError(e instanceof Error ? e.message : String(e));
+  const setErr = useCallback((source: "nodes" | "audit", msg: string | null) => {
+    setErrors((cur) => {
+      if ((cur[source] ?? null) === msg) return cur;
+      const next = { ...cur };
+      if (msg === null) delete next[source];
+      else next[source] = msg;
+      return next;
+    });
+  }, []);
+
+  const signOutIf401 = useCallback(
+    (e: unknown): boolean => {
+      if ((e as { status?: number }).status !== 401) return false;
+      onSignOut("The Hub rejected this UI token (401). Paste a valid token.");
+      return true;
     },
     [onSignOut],
+  );
+
+  const fail = useCallback(
+    (source: "nodes" | "audit") => (e: unknown) => {
+      if (!signOutIf401(e)) setErr(source, e instanceof Error ? e.message : String(e));
+    },
+    [signOutIf401, setErr],
   );
 
   const refreshAudit = useCallback(() => {
     api.listAudit().then((a) => {
       setAudit(a);
-      setError(null); // the hub answered again
-    }, fail);
-  }, [api, fail]);
+      setErr("audit", null);
+    }, fail("audit"));
+  }, [api, fail, setErr]);
 
   // Initial load + live socket.
   useEffect(() => {
     api.listNodes().then((ns) => {
       setNodes(ns);
+      setErr("nodes", null);
       setSelectedId((cur) => cur ?? (ns.find((n) => n.online) ?? ns[0])?.id ?? null);
-    }, fail);
+    }, fail("nodes"));
     refreshAudit();
     const conn = api.connect({
       onOpen: () => {
@@ -114,7 +134,16 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         // Audit events broadcast while the socket was down were missed.
         refreshAudit();
       },
-      onClose: () => setConnected(false),
+      onClose: () => {
+        setConnected(false);
+        // Browsers hide why a WebSocket upgrade failed; ask REST whether the token is still valid.
+        api.listNodes().then(
+          () => {},
+          (e: unknown) => {
+            signOutIf401(e);
+          },
+        );
+      },
       onMessage: (msg) => {
         switch (msg.type) {
           case "Fleet":
@@ -137,7 +166,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       conn.close();
       live.current = null;
     };
-  }, [api, fail, refreshAudit]);
+  }, [api, fail, refreshAudit, setErr, signOutIf401]);
 
   // One on-demand process stream: the selected node.
   useEffect(() => {
@@ -180,9 +209,17 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       }
       refreshAudit();
     } catch (e) {
-      const status = (e as { status?: number }).status;
-      if (status === undefined) setDispatchError(e instanceof Error ? e.message : String(e));
-      else fail(e);
+      if (!signOutIf401(e)) {
+        const msg = e instanceof Error ? e.message : String(e);
+        // The hub writes audit_log(pending) and dispatches before it answers, so a
+        // missing reply does not mean nothing was sent: never claim that.
+        setDispatchError(
+          (e as { status?: number }).status === undefined
+            ? `No reply from the hub (${msg}). The signal may or may not have been sent; check the audit log before retrying.`
+            : `The hub answered with an error (${msg}). Check the audit log before retrying.`,
+        );
+        refreshAudit();
+      }
     } finally {
       setBusy(false);
     }
@@ -219,11 +256,11 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       <div className="shell">
         <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} stale={stale} />
         <main>
-          {error && (
-            <div className="restricted-alert error" role="status">
-              {error}
+          {Object.values(errors).map((msg) => (
+            <div key={msg} className="restricted-alert error" role="status">
+              {msg}
             </div>
-          )}
+          ))}
           {node ? (
             <>
               <div className="node-hdr">
@@ -261,6 +298,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           busy={busy}
           outcome={outcome}
           error={dispatchError}
+          focusFallback={() => document.getElementById("proc-search")}
           onConfirm={dispatch}
           onClose={() => {
             setTarget(null);
@@ -269,7 +307,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           }}
         />
       )}
-      <AuditLogDrawer open={drawerOpen} entries={audit} nodeNames={nodeNames} onClose={() => setDrawerOpen(false)} />
+      <AuditLogDrawer open={drawerOpen} entries={audit} nodeNames={nodeNames} onClose={closeDrawer} />
       {toast && (
         <div className="toast show" role="status">
           {toast}

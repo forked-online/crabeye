@@ -23,7 +23,7 @@ pub const LOG_REPLAY_LINES: usize = LOG_INITIAL_TAIL_LINES;
 /// snapshot can be ~1 MB, so a few hundred MB at worst, not a GB). A socket
 /// that falls further behind gets `Lagged` (logged; log batches then show a
 /// `seq` gap, snapshots recover on the next one) instead.
-pub const UI_BROADCAST_CAPACITY: usize = 1024;
+pub const UI_BROADCAST_CAPACITY: usize = 256;
 
 /// The last lines of one active log topic.
 #[derive(Debug, Default)]
@@ -192,7 +192,9 @@ impl Broker {
             // Actions sent on this connection can no longer be answered: drop
             // their waiters now (the REST call audits "agent disconnected
             // before replying") instead of letting them run into the timeout.
-            // Red: pending actions wait for their timeout.
+            inner
+                .pending
+                .retain(|_, p| !(p.node_id == node_id && p.conn_id == conn_id));
             inner.snapshots.remove(node_id);
             // Topic subscriptions stay (UIs still want them); stale data goes.
             inner.unit_cache.remove(node_id);
@@ -358,9 +360,14 @@ impl Broker {
     /// non-protected members), from the cached Docker snapshot; `None` when
     /// the hub has no snapshot of the node or no such stack.
     pub fn stack_restart_members(&self, node_id: &str, project: &str) -> Option<usize> {
-        // Red: not read yet.
-        let _ = (node_id, project);
-        None
+        let inner = self.lock();
+        let stack = inner
+            .docker_cache
+            .get(node_id)?
+            .stacks
+            .iter()
+            .find(|s| s.project.as_str() == project)?;
+        usize::try_from(stack.total.saturating_sub(stack.protected_count)).ok()
     }
 
     pub fn on_log_batch(&self, node_id: &str, batch: LogBatch) {

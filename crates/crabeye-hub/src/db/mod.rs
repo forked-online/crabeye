@@ -133,11 +133,12 @@ impl Db {
 pub fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<(), DbError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let start = usize::try_from(current).unwrap_or(usize::MAX);
-    // Red: the old two-step form (the version bump outside the transaction).
     for (i, sql) in migrations.iter().enumerate().skip(start) {
-        conn.execute_batch(&format!("BEGIN;{sql}COMMIT;"))?;
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
         let version = i64::try_from(i + 1).unwrap_or(i64::MAX);
-        conn.pragma_update(None, "user_version", version)?;
+        tx.pragma_update(None, "user_version", version)?;
+        tx.commit()?;
     }
     Ok(())
 }

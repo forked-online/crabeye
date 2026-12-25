@@ -118,7 +118,10 @@ impl DockerModule {
             Err(_) => fail(ModuleState::Unavailable, "/_ping timed out".into()),
             Ok(Err(e)) => fail(ModuleState::Unavailable, format!("/_ping failed: {e}")),
             Ok(Ok(())) => {
-                let version = engine.version().await.ok().flatten();
+                let version = tokio::time::timeout(self.settings.connect_timeout, engine.version())
+                    .await
+                    .ok()
+                    .and_then(|v| v.ok().flatten());
                 Probed {
                     state: ModuleState::Available,
                     detail: None,

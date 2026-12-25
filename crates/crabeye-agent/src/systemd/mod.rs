@@ -235,9 +235,17 @@ impl SystemdModule {
     }
 
     async fn check_manager_bounded(&self, conn: &Connection) -> (ModuleState, Option<String>) {
-        // Red: unbounded.
-        let _ = self.settings.call_timeout;
-        check_manager(conn).await
+        let limit = self.settings.call_timeout;
+        match tokio::time::timeout(limit, check_manager(conn)).await {
+            Ok(r) => r,
+            Err(_) => (
+                ModuleState::Unavailable,
+                Some(format!(
+                    "systemd did not answer within {} ms (hung bus or manager)",
+                    limit.as_millis()
+                )),
+            ),
+        }
     }
 
     /// `(systemd_system, systemd_user)` from the last probe (probing first if needed).
@@ -282,9 +290,24 @@ impl SystemdModule {
         let mut skipped = 0u32;
         let limit = self.settings.call_timeout;
         for (scope, conn) in targets {
-            // Red: unbounded.
-            let _ = limit;
-            let listed = list_scope(&conn, scope, &self.settings.extra_protected_units).await;
+            let listed = match tokio::time::timeout(
+                limit,
+                list_scope(&conn, scope, &self.settings.extra_protected_units),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    if let Some(s) = scopes.iter_mut().find(|s| s.scope == scope) {
+                        s.state = ModuleState::Unavailable;
+                        s.detail = Some(format!(
+                            "listing units timed out after {} ms (hung bus or manager)",
+                            limit.as_millis()
+                        ));
+                    }
+                    continue;
+                }
+            };
             match listed {
                 Ok((mut rows, bad)) => {
                     skipped = skipped.saturating_add(bad);

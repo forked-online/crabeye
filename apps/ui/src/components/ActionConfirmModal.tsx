@@ -8,6 +8,7 @@ import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { Signal } from "../types/generated/Signal";
 import type { SystemdUnitAction } from "../types/generated/SystemdUnitAction";
 import type { SystemdUnitInfo } from "../types/generated/SystemdUnitInfo";
+import { hubStackWaitMs } from "../api/client";
 import { commandLine, scopeLabel } from "../lib/format";
 import { statusClass } from "./AuditLogDrawer";
 import { StackReport } from "./StackReport";
@@ -119,7 +120,7 @@ function view(target: ConfirmTarget, nodeName: string): View {
         title: "Confirm Stack Restart",
         note: (
           <>
-            Containers restart one at a time (the hub waits up to 60 s). Protected members are skipped and reported. Hub records <code>audit_log(pending)</code>{" "}
+            Containers restart one at a time (the hub waits up to {Math.round(hubStackWaitMs(members.filter((m) => !m.protected_reason).length) / 1000)} s). Protected members are skipped and reported. Hub records <code>audit_log(pending)</code>{" "}
             prior to dispatch.
           </>
         ),

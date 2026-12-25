@@ -56,15 +56,32 @@ pub fn bare_name(name: &str) -> String {
 /// The container's own name among the Engine's `Names`: the first without a
 /// `/` inside (legacy link names look like `/other/alias`), else the first.
 pub fn canonical_name(names: &[String]) -> String {
-    // Red: the first name, as before.
-    names.first().map(|n| bare_name(n)).unwrap_or_default()
+    names
+        .iter()
+        .map(|n| bare_name(n))
+        .find(|n| !n.contains('/'))
+        .or_else(|| names.first().map(|n| bare_name(n)))
+        .unwrap_or_default()
 }
 
 /// The value of the `crabeye.protected` label, matching the key without
 /// regard to case. Several spellings: a protective one wins (fail closed).
 pub fn protected_label_value(labels: &HashMap<String, String>) -> Option<&str> {
-    // Red: exact key only, as before.
-    labels.get(PROTECTED_CONTAINER_LABEL).map(String::as_str)
+    let mut found: Option<&str> = None;
+    for (k, v) in labels {
+        if !k.trim().eq_ignore_ascii_case(PROTECTED_CONTAINER_LABEL) {
+            continue;
+        }
+        let off = matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no" | "off"
+        );
+        if !off {
+            return Some(v.as_str());
+        }
+        found = Some(v.as_str());
+    }
+    found
 }
 
 /// [`container_protection`] over every name of a container (and the alias
@@ -74,8 +91,19 @@ pub fn container_protection_any(
     labels: &HashMap<String, String>,
     extra: &[String],
 ) -> Option<String> {
-    // Red: the first name only, as before.
-    container_protection(&canonical_name(names), labels, extra)
+    for n in names {
+        let bare = bare_name(n);
+        let alias = bare.rsplit('/').next().unwrap_or(&bare).to_string();
+        for candidate in [bare.as_str(), alias.as_str()] {
+            if let Some(r) = container_protection(candidate, labels, extra) {
+                return Some(r);
+            }
+        }
+    }
+    if names.is_empty() {
+        return container_protection("", labels, extra);
+    }
+    None
 }
 
 /// Why actions that take the container down are refused, or `None`:

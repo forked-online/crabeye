@@ -67,9 +67,7 @@ export const CONTAINER_ACTION_TIMEOUT_MS = 30_000;
 export function actionTimeoutMs(request: ActionSubmission["request"], opts: { stackMembers?: number } = {}): number {
   switch (request.kind) {
     case "DockerStackRestart":
-      // Red: not scaled yet.
-      void opts;
-      return STACK_RESTART_TIMEOUT_MS;
+      return opts.stackMembers === undefined ? STACK_RESTART_TIMEOUT_MS : hubStackWaitMs(opts.stackMembers) + 5_000;
     case "DockerContainer":
       return CONTAINER_ACTION_TIMEOUT_MS;
     default:

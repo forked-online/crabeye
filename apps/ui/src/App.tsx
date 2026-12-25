@@ -309,7 +309,12 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     setBusy(true);
     setDispatchError(null);
     try {
-      const entry = await api.submitAction(targetNode.id, { request: choice.request, reason: choice.reason });
+      const stackMembers = target.kind === "stack" ? target.members.filter((m) => !m.protected_reason).length : undefined;
+      const submission = { request: choice.request, reason: choice.reason };
+      const entry =
+        stackMembers === undefined
+          ? await api.submitAction(targetNode.id, submission)
+          : await api.submitAction(targetNode.id, submission, { stackMembers });
       setOutcome(entry);
       const req = choice.request;
       if (entry.status === "succeeded" && req.kind === "SignalProcess" && target.kind === "process") {

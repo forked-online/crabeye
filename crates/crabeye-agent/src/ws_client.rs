@@ -300,17 +300,22 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                 snapshot(collector.clone(), out_tx.clone());
             }
             _ = reprobe_tick.tick() => {
-                let rt = rt.clone();
-                let tx = out_tx.clone();
-                let last = last_caps.clone();
-                tokio::spawn(async move {
-                    let mut last = last.lock().await;
-                    let now = rt.probe_capabilities().await;
-                    if now != *last {
-                        *last = now;
-                        let _ = tx.send(AgentMessage::CapabilitiesChanged { capabilities: now });
+                // One re-probe at a time: a slow bus skips ticks instead of
+                // piling up probes behind it.
+                match last_caps.clone().try_lock_owned() {
+                    Ok(mut last) => {
+                        let rt = rt.clone();
+                        let tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            let now = rt.probe_capabilities().await;
+                            if now != *last {
+                                *last = now;
+                                let _ = tx.send(AgentMessage::CapabilitiesChanged { capabilities: now });
+                            }
+                        });
                     }
-                });
+                    Err(_) => tracing::debug!("capability re-probe still running; tick skipped"),
+                }
             }
             incoming = stream.next() => {
                 let t = match incoming {

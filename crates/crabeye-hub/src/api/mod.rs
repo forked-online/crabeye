@@ -80,9 +80,12 @@ impl Default for HubOptions {
 /// `action_timeout_stack` and at most `action_timeout_stack_max`; with an
 /// unknown size, `action_timeout_stack`.
 pub fn stack_action_timeout(opts: &HubOptions, members: Option<usize>) -> Duration {
-    // Red: not scaled yet.
-    let _ = members;
-    opts.action_timeout_stack
+    let floor = opts.action_timeout_stack;
+    let Some(n) = members else { return floor };
+    let scaled = opts
+        .action_timeout_stack_per_member
+        .saturating_mul(u32::try_from(n).unwrap_or(u32::MAX));
+    scaled.max(floor).min(opts.action_timeout_stack_max.max(floor))
 }
 
 #[derive(Clone)]

@@ -1,0 +1,68 @@
+// Crabeye: let the `crabeye` agent user start/stop/restart/reload systemd units
+// over D-Bus without a password, EXCEPT protected units, which it may never
+// stop or restart.
+//
+// SHIPPED, NOT INSTALLED. Nothing installs this file for you. To use it:
+//   sudo install -m 0644 deploy/polkit/50-crabeye-systemd.rules /etc/polkit-1/rules.d/
+// polkitd picks it up without a restart. Remove the file to undo.
+//
+// Defence in depth: the agent refuses the same units itself before any D-Bus
+// call (crabeye-proto PROTECTED_UNIT_STEMS / PROTECTED_UNIT_PREFIXES). A unit
+// test in crates/crabeye-agent (tests/systemd.rs) parses the two lists below
+// and fails if they drift from the agent's lists. Keep them in sync.
+//
+// Needs systemd >= 226 (polkit details "unit" and "verb" on manage-units).
+// Applies only to the system manager: user managers do not use polkit.
+
+polkit.addRule(function (action, subject) {
+    if (action.id != "org.freedesktop.systemd1.manage-units") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (subject.user == "crabeye") {
+        // Stems compare to the unit name without its type suffix, and to the
+        // template before '@' (sshd@1.service -> sshd). Case-insensitive.
+        var PROTECTED_STEMS = [
+            "sshd", "ssh", "tailscaled", "crabeye-agent", "crabeye-hub", "crabeye",
+            "dbus", "dbus-broker", "init", "networkmanager", "networking"
+        ];
+        // Prefixes compare to the full unit name. Case-insensitive.
+        var PROTECTED_PREFIXES = [
+            "systemd-", "user@", "user-runtime-dir@", "crabeye-", "crabeye_"
+        ];
+        var DISRUPTIVE = ["stop", "restart", "try-restart", "reload-or-restart", "kill"];
+        var ALLOWED = ["start", "stop", "restart", "reload"];
+
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if (!unit || !verb) {
+            // No unit detail (old systemd or a non-unit manage-units call): refuse.
+            return polkit.Result.NO;
+        }
+        var name = unit.toLowerCase();
+        var dot = name.lastIndexOf(".");
+        var stem = dot > 0 ? name.substring(0, dot) : name;
+        var at = stem.indexOf("@");
+        var base = at >= 0 ? stem.substring(0, at) : stem;
+
+        var isProtected = false;
+        for (var i = 0; i < PROTECTED_STEMS.length; i++) {
+            if (stem == PROTECTED_STEMS[i] || base == PROTECTED_STEMS[i]) {
+                isProtected = true;
+            }
+        }
+        for (var j = 0; j < PROTECTED_PREFIXES.length; j++) {
+            if (name.indexOf(PROTECTED_PREFIXES[j]) == 0) {
+                isProtected = true;
+            }
+        }
+        if (isProtected && DISRUPTIVE.indexOf(verb) >= 0) {
+            return polkit.Result.NO;
+        }
+        if (ALLOWED.indexOf(verb) >= 0) {
+            return polkit.Result.YES;
+        }
+        // Anything else (enable, mask, kill on an ordinary unit, ...): not
+        // granted here; the default policy denies a non-interactive system user.
+    }
+    return polkit.Result.NOT_HANDLED;
+});

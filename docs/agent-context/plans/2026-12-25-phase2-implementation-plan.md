@@ -424,28 +424,28 @@ contract tests in this commit.
 
 | # | case | L | expected | status / where |
 |---|---|---|---|---|
-| E1 | each spec unit (`sshd ssh tailscaled crabeye-agent crabeye-hub dbus .service`) | P,A | stop and restart refused; start/reload allowed | done `systemd.rs::spec_protected_units`, `stop_and_restart_are_refused_on_protected_units`; A: handler returns denied with no bus call |
-| E2 | `systemd-*` prefix (journald, logind, networkd, resolved, udevd.socket) | P,A | protected; `my-systemd-helper` not | done `systemd_prefix_is_protected` |
-| E3 | restart of protected unit | P,A,H,U | denied, audit pending→denied, Restart button disabled with reason | P done; A/H/U to do |
+| E1 | each spec unit (`sshd ssh tailscaled crabeye-agent crabeye-hub dbus .service`) | P,A | stop and restart refused; start/reload allowed | P done `systemd.rs::spec_protected_units`; A done `tests/systemd.rs::protected_units_are_refused_for_stop_and_restart_without_bus_contact` (fake records zero bus calls) |
+| E2 | `systemd-*` prefix (journald, logind, networkd, resolved, udevd.socket) | P,A | protected; `my-systemd-helper` not | done `systemd_prefix_is_protected`; A covered by `protected_units_are_refused_for_stop_and_restart_without_bus_contact` (`systemd-journald.service`) |
+| E3 | restart of protected unit | P,A,H,U | denied, audit pending→denied, Restart button disabled with reason | P done; A done `protected_units_are_refused_for_stop_and_restart_without_bus_contact`; H/U to do |
 | E4 | `ssh.socket`, `sshd@<conn>.service`, `SSHD.service`, `user@1000.service`, `init.scope` | P | protected | done `protection_covers_sockets_instances_and_case` |
-| E5 | extra blocklist (full name, stem, case) | P,A | protected | done `extra_blocklist_by_full_name_or_stem`; A config wiring to do |
+| E5 | extra blocklist (full name, stem, case) | P,A | protected | P done `extra_blocklist_by_full_name_or_stem`; A done `tests/systemd.rs::extra_protected_units_come_from_the_config` |
 | E6 | unit name with `; space $( ) \` \| & > * ? [ / \ \n \0 ' " ü` | P,H | `InvalidChar`; hub 422, no audit row | P done `rejects_shell_metacharacters_and_whitespace`, `requests_with_invalid_targets_do_not_decode`; H to do |
 | E7 | leading dash (`-.mount`, `--help`, `-n9999.service`) | P | `LeadingDash` | done `rejects_leading_dash` |
 | E8 | empty name | P | `Empty` | done `rejects_empty` |
 | E9 | 255 chars ok, 256 `TooLong` | P | as stated | done `rejects_too_long_and_accepts_the_maximum` |
 | E10 | no / unknown / wrong-case suffix (`sshd`, `.service`, `nginx.Service`) | P | `MissingUnitType` | done `rejects_missing_or_unknown_type_suffix` |
-| E11 | `\x2d`-escaped and `-.slice` units from D-Bus | A | skipped, counted in `skipped_invalid_names` | A to do (fake Manager lists one) |
-| E12 | journalctl argv per scope (system; user == agent uid; other uid) | A | exactly the argv in 3.3; no shell; name is one arg | A to do (`journal.rs` unit test) |
-| E13 | journalctl missing / permission error | A | `StreamError` with group hint | A to do |
-| E14 | user scope uid: action on a scope the agent did not probe | A | denied "scope not managed by this agent" | A to do |
-| E15 | user bus of another uid | A | `Restricted` with both uids | A to do (Q1) |
-| E16 | system bus socket missing | A | `systemd_system` Unavailable, no error log spam | A to do |
-| E17 | bus socket `EACCES` | A | Restricted | A to do (chmod 000; skip as root) |
-| E18 | bus up but no systemd name | A | Unavailable "PID 1 is not systemd" | A to do (private bus without fake Manager) |
-| E19 | D-Bus `AccessDenied` (polkit) on stop | A | denied | A to do |
-| E20 | `NoSuchUnit` | A | failed | A to do |
-| E21 | job never finishes | A | failed "still running after 8 s" | A to do (Q2) |
-| E22 | `UnitNew`/`UnitRemoved`/`PropertiesChanged` storm | A | ≤ 1 snapshot per 500 ms, final state correct | A to do (paused time) |
+| E11 | `\x2d`-escaped and `-.slice` units from D-Bus | A | skipped, counted in `skipped_invalid_names` | A done `tests/systemd.rs::snapshot_lists_units_with_pids_and_skips_invalid_names` (fake lists `\x2d` and `-.service` names: skipped, counted 2) |
+| E12 | journalctl argv per scope (system; user == agent uid; other uid) | A | exactly the argv in 3.3; no shell; name is one arg | A done `tests/systemd.rs::journal_argv_per_scope_is_exact_and_shell_free` |
+| E13 | journalctl missing / permission error | A | `StreamError` with group hint | A message done `journal_permission_failure_names_the_group`; missing binary at stream time with M4 streams |
+| E14 | user scope uid: action on a scope the agent did not probe | A | denied "scope not managed by this agent" | A done `tests/systemd.rs::a_scope_the_agent_did_not_probe_is_denied` |
+| E15 | user bus of another uid | A | `Restricted` with both uids | A done (Q1: read-only) `another_uids_user_bus_is_read_only` (agent uid injected), `a_user_bus_that_rejects_our_credentials_is_restricted` (ANONYMOUS-only bus) |
+| E16 | system bus socket missing | A | `systemd_system` Unavailable, no error log spam | A done `tests/systemd.rs::missing_system_bus_is_unavailable` |
+| E17 | bus socket `EACCES` | A | Restricted | A done `tests/systemd.rs::eacces_on_the_bus_socket_is_restricted` (skips as root) |
+| E18 | bus up but no systemd name | A | Unavailable "PID 1 is not systemd" | A done `tests/systemd.rs::bus_without_systemd_is_unavailable` |
+| E19 | D-Bus `AccessDenied` (polkit) on stop | A | denied | A done `tests/systemd.rs::polkit_access_denied_is_denied_and_no_such_unit_is_failed` |
+| E20 | `NoSuchUnit` | A | failed | A done `polkit_access_denied_is_denied_and_no_such_unit_is_failed` |
+| E21 | job never finishes | A | failed "still running after 8 s" | A done (Q2) `tests/systemd.rs::a_job_that_never_finishes_is_failed_with_outcome_unknown` |
+| E22 | `UnitNew`/`UnitRemoved`/`PropertiesChanged` storm | A | ≤ 1 snapshot per 500 ms, final state correct | A done `tests/systemd.rs::change_storms_produce_at_most_one_snapshot_per_500ms` (paused time) + `change_signals_reach_the_change_stream` (real UnitNew) |
 | E23 | docker protected by name (`crabeye-*`, `/crabeye-hub`, `crabeye_hub_1`, case) | P,A | stop/restart denied | done `protected_by_name_prefix` |
 | E24 | docker protected by label `crabeye.protected=true`; `false/0/no/off` not; garbage value protected; `false` cannot unprotect `crabeye-*` | P,A | as stated | done `protected_by_label_and_fails_closed` |
 | E25 | container id not 64 lowercase hex, path injection `../../containers/create` | P,H | rejected at decode; hub 422 | done `container_id_accepts_full_lowercase_hex_only` |
@@ -487,7 +487,7 @@ contract tests in this commit.
 | E61 | keyboard: `1`–`5`, `/`, `Esc`; ignored while typing or with a modal open | U | as stated | U to do |
 | E62 | modal reason empty → Confirm disabled; placeholder shows the example | U | as stated | U to do |
 | E63 | 1500x950 and 390x844 layouts | U | no page overflow; log panel full-screen on phone | U (Gate 3) to do |
-| E64 | unknown `ActiveState` / container state from a newer daemon | P | decodes as `Unknown` | done |
+| E64 | unknown `ActiveState` / container state from a newer daemon | P | decodes as `Unknown` | done (P); A `snapshot_lists_units_with_pids_and_skips_invalid_names` maps an unknown ActiveState to `Unknown` |
 | E65 | demo `--check`: capability states reported, ticket flow, `?token=` refused, protected unit stop denied with audit, invalid unit 422 | D | PASS lines | D to do |
 
 ## 10. Polkit rule (`deploy/polkit/50-crabeye-systemd.rules`, shipped, never installed)
@@ -535,7 +535,10 @@ M2 and M3 can run in parallel after the shared `streams/` module lands (M2 owns 
 - D10 WS ticket in `?ticket=` (single use, 30 s, hashed in memory); `?token=` removed; header bearer kept.
 - D11 Empty audit reason not allowed (Confirm disabled; hub already returns 400).
 
-## 14. Open questions
+## 14. Open questions (decided 2026-12-25)
+
+Decisions: **Q1** read-only (units of another uid's user bus are listed when that bus lets the agent in, logs via `_SYSTEMD_USER_UNIT=<name> _UID=<uid>`; actions refused by the agent; a per-user agent is the way to act, see KNOWN-GAPS). **Q2** `failed` with "outcome unknown: the job was still running; check the unit's state", no new status. **Q3** stack restart timeout 60 s, single actions keep 10 s. **Q4** every `crabeye-*`/`crabeye_*` unit (and `crabeye.service`) is protected: `PROTECTED_UNIT_PREFIXES` gains `crabeye-`, `crabeye_`; `PROTECTED_UNIT_STEMS` gains `crabeye` (contract change in P2-M2, red→green, polkit rule mirrors it).
+
 
 - Q1 User units of another user (`orca.service`, uid 1000, home server): the user bus only accepts its
   own uid, so a `crabeye` agent can read their logs (journal group) but cannot list or act. Options: a

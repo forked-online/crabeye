@@ -35,6 +35,7 @@ pub const PROTECTED_UNIT_STEMS: &[&str] = &[
     "tailscaled",
     "crabeye-agent",
     "crabeye-hub",
+    "crabeye",
     "dbus",
     "dbus-broker",
     "init",
@@ -45,7 +46,13 @@ pub const PROTECTED_UNIT_STEMS: &[&str] = &[
 /// Unit name prefixes that are protected (`systemd-journald.service`,
 /// `user@1000.service` which hosts a user's bus and manager, and every
 /// `crabeye-*` unit, like `crabeye-*` containers).
-pub const PROTECTED_UNIT_PREFIXES: &[&str] = &["systemd-", "user@", "user-runtime-dir@"];
+pub const PROTECTED_UNIT_PREFIXES: &[&str] = &[
+    "systemd-",
+    "user@",
+    "user-runtime-dir@",
+    "crabeye-",
+    "crabeye_",
+];
 
 /// Why a name was rejected by [`UnitName::parse`], [`crate::ContainerId::parse`]
 /// or [`crate::ComposeProjectName::parse`].
@@ -303,8 +310,13 @@ pub fn unit_protection_reason(name: &UnitName, extra: &[String]) -> Option<Strin
         .iter()
         .find(|p| full.starts_with(*p))
     {
+        let owner = if prefix.starts_with("crabeye") {
+            "belong to Crabeye"
+        } else {
+            "belong to systemd itself or a user's session"
+        };
         return Some(format!(
-            "protected unit: names starting with '{prefix}' belong to systemd itself or a user's session"
+            "protected unit: names starting with '{prefix}' {owner}"
         ));
     }
     let stem = name.stem().to_ascii_lowercase();

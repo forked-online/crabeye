@@ -16,7 +16,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crabeye_proto::{decode, encode, StreamTopic, UiClientMessage, UiServerMessage};
 
-use super::{auth_unavailable, bearer, unauthorized, AppState};
+use super::{auth_unavailable, bearer, unauthorized, AppState, PeerAddr};
 
 /// UI -> Hub frames are tiny; anything bigger is hostile.
 const MAX_UI_FRAME: usize = 64 * 1024;
@@ -25,6 +25,7 @@ pub const MAX_TOPICS_PER_SOCKET: usize = 64;
 
 pub async fn handler(
     State(st): State<AppState>,
+    PeerAddr(peer): PeerAddr,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
@@ -47,7 +48,7 @@ pub async fn handler(
     };
     ws.max_message_size(MAX_UI_FRAME)
         .max_frame_size(MAX_UI_FRAME)
-        .on_upgrade(move |socket| session(st, socket, actor))
+        .on_upgrade(move |socket| session(st, socket, actor, peer))
 }
 
 fn frame(msg: &UiServerMessage) -> Option<Message> {
@@ -78,12 +79,25 @@ fn topic_of(msg: &UiServerMessage) -> Option<(&str, StreamTopic)> {
             },
         )),
         UiServerMessage::StreamError { node_id, topic, .. } => Some((node_id, topic.clone())),
+        UiServerMessage::SecuritySnapshot { node_id, .. } => Some((node_id, StreamTopic::Security)),
         _ => None,
     }
 }
 
-async fn session(st: AppState, socket: WebSocket, actor: String) {
+async fn session(st: AppState, socket: WebSocket, actor: String, peer: Option<std::net::IpAddr>) {
     let (mut sink, mut stream) = socket.split();
+    // An open UI socket marks an active operator (protected from bans/denies).
+    let peer_id = peer.map(|ip| st.broker.register_ui_peer(ip));
+    // A countdown already running reaches a UI that opens late.
+    for msg in st.broker.firewall_pending_frames() {
+        let Some(f) = frame(&msg) else { continue };
+        if sink.send(f).await.is_err() {
+            if let Some(id) = peer_id {
+                st.broker.unregister_ui_peer(id);
+            }
+            return;
+        }
+    }
     let mut events = st.broker.ui_events();
     let mut subs: HashSet<String> = HashSet::new();
     let mut topics: HashSet<(String, StreamTopic)> = HashSet::new();
@@ -161,6 +175,9 @@ async fn session(st: AppState, socket: WebSocket, actor: String) {
         }
     }
 
+    if let Some(id) = peer_id {
+        st.broker.unregister_ui_peer(id);
+    }
     for node_id in subs {
         st.broker.unsubscribe(&node_id);
     }

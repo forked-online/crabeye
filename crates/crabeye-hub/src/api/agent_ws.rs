@@ -10,7 +10,10 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crabeye_proto::{decode, encode, AgentMessage, HubMessage, MAX_WS_FRAME_BYTES};
+use crabeye_proto::{
+    decode, encode, ActionReport, AgentMessage, FirewallChangeResolution, HubMessage,
+    UiServerMessage, MAX_WS_FRAME_BYTES,
+};
 
 use super::{auth_unavailable, bearer, unauthorized, AppState};
 use crate::db::{now_ms, NodeRow};
@@ -55,6 +58,38 @@ fn log_db_err<T>(what: &str, node: &str, r: Result<T, crate::db::DbError>) {
 async fn set_online(st: &AppState, node: &NodeRow, online: bool) -> Result<(), crate::db::DbError> {
     let id = node.id.clone();
     st.db(move |db| db.set_online(&id, online, now_ms())).await
+}
+
+/// Finalize a firewall change's audit row from the agent's resolution
+/// (exactly once; a repeat finds the row final and changes nothing).
+async fn finalize_firewall_change(st: &AppState, node: &NodeRow, r: FirewallChangeResolution) {
+    let id = r.change_id.as_str().to_string();
+    let node_id = node.id.clone();
+    let status = r.outcome.status();
+    let message = r.message.clone();
+    let finished = r.finished_at_ms;
+    let report = ActionReport::FirewallResolution(r);
+    let result = st
+        .db(move |db| {
+            match db.audit_get(&id)? {
+                Some(e) if e.node_id != node_id => {
+                    return Err(crate::db::DbError::Conflict(format!(
+                        "audit entry {id} belongs to another node"
+                    )))
+                }
+                None => return Err(crate::db::DbError::NotFound(id)),
+                Some(_) => {}
+            }
+            db.audit_finalize_with_report(&id, status, &message, finished, Some(&report))
+        })
+        .await;
+    match result {
+        Ok(entry) => st.broker.publish(UiServerMessage::Audit(entry)),
+        Err(crate::db::DbError::Conflict(m)) => {
+            tracing::debug!(node = %node.name, "firewall resolution already recorded: {m}");
+        }
+        Err(e) => tracing::warn!(node = %node.name, "could not record a firewall resolution: {e}"),
+    }
 }
 
 async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
@@ -106,6 +141,7 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<HubMessage>();
+    let ack_tx = tx.clone();
     let conn_id = st
         .broker
         .register_agent_with_protocol(&node.id, tx, protocol_version);
@@ -177,12 +213,14 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                     Ok(AgentMessage::StreamError { topic, message }) => {
                         st.broker.on_stream_error(&node.id, topic, message);
                     }
-                    // Phase 3 frames decode (protocol 3) but are routed by the
-                    // hub wiring milestone.
-                    Ok(AgentMessage::SecuritySnapshot(_))
-                    | Ok(AgentMessage::FirewallPending(_))
-                    | Ok(AgentMessage::FirewallResolved(_)) => {
-                        tracing::debug!(node = %node.name, "Phase 3 frame not routed yet");
+                    Ok(AgentMessage::SecuritySnapshot(s)) => st.broker.on_security(&node.id, *s),
+                    Ok(AgentMessage::FirewallPending(p)) => st.broker.on_firewall_pending(&node.id, p),
+                    Ok(AgentMessage::FirewallResolved(r)) => {
+                        finalize_firewall_change(&st, &node, r.clone()).await;
+                        st.broker.on_firewall_resolved(&node.id, r.clone());
+                        // Acknowledged even when the row was already final: the
+                        // agent re-sends until it hears this.
+                        let _ = ack_tx.send(HubMessage::FirewallResolvedAck { change_id: r.change_id });
                     }
                     Err(e) => {
                         tracing::warn!(node = %node.name, "invalid agent frame: {e}");

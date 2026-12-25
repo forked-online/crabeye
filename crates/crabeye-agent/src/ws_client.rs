@@ -24,6 +24,7 @@ use crate::config::{AgentConfig, HostInfoOverride};
 use crate::docker::{DockerActionHandler, DockerModule, DockerSettings};
 use crate::procfs::vitals::VitalsSampler;
 use crate::procfs::{ProcFs, ProcessCollector, SelfIdentity};
+use crate::security::SecurityModule;
 use crate::streams::{LatestLane, Lanes, StreamContext, TopicManager, STREAM_LANE_CAPACITY};
 use crate::systemd::{SystemdActionHandler, SystemdModule, SystemdSettings};
 
@@ -43,8 +44,12 @@ pub struct AgentRuntime {
     pub reprobe_every: Duration,
     /// Shown instead of the probed host identity (config `[host_info_override]`).
     pub host_info_override: Option<HostInfoOverride>,
-    pub security: Option<Arc<crate::security::SecurityModule>>,
+    /// Phase 3: Fail2ban, firewall and Effective Exposure through the helper.
+    pub security: Option<Arc<SecurityModule>>,
 }
+
+/// Session ids for the dead-man's switch (a change belongs to the session that applied it).
+static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl AgentRuntime {
     /// Real host `/proc`, real `kill(2)`, the default bus and Docker paths.
@@ -57,10 +62,13 @@ impl AgentRuntime {
         let systemd = Arc::new(SystemdModule::new(SystemdSettings::from_config(cfg)));
         let docker = Arc::new(DockerModule::new(DockerSettings::from_config(cfg)));
         let mut rt = Self::with_modules(Some(systemd.clone()), Some(docker.clone()));
+        let security = Arc::new(SecurityModule::for_config(cfg, rt.fs.clone(), rt.me, Some(docker.clone())));
         let mut streams = StreamContext::new(Some(systemd), Some(docker));
         streams.journalctl = cfg.journalctl_path.clone().into_os_string();
+        streams.security = Some(security.clone());
         rt.streams = Arc::new(streams);
         rt.host_info_override = cfg.host_info_override.clone();
+        rt.security = Some(security);
         rt
     }
 
@@ -116,7 +124,14 @@ impl AgentRuntime {
             Some(d) => d.probe().await.0,
             None => ModuleState::Unavailable,
         };
-        NodeCapabilities::phase2(processes, sys, user, docker)
+        let phase2 = NodeCapabilities::phase2(processes, sys, user, docker);
+        match &self.security {
+            Some(sec) => {
+                let p = sec.probe().await;
+                NodeCapabilities::phase3(phase2, p.helper, p.fail2ban, p.firewall)
+            }
+            None => phase2,
+        }
     }
 
     /// `Restricted` when other users' `fd/` tables are unreadable (no CAP_DAC_READ_SEARCH).
@@ -184,6 +199,10 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
             WsError::Http(resp) if resp.status().as_u16() == 401 => ClientError::Unauthorized,
             other => ClientError::Connect(other.to_string()),
         })?;
+    let hub_ip = match ws.get_ref() {
+        tokio_tungstenite::MaybeTlsStream::Plain(tcp) => tcp.peer_addr().ok().map(|a| a.ip()),
+        _ => None,
+    };
     let (mut sink, mut stream) = ws.split();
 
     // Hello -> Welcome.
@@ -263,6 +282,11 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
         latest,
     );
     drop(stream_tx);
+    let session_id = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Some(sec) = &rt.security {
+        sec.set_hub_ips(hub_ip.map(|ip| vec![crabeye_proto::security::canonical_ip(ip)]).unwrap_or_default());
+        sec.deadman.attach(session_id, out_tx.clone()).await;
+    }
     let mut reprobe_tick = ticker(rt.reprobe_every);
     reprobe_tick.reset();
     let last_caps = Arc::new(tokio::sync::Mutex::new(capabilities));
@@ -335,8 +359,27 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                             proc_tick = None;
                         }
                     }
-                    // Phase 3 security actions run through the same runner; the
-                    // agent milestone adds their handler and uses protected_ips.
+                    Ok(HubMessage::ExecuteSecurityAction { action_id, request, protected_ips }) if rt.security.is_some() => {
+                        let sec = rt.security.clone();
+                        let tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            let Some(sec) = sec else { return };
+                            let v = sec.execute(&action_id, &request, &protected_ips).await;
+                            let result = crabeye_proto::ActionResult {
+                                action_id,
+                                status: v.status,
+                                message: v.message,
+                                finished_at_ms: now_unix_ms(),
+                                report: v.report,
+                            };
+                            tracing::info!(action_id = %result.action_id, status = ?result.status, "{}", result.message);
+                            if tx.send(AgentMessage::ActionResult(result)).is_err() {
+                                tracing::warn!("hub connection closed before the security action result could be sent");
+                            }
+                        });
+                    }
+                    // Security actions without a security module (and any
+                    // ExecuteAction) go through the runner.
                     Ok(HubMessage::ExecuteAction { action_id, request })
                     | Ok(HubMessage::ExecuteSecurityAction { action_id, request, .. }) => {
                         let runner = rt.runner.clone();
@@ -352,6 +395,9 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                     Ok(HubMessage::Welcome { .. }) => {}
                     Ok(HubMessage::FirewallResolvedAck { change_id }) => {
                         tracing::debug!(%change_id, "firewall resolution acknowledged");
+                        if let Some(sec) = rt.security.clone() {
+                            tokio::spawn(async move { sec.deadman.ack(&change_id).await });
+                        }
                     }
                     Ok(HubMessage::SetStream { topic, enabled }) => {
                         tracing::debug!(?topic, enabled, "stream topic");
@@ -363,6 +409,10 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
         }
     };
     drop(topics);
+    if let Some(sec) = rt.security.clone() {
+        // Losing the hub that applied a firewall change rolls it back now.
+        tokio::spawn(async move { sec.deadman.detach(session_id).await });
+    }
     drop(out_tx);
     writer.abort();
     end
@@ -371,6 +421,10 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
 /// Reconnect forever with exponential backoff + jitter until `shutdown`.
 pub async fn run_forever(cfg: AgentConfig, rt: AgentRuntime, shutdown: impl Future<Output = ()>) {
     tokio::pin!(shutdown);
+    if let Some(sec) = &rt.security {
+        // Pick up a firewall change left pending by a previous run.
+        sec.deadman.recover().await;
+    }
     let mut attempt: u32 = 0;
     loop {
         let result = tokio::select! {

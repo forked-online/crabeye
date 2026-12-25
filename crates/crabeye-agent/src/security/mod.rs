@@ -1,21 +1,44 @@
-//! P3-M3 red: the security module's API, not built yet.
+//! Phase 3 security: Fail2ban, the firewall with its dead-man's switch and
+//! Effective Exposure, all through `crabeye-sec-helper` (the only privileged
+//! code). The agent works without the helper: capability states and
+//! snapshots then say Restricted / Unavailable, and exposure still runs
+//! with an unknown firewall.
+//!
+//! Guards run here first (before any helper call), with the hub's and the
+//! operators' addresses from `ExecuteSecurityAction` plus the hub address
+//! this agent's own connection sees; the helper runs them again as root.
 
 pub mod deadman;
 pub mod helper;
 
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crabeye_proto::sec_helper::HelperProbe;
-use crabeye_proto::{ActionRequest, Fail2banSnapshot, FirewallStatus, ModuleState, ProcessInfo, ProtectedIps, SecuritySnapshot};
+use crabeye_proto::fail2ban::{whitelist_add_refusal, whitelist_remove_refusal};
+use crabeye_proto::sec_helper::{HelperErrorKind, HelperOp, HelperProbe, HelperResult};
+use crabeye_proto::security::ip_protection_reason;
+use crabeye_proto::{
+    effective_exposure, firewall_change_refusal, ActionRequest, DockerSnapshot, Fail2banSnapshot,
+    FirewallStatus, ModuleState, ProcessInfo, ProtectedIps, Proto, SecuritySnapshot,
+    SECURITY_SNAPSHOT_INTERVAL_MS,
+};
 
-use crate::actions::Verdict;
+use crate::actions::{now_unix_ms, Verdict};
+use crate::config::AgentConfig;
+use crate::docker::DockerModule;
+use crate::procfs::{ProcFs, ProcessCollector, SelfIdentity};
 use deadman::DeadMan;
-use helper::{CallError, SecHelper};
+use helper::{CallError, HelperRunner, SecHelper};
 
+/// Process name whose listening TCP ports count as SSH ports.
+const SSHD_NAME: &str = "sshd";
+/// Longest the Docker part of a snapshot may take.
+const DOCKER_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Helper, Fail2ban and firewall states from the last probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeStates {
     pub helper: ModuleState,
@@ -25,43 +48,276 @@ pub struct ProbeStates {
 }
 
 impl ProbeStates {
-    pub fn from_probe(_r: Result<HelperProbe, CallError>) -> Self {
-        Self { helper: ModuleState::Unavailable, helper_detail: None, fail2ban: ModuleState::Unavailable, firewall: ModuleState::Unavailable }
+    pub fn from_probe(r: Result<HelperProbe, CallError>) -> Self {
+        match r {
+            Ok(p) => Self {
+                helper: if p.privileged { ModuleState::Available } else { ModuleState::Restricted },
+                helper_detail: (!p.privileged)
+                    .then(|| p.fail2ban_detail.clone().unwrap_or_else(|| "crabeye-sec-helper is not running as root".into())),
+                fail2ban: p.fail2ban,
+                firewall: p.firewall,
+            },
+            Err(CallError::Unavailable(m)) => Self {
+                helper: ModuleState::Unavailable,
+                helper_detail: Some(m),
+                fail2ban: ModuleState::Unavailable,
+                firewall: ModuleState::Unavailable,
+            },
+            Err(e) => Self {
+                helper: ModuleState::Restricted,
+                helper_detail: Some(e.message()),
+                fail2ban: ModuleState::Restricted,
+                firewall: ModuleState::Restricted,
+            },
+        }
     }
 }
 
 pub struct SecurityModule {
+    helper: Arc<dyn SecHelper>,
     pub deadman: Arc<DeadMan>,
     changed: Arc<Notify>,
+    hub_ips: StdMutex<Vec<IpAddr>>,
+    last_probe: StdMutex<Option<ProbeStates>>,
+    collector: Option<Arc<StdMutex<ProcessCollector>>>,
+    docker: Option<Arc<DockerModule>>,
+    pub snapshot_every: Duration,
+}
+
+fn state_of(e: &CallError) -> ModuleState {
+    match e {
+        CallError::Unavailable(_) => ModuleState::Unavailable,
+        CallError::Restricted(_) => ModuleState::Restricted,
+        CallError::Helper(h) if h.kind == HelperErrorKind::Restricted => ModuleState::Restricted,
+        CallError::Helper(_) => ModuleState::Unavailable,
+    }
 }
 
 impl SecurityModule {
-    pub fn new(helper: Arc<dyn SecHelper>, timeout: Duration) -> Self {
+    /// The module with any helper (tests pass fakes); no processes or Docker.
+    pub fn new(helper: Arc<dyn SecHelper>, confirm_timeout: Duration) -> Self {
         let changed = Arc::new(Notify::new());
-        Self { deadman: DeadMan::new(helper, timeout, changed.clone()), changed }
+        Self {
+            deadman: DeadMan::new(helper.clone(), confirm_timeout, changed.clone()),
+            helper,
+            changed,
+            hub_ips: StdMutex::new(Vec::new()),
+            last_probe: StdMutex::new(None),
+            collector: None,
+            docker: None,
+            snapshot_every: Duration::from_millis(SECURITY_SNAPSHOT_INTERVAL_MS),
+        }
     }
+
+    /// The real helper from the config, the host's `/proc` and Docker.
+    pub fn for_config(cfg: &AgentConfig, fs: ProcFs, me: SelfIdentity, docker: Option<Arc<DockerModule>>) -> Self {
+        let runner = HelperRunner::from_config(&cfg.sec_helper);
+        let mut m = Self::new(
+            Arc::new(runner),
+            Duration::from_millis(cfg.sec_helper.firewall_confirm_timeout_ms),
+        );
+        m.collector = Some(Arc::new(StdMutex::new(ProcessCollector::new(fs, me))));
+        m.docker = docker;
+        m
+    }
+
+    pub fn helper(&self) -> Arc<dyn SecHelper> {
+        self.helper.clone()
+    }
+
+    /// Notified after actions and transitions (the Security topic re-sends).
     pub fn changed(&self) -> Arc<Notify> {
         self.changed.clone()
     }
-    pub fn set_hub_ips(&self, _ips: Vec<IpAddr>) {}
+
+    /// The hub address this agent's connection sees (set per session).
+    pub fn set_hub_ips(&self, ips: Vec<IpAddr>) {
+        *self.hub_ips.lock().unwrap_or_else(|e| e.into_inner()) = ips;
+    }
+
+    pub fn hub_ips(&self) -> Vec<IpAddr> {
+        self.hub_ips.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Probe the helper now (capabilities: helper, Fail2ban, firewall).
     pub async fn probe(&self) -> ProbeStates {
-        ProbeStates::from_probe(Err(CallError::Unavailable(String::new())))
+        let r = match self.helper.call(HelperOp::Probe).await {
+            Ok(HelperResult::Probe(p)) => Ok(p),
+            Ok(_) => Err(CallError::Restricted("helper answered Probe with something else".into())),
+            Err(e) => Err(e),
+        };
+        let states = ProbeStates::from_probe(r);
+        *self.last_probe.lock().unwrap_or_else(|e| e.into_inner()) = Some(states.clone());
+        states
     }
-    pub fn sshd_ports(_p: &[ProcessInfo]) -> Vec<u16> {
-        Vec::new()
-    }
-    pub async fn snapshot(&self) -> SecuritySnapshot {
-        SecuritySnapshot {
-            ts_unix_ms: 0,
-            helper: ModuleState::Restricted,
-            helper_detail: None,
-            fail2ban: Fail2banSnapshot::unavailable(ModuleState::Restricted, "not implemented"),
-            firewall: FirewallStatus::unavailable(ModuleState::Restricted, "not implemented"),
-            exposure: vec![],
-            exposure_truncated: 0,
+
+    async fn probe_states(&self) -> ProbeStates {
+        let cached = self.last_probe.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match cached {
+            Some(s) => s,
+            None => self.probe().await,
         }
     }
-    pub async fn execute(&self, _id: &str, _r: &ActionRequest, _p: &ProtectedIps) -> Verdict {
-        Verdict::failed("not implemented")
+
+    async fn processes(&self) -> Vec<ProcessInfo> {
+        let Some(c) = self.collector.clone() else {
+            return Vec::new();
+        };
+        tokio::task::spawn_blocking(move || c.lock().unwrap_or_else(|e| e.into_inner()).snapshot().processes)
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn docker_snapshot(&self) -> Option<DockerSnapshot> {
+        let d = self.docker.clone()?;
+        let snap = tokio::time::timeout(DOCKER_SNAPSHOT_TIMEOUT, d.snapshot()).await.ok()?;
+        (snap.state == ModuleState::Available).then_some(snap)
+    }
+
+    /// Ports an `sshd` process listens on (TCP), added to the firewall's SSH
+    /// ports before any guard runs.
+    pub fn sshd_ports(processes: &[ProcessInfo]) -> Vec<u16> {
+        let mut out: Vec<u16> = Vec::new();
+        for p in processes.iter().filter(|p| p.name == SSHD_NAME) {
+            for l in p.listening_ports.iter().filter(|l| l.proto == Proto::Tcp) {
+                if !out.contains(&l.port) {
+                    out.push(l.port);
+                }
+            }
+        }
+        out
+    }
+
+    fn union_ssh(fw: &mut FirewallStatus, extra: &[u16]) {
+        for p in extra {
+            if !fw.ssh_ports.contains(p) {
+                fw.ssh_ports.push(*p);
+            }
+        }
+    }
+
+    async fn firewall_status(&self) -> Result<FirewallStatus, CallError> {
+        match self.helper.call(HelperOp::FirewallStatus).await? {
+            HelperResult::Firewall(s) => Ok(s),
+            other => Err(CallError::Restricted(format!("unexpected helper answer {other:?}"))),
+        }
+    }
+
+    /// One `Security` topic frame.
+    pub async fn snapshot(&self) -> SecuritySnapshot {
+        let probe = self.probe_states().await;
+        let mut fail2ban = match self.helper.call(HelperOp::Fail2banStatus).await {
+            Ok(HelperResult::Fail2ban(s)) => s,
+            Ok(other) => Fail2banSnapshot::unavailable(ModuleState::Restricted, format!("unexpected helper answer {other:?}")),
+            Err(e) => Fail2banSnapshot::unavailable(state_of(&e), e.message()),
+        };
+        let mut firewall = match self.firewall_status().await {
+            Ok(s) => s,
+            Err(e) => FirewallStatus::unavailable(state_of(&e), e.message()),
+        };
+        let processes = self.processes().await;
+        Self::union_ssh(&mut firewall, &Self::sshd_ports(&processes));
+        if let Some(p) = self.deadman.current().await {
+            firewall.pending = Some(p);
+        }
+        let hub = ProtectedIps {
+            hub: self.hub_ips(),
+            operators: Vec::new(),
+        };
+        for jail in &mut fail2ban.jails {
+            for b in &mut jail.banned {
+                if b.protected_reason.is_none() {
+                    b.protected_reason = ip_protection_reason(b.ip, &hub);
+                }
+            }
+        }
+        let docker = self.docker_snapshot().await;
+        let (exposure, exposure_truncated) = effective_exposure(&processes, docker.as_ref(), Some(&firewall));
+        SecuritySnapshot {
+            ts_unix_ms: now_unix_ms(),
+            helper: probe.helper,
+            helper_detail: probe.helper_detail,
+            fail2ban,
+            firewall,
+            exposure,
+            exposure_truncated,
+        }
+    }
+
+    fn done(r: Result<HelperResult, CallError>) -> Verdict {
+        match r {
+            Ok(HelperResult::Done { message }) => Verdict::succeeded(message),
+            Ok(other) => Verdict::failed(format!("unexpected helper answer {other:?}")),
+            Err(CallError::Helper(e)) if e.kind == HelperErrorKind::Denied => Verdict::denied(e.message),
+            Err(e) => Verdict::failed(e.message()),
+        }
+    }
+
+    /// Run one security action: guards first, then the helper.
+    pub async fn execute(&self, action_id: &str, request: &ActionRequest, protected: &ProtectedIps) -> Verdict {
+        let protected = protected.merged(&ProtectedIps {
+            hub: self.hub_ips(),
+            operators: Vec::new(),
+        });
+        let verdict = match request {
+            ActionRequest::BanIp { jail, ip } => match ip_protection_reason(*ip, &protected) {
+                Some(why) => Verdict::denied(why),
+                None => Self::done(
+                    self.helper
+                        .call(HelperOp::Fail2banBan {
+                            jail: jail.clone(),
+                            ip: *ip,
+                            protected: protected.clone(),
+                        })
+                        .await,
+                ),
+            },
+            ActionRequest::UnbanIp { jail, ip } => Self::done(
+                self.helper
+                    .call(HelperOp::Fail2banUnban { jail: jail.clone(), ip: *ip })
+                    .await,
+            ),
+            ActionRequest::AddWhitelist { scope, cidr } => match whitelist_add_refusal(cidr) {
+                Some(why) => Verdict::denied(why),
+                None => Self::done(
+                    self.helper
+                        .call(HelperOp::WhitelistAdd { scope: scope.clone(), cidr: *cidr })
+                        .await,
+                ),
+            },
+            ActionRequest::RemoveWhitelist { scope, cidr } => match whitelist_remove_refusal(cidr, &protected) {
+                Some(why) => Verdict::denied(why),
+                None => Self::done(
+                    self.helper
+                        .call(HelperOp::WhitelistRemove {
+                            scope: scope.clone(),
+                            cidr: *cidr,
+                            protected: protected.clone(),
+                        })
+                        .await,
+                ),
+            },
+            ActionRequest::FirewallChange { change } => {
+                match self.firewall_status().await {
+                    Err(e) => Verdict::failed(e.message()),
+                    Ok(mut status) => {
+                        let procs = self.processes().await;
+                        Self::union_ssh(&mut status, &Self::sshd_ports(&procs));
+                        if let Some(p) = self.deadman.current().await {
+                            status.pending = Some(p);
+                        }
+                        match firewall_change_refusal(change, &status, &protected) {
+                            Some(why) => Verdict::denied(why),
+                            None => self.deadman.apply(action_id, change.clone(), protected.clone()).await,
+                        }
+                    }
+                }
+            }
+            ActionRequest::ConfirmFirewallChange { change_id } => self.deadman.confirm(change_id).await,
+            ActionRequest::RollbackFirewallChange { change_id } => self.deadman.rollback(change_id).await,
+            _ => Verdict::failed("not a security action"),
+        };
+        self.changed.notify_one();
+        verdict
     }
 }

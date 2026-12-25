@@ -23,6 +23,14 @@ pub async fn serve(
         .await
         .map_err(std::io::Error::other)?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut opts = opts;
+    // The bound address is the hub's own (protected from bans and denies).
+    if let Ok(addr) = listener.local_addr() {
+        let ip = crabeye_proto::security::canonical_ip(addr.ip());
+        if !ip.is_unspecified() && !opts.hub_ips.contains(&ip) {
+            opts.hub_ips.push(ip);
+        }
+    }
     let state = AppState {
         broker: Arc::new(broker::Broker::new(opts.process_interval_ms)),
         tickets: Arc::new(api::ticket::TicketStore::new(
@@ -55,7 +63,10 @@ pub async fn serve(
     });
 
     let app = api::router(state);
-    axum::serve(listener, app)
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .with_graceful_shutdown(async move {
             shutdown.await;
             let _ = stop_tx.send(true);

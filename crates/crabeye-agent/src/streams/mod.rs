@@ -81,6 +81,7 @@ struct LatestInner {
 struct LatestSlots {
     units: Option<AgentMessage>,
     docker: Option<AgentMessage>,
+    security: Option<AgentMessage>,
     replaced: u64,
 }
 
@@ -89,7 +90,7 @@ impl LatestLane {
         Self::default()
     }
 
-    /// Queue `msg` (a `SystemdUnits` or `DockerSnapshot`), replacing a waiting
+    /// Queue `msg` (a `SystemdUnits`, `DockerSnapshot` or `SecuritySnapshot`), replacing a waiting
     /// one of the same kind. Any other message is refused (returned).
     pub fn put(&self, msg: AgentMessage) -> Result<(), Box<AgentMessage>> {
         {
@@ -97,6 +98,7 @@ impl LatestLane {
             let slot = match &msg {
                 AgentMessage::SystemdUnits(_) => &mut slots.units,
                 AgentMessage::DockerSnapshot(_) => &mut slots.docker,
+                AgentMessage::SecuritySnapshot(_) => &mut slots.security,
                 _ => return Err(Box::new(msg)),
             };
             let replaced = slot.replace(msg).is_some();
@@ -111,7 +113,13 @@ impl LatestLane {
     /// Everything waiting, units first.
     pub fn take(&self) -> Vec<AgentMessage> {
         let mut slots = self.inner.slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots.units.take().into_iter().chain(slots.docker.take()).collect()
+        slots
+            .units
+            .take()
+            .into_iter()
+            .chain(slots.docker.take())
+            .chain(slots.security.take())
+            .collect()
     }
 
     /// Wait until something was put (returns at once if a put is pending).
@@ -178,6 +186,8 @@ pub struct Lanes {
 pub struct StreamContext {
     pub systemd: Option<Arc<SystemdModule>>,
     pub docker: Option<Arc<DockerModule>>,
+    /// Phase 3: the `Security` topic's producer.
+    pub security: Option<Arc<crate::security::SecurityModule>>,
     /// The journalctl program (`journalctl`, found on `PATH`).
     pub journalctl: OsString,
     pub agent_uid: u32,
@@ -198,6 +208,7 @@ impl StreamContext {
                 .map_or_else(|| nix::unistd::geteuid().as_raw(), |s| s.settings().agent_uid),
             systemd,
             docker,
+            security: None,
             journalctl: OsString::from(crate::systemd::journal::JOURNALCTL),
             batch_interval: Duration::from_millis(LOG_BATCH_INTERVAL_MS),
             batch_max_bytes: LOG_BATCH_MAX_BYTES,
@@ -290,9 +301,20 @@ impl TopicManager {
 
 async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, sink: SnapshotSink, topic: StreamTopic) {
     match topic.clone() {
-        // The agent milestone adds the Security snapshot producer.
         StreamTopic::Security => {
-            stream_error(&lanes, topic, "the Security topic is not served by this agent yet");
+            let Some(sec) = ctx.security.clone() else {
+                stream_error(&lanes, topic, "security is not available on this agent");
+                return;
+            };
+            let changed = sec.changed();
+            loop {
+                let snap = sec.snapshot().await;
+                sink.send(AgentMessage::SecuritySnapshot(Box::new(snap)));
+                tokio::select! {
+                    () = tokio::time::sleep(sec.snapshot_every) => {}
+                    () = changed.notified() => {}
+                }
+            }
         }
         StreamTopic::SystemdUnits => {
             let Some(m) = ctx.systemd.clone() else {

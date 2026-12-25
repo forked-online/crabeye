@@ -109,6 +109,18 @@ impl Db {
             .ok_or_else(|| DbError::NotFound(id.to_string()))
     }
 
+    /// Keep a pending entry pending but store the agent's report (a firewall
+    /// change waiting for confirmation). A finalized entry is left as it is.
+    pub fn audit_attach_report(&self, id: &str, report: &ActionReport) -> Result<AuditEntry, DbError> {
+        let report_json = serde_json::to_string(report)?;
+        self.conn().execute(
+            "UPDATE audit_log SET result_report_json = ?2 WHERE id = ?1 AND status = 'pending'",
+            params![id, report_json],
+        )?;
+        self.audit_get(id)?
+            .ok_or_else(|| DbError::NotFound(id.to_string()))
+    }
+
     pub fn audit_get(&self, id: &str) -> Result<Option<AuditEntry>, DbError> {
         Ok(self
             .conn()

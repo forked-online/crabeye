@@ -94,8 +94,49 @@ fn default_confirm_timeout() -> u64 {
     crabeye_proto::FIREWALL_CONFIRM_TIMEOUT_MS
 }
 
+fn absolute_clean(path: &Path, key: &str) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    if !path.is_absolute() {
+        return Err(format!("sec_helper.{key} '{}' must be an absolute path", path.display()));
+    }
+    if bytes.iter().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
+        return Err(format!("sec_helper.{key} contains whitespace or control characters"));
+    }
+    if path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(format!("sec_helper.{key} '{}' contains '..'", path.display()));
+    }
+    Ok(())
+}
+
 impl SecHelperConfig {
     pub fn validate(&self) -> Result<(), String> {
+        if !CONFIRM_TIMEOUT_RANGE_MS.contains(&self.firewall_confirm_timeout_ms) {
+            return Err(format!(
+                "sec_helper.firewall_confirm_timeout_ms must be {} to {}",
+                CONFIRM_TIMEOUT_RANGE_MS.start(),
+                CONFIRM_TIMEOUT_RANGE_MS.end()
+            ));
+        }
+        absolute_clean(&self.path, "path")?;
+        match self.mode {
+            SecHelperMode::Sudo => {
+                if self.path != default_sec_helper_path() {
+                    return Err(format!(
+                        "sec_helper.path must be {} in sudo mode (the path the sudoers rule allows)",
+                        crabeye_proto::sec_helper::SEC_HELPER_PATH
+                    ));
+                }
+                if self.test_config.is_some() {
+                    return Err("sec_helper.test_config is only allowed with mode = \"direct\"".into());
+                }
+            }
+            SecHelperMode::Direct => {
+                if let Some(t) = &self.test_config {
+                    absolute_clean(t, "test_config")?;
+                }
+            }
+        }
         Ok(())
     }
 }

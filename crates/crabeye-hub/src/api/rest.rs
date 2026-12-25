@@ -8,11 +8,15 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 
+use crabeye_proto::fail2ban::{whitelist_add_refusal, whitelist_remove_refusal};
+use crabeye_proto::security::ip_protection_reason;
 use crabeye_proto::{
-    ActionReport, ActionRequest, ActionStatus, ActionSubmission, AuditEntry, UiServerMessage,
+    blocking_rule_refusal, firewall_change_refusal, ActionReport, ActionRequest, ActionStatus,
+    ActionSubmission, AuditEntry, FirewallChange, ModuleState, ProtectedIps, UiServerMessage,
+    DEFAULT_SSH_PORT,
 };
 
-use super::{AppState, UiActor};
+use super::{AppState, PeerAddr, UiActor};
 use crate::broker::BrokerError;
 use crate::db::now_ms;
 
@@ -71,11 +75,56 @@ pub async fn list_audit(
     }
 }
 
+/// The hub's own check of a security action, before anything is dispatched
+/// (the agent and the helper check again). Uses the cached Security snapshot
+/// when one exists; without it, blocking rules are checked against port 22.
+pub fn hub_security_refusal(
+    st: &AppState,
+    node_id: &str,
+    request: &ActionRequest,
+    protected: &ProtectedIps,
+) -> Option<String> {
+    match request {
+        ActionRequest::BanIp { ip, .. } => ip_protection_reason(*ip, protected),
+        ActionRequest::AddWhitelist { cidr, .. } => whitelist_add_refusal(cidr),
+        ActionRequest::RemoveWhitelist { cidr, .. } => whitelist_remove_refusal(cidr, protected),
+        ActionRequest::FirewallChange { change } => {
+            if let Some(p) = st.broker.firewall_pending(node_id) {
+                return Some(format!(
+                    "another firewall change ({}) is awaiting confirmation",
+                    p.change_id
+                ));
+            }
+            match st.broker.cached_firewall(node_id) {
+                Some(fw) if fw.state == ModuleState::Available => {
+                    firewall_change_refusal(change, &fw, protected)
+                }
+                cached => match change {
+                    FirewallChange::AddRule { rule } => {
+                        let ssh = cached
+                            .map(|fw| fw.ssh_ports)
+                            .filter(|p| !p.is_empty())
+                            .unwrap_or_else(|| vec![DEFAULT_SSH_PORT]);
+                        blocking_rule_refusal(rule, &ssh, protected)
+                    }
+                    _ => None,
+                },
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Write `audit_log(pending)`, dispatch to the agent, then finalize with its
 /// verdict (and report). Validation is the typed body (an invalid unit name or
 /// container id never decodes: 422, nothing audited) plus the reason check.
+/// Security actions also carry the hub's and the operators' addresses (the
+/// request's TCP peer and every open UI socket; `X-Forwarded-For` is
+/// ignored); a firewall change the agent applied answers 202 with the row
+/// still pending (it is finalized by the agent's `FirewallResolved`).
 pub async fn submit_action(
     UiActor(actor): UiActor,
+    PeerAddr(peer): PeerAddr,
     State(st): State<AppState>,
     Path(node_id): Path<String>,
     Json(body): Json<ActionSubmission>,
@@ -113,14 +162,34 @@ pub async fn submit_action(
             st.broker.stack_restart_members(&node_id, r.project.as_str()),
         ),
         ActionRequest::DockerContainer { .. } => st.opts.action_timeout_container,
+        ActionRequest::FirewallChange { .. }
+        | ActionRequest::ConfirmFirewallChange { .. }
+        | ActionRequest::RollbackFirewallChange { .. } => st.opts.action_timeout_firewall,
         _ => st.opts.action_timeout,
+    };
+    let is_firewall_change = matches!(request, ActionRequest::FirewallChange { .. });
+    let protected = if request.is_security() {
+        ProtectedIps {
+            hub: st.opts.hub_ips.clone(),
+            operators: peer.into_iter().chain(st.broker.ui_peer_ips()).collect(),
+        }
+        .normalized()
+    } else {
+        ProtectedIps::default()
+    };
+    let hub_refusal = if request.is_security() && !too_old {
+        hub_security_refusal(&st, &node_id, &request, &protected)
+    } else {
+        None
     };
 
     let (status, message, finished, report): (ActionStatus, String, i64, Option<ActionReport>) =
         if too_old {
             (ActionStatus::Failed, AGENT_TOO_OLD.to_string(), now_ms(), None)
+        } else if let Some(why) = hub_refusal {
+            (ActionStatus::Denied, why, now_ms(), None)
         } else {
-            match st.broker.dispatch(&node_id, &pending.id, request) {
+            match st.broker.dispatch_with(&node_id, &pending.id, request, protected) {
                 Err(BrokerError::NotConnected(_)) => (
                     ActionStatus::Failed,
                     "node not connected; nothing was dispatched".to_string(),
@@ -128,6 +197,13 @@ pub async fn submit_action(
                     None,
                 ),
                 Ok(rx) => match tokio::time::timeout(timeout, rx).await {
+                    Ok(Ok(res))
+                        if res.status == ActionStatus::Pending
+                            && is_firewall_change
+                            && matches!(res.report, Some(ActionReport::FirewallPending(_))) =>
+                    {
+                        return firewall_pending_response(&st, &node_id, &pending.id, res.report).await;
+                    }
                     Ok(Ok(res)) if res.status != ActionStatus::Pending => {
                         (res.status, res.message, res.finished_at_ms, res.report)
                     }
@@ -168,4 +244,28 @@ pub async fn submit_action(
     };
     st.broker.publish(UiServerMessage::Audit(entry.clone()));
     Json(entry).into_response()
+}
+
+/// The agent applied a firewall change and its timer runs: keep the row
+/// pending with the countdown report, tell every UI, answer 202.
+async fn firewall_pending_response(
+    st: &AppState,
+    node_id: &str,
+    id: &str,
+    report: Option<ActionReport>,
+) -> Response {
+    let Some(ActionReport::FirewallPending(p)) = report.clone() else {
+        return internal("firewall pending report missing");
+    };
+    let Some(report) = report else {
+        return internal("firewall pending report missing");
+    };
+    let rid = id.to_string();
+    let entry = match st.db(move |db| db.audit_attach_report(&rid, &report)).await {
+        Ok(e) => e,
+        Err(e) => return internal(e),
+    };
+    st.broker.on_firewall_pending(node_id, p);
+    st.broker.publish(UiServerMessage::Audit(entry.clone()));
+    (StatusCode::ACCEPTED, Json(entry)).into_response()
 }

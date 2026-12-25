@@ -9,8 +9,9 @@ Inputs: Epic #10 (P3-M1..M4), the Phase 3 mission spec (authoritative where they
 operator-IP guard, the managed whitelist path, ROLLED_BACK, the showcase pillars and the docs list).
 
 Status: **P3-M1 contract locked**; **P3-M2 helper green** (`crates/crabeye-sec-helper`, 33 tests,
-`deploy/sudoers/`, sweeper units). M3 (agent + hub), M4 (UI), M5 (showcase + docs) are open; the
-matrix in section 13 says who owns what.
+`deploy/sudoers/`, sweeper units); **P3-M3 agent + hub green** (25 tests incl. a full-stack hub +
+agent + helper test). M4 (UI) and M5 (showcase + docs) are open; the matrix in section 13 says who
+owns what.
 
 ---
 
@@ -678,20 +679,20 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 
 | # | case | L | expected | owner | status / where |
 |---|---|---|---|---|---|
-| E1 | ban `127.0.0.1`, `127.9.9.9`, `::1`, `::ffff:127.0.0.1` | P,S,A,H,D | denied "loopback", nothing called | M1/M2/M3/M5 | P done `security::protected_ips_cannot_be_banned`; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs` |
-| E2 | ban `100.64.0.1`, `100.127.255.254`, `::ffff:100.100.100.100`, `fd7a:115c:a1e0::1` | P,S,A,H | denied "Tailscale" | M1/M2/M3 | P done (same test); S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs` |
-| E3 | ban the hub address (also as `::ffff:` form) | P,S,A,H,D | denied "hub's address" | M1/M2/M3/M5 | P done; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs` |
-| E4 | ban the operator address (request peer; another open UI socket's peer) | P,H,A | denied "operator's address" | M1/M3 | P done; H open (ConnectInfo + ui peers) |
+| E1 | ban `127.0.0.1`, `127.9.9.9`, `::1`, `::ffff:127.0.0.1` | P,S,A,H,D | denied "loopback", nothing called | M1/M2/M3/M5 | P done `security::protected_ips_cannot_be_banned`; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs`; A done `security::agent_guards_refuse_before_the_helper_is_asked`; H done `phase3::the_hub_refuses_protected_bans_broad_whitelists_and_ssh_denies_without_dispatch` |
+| E2 | ban `100.64.0.1`, `100.127.255.254`, `::ffff:100.100.100.100`, `fd7a:115c:a1e0::1` | P,S,A,H | denied "Tailscale" | M1/M2/M3 | P done (same test); S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs`; A, H done (same tests) |
+| E3 | ban the hub address (also as `::ffff:` form) | P,S,A,H,D | denied "hub's address" | M1/M2/M3/M5 | P done; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs`; A done (hub address the agent sees, `::ffff:` form); H done (`--public-ip`, `::ffff:` form) |
+| E4 | ban the operator address (request peer; another open UI socket's peer) | P,H,A | denied "operator's address" | M1/M3 | P done; H done `phase3::security_actions_travel_with_the_hub_and_operator_addresses` (request peer + open UI sockets, X-Forwarded-For ignored); A done `agent_guards_refuse_before_the_helper_is_asked` |
 | E5 | ban `0.0.0.0`, `::`, `224.0.0.1`, `255.255.255.255`, `ff02::1` | P | denied "not a host/unicast" | M1 | done |
 | E6 | ban `100.128.0.1`, `100.63.255.255` (just outside CGNAT) | P | allowed | M1 | done |
-| E7 | ban with `ip` = `203.0.113.7/32`, `evil.example`, `fe80::1%eth0`, `1.2.3.4; id` | P,H | does not decode → 422, no audit row | M1/M3 | P done `phase3_wire::hostile_security_requests_do_not_decode`, `sec_helper::decode_refuses_bad_requests` |
+| E7 | ban with `ip` = `203.0.113.7/32`, `evil.example`, `fe80::1%eth0`, `1.2.3.4; id` | P,H | does not decode → 422, no audit row | M1/M3 | P done `phase3_wire::hostile_security_requests_do_not_decode`, `sec_helper::decode_refuses_bad_requests`; H done (typed body, unchanged Phase 2 422 path) |
 | E8 | jail `sshd;id`, `-c`, `--all`, `.`, `..`, `[DEFAULT`, `jäil`, 65 chars | P | `ValueError` | M1 | done `fail2ban::jail_names_follow_the_spec_regex` |
 | E9 | jail valid but not in `fail2ban-client status` | S | failed "unknown jail", no `set` call | M2 | S done `fail2ban::ban_and_unban_use_canonical_addresses_and_known_jails`, `whitelist::broad_or_protecting_entries_are_refused_without_calls` |
 | E10 | CIDR with host bits (`10.1.2.3/24`) | P,U | `HostBitsSet` with canonical hint; UI shows the hint | M1/M4 | P done |
 | E11 | CIDR `::ffff:10.0.0.0/104` → `10.0.0.0/8`; mapped host → v4 | P | folded | M1 | done |
 | E12 | CIDR zone id, whitespace, `,`, `-`, `$(`, > 64 chars, `/33`, `/129` | P | rejected | M1 | done |
-| E13 | whitelist `0.0.0.0/0`, `::/0`, `10.0.0.0/7`, `2001:db8::/31` | P,S,H | denied "too broad" | M1/M2/M3 | P done; S done `whitelist::broad_or_protecting_entries_are_refused_without_calls` |
-| E14 | remove whitelist entry covering tailnet / loopback / hub / operator | P,S,H | denied "lock out" | M1/M2/M3 | P done; S done (same test) |
+| E13 | whitelist `0.0.0.0/0`, `::/0`, `10.0.0.0/7`, `2001:db8::/31` | P,S,H | denied "too broad" | M1/M2/M3 | P done; S done `whitelist::broad_or_protecting_entries_are_refused_without_calls`; H done `phase3::the_hub_refuses_...` |
+| E14 | remove whitelist entry covering tailnet / loopback / hub / operator | P,S,H | denied "lock out" | M1/M2/M3 | P done; S done (same test); H done (same test); A done `agent_guards_refuse_before_the_helper_is_asked` |
 | E15 | whitelist file absent → created with header; present with header → rewritten; present without header → refused untouched; target is a symlink → refused | S | as stated | M2 | S done `whitelist::add_writes_the_managed_file_and_applies_live`, `whitelist::foreign_files_and_symlinks_are_left_alone` |
 | E16 | whitelist atomic write: temp in same dir, fsync, rename, dir fsync; crash between (simulate by failing rename) leaves the old file intact | S | old content intact | M2 | S done `units::a_failed_rename_leaves_the_old_file_intact` |
 | E17 | whitelist live apply fails for one jail | S | file saved; failed "saved; live apply failed for jail X" | M2 | S done `whitelist::a_failed_live_apply_keeps_the_saved_file` |
@@ -705,15 +706,15 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E25 | > 1000 bans in a jail; > 64 jails | S | truncated counts | M2 | S done `fail2ban::bans_are_capped_and_non_ip_tokens_skipped` |
 | E26 | banned list holds a non-IP token | S | skipped, counted in detail | M2 | S done (same test) |
 | E27 | protected address currently banned | S,U | `protected_reason` set, Unban allowed, UI warning | M2/M4 | S done `fail2ban::a_banned_protected_address_is_flagged`; U open (M4) |
-| E28 | `fail2ban-client` missing / server down / socket EACCES | S,A | Unavailable / Unavailable / Restricted | M2/M3 | S done `fail2ban::missing_down_and_forbidden_fail2ban_degrade` |
-| E29 | deny rule on any SSH port (detected 22 and 2222), port range covering 22, every port, proto any | P,S,H,D | denied "would deny SSH" | M1/M2/M3/M5 | P done `firewall::deny_rules_never_touch_ssh_tailnet_or_loopback`; S done `firewall::lockout_changes_are_refused_before_any_change` |
+| E28 | `fail2ban-client` missing / server down / socket EACCES | S,A | Unavailable / Unavailable / Restricted | M2/M3 | S done `fail2ban::missing_down_and_forbidden_fail2ban_degrade`; A done `security::without_a_helper_the_snapshot_says_unavailable_and_nothing_is_spawned` |
+| E29 | deny rule on any SSH port (detected 22 and 2222), port range covering 22, every port, proto any | P,S,H,D | denied "would deny SSH" | M1/M2/M3/M5 | P done `firewall::deny_rules_never_touch_ssh_tailnet_or_loopback`; S done `firewall::lockout_changes_are_refused_before_any_change`; A done `agent_runner::the_agents_timer_rolls_a_real_helper_change_back`, `security::agent_guards_refuse_before_the_helper_is_asked`; H done `phase3::the_hub_refuses_...`, `the_security_topic_is_routed_cached_and_used_by_the_hub_guard` (cached SSH port 2222) |
 | E30 | deny `udp 22` | P | allowed (SSH is TCP) | M1 | done `ordinary_rules_are_allowed` |
 | E31 | deny on `tailscale0` / `lo` | P,S | denied | M1/M2 | P done; S done `firewall::lockout_changes_are_refused_before_any_change` |
 | E32 | deny from `100.64.0.0/10`, `100.0.0.0/8`, a tailnet host, `127.0.0.0/8`, `::1`, `fd7a:115c:a1e0::/48`, `::ffff:100.64.0.0/106` | P | denied | M1 | done |
 | E33 | deny from a block containing the operator / hub | P | denied | M1 | done |
 | E34 | deny from anywhere (`None`, `0.0.0.0/0`) on 8080 | P | allowed | M1 | done |
 | E35 | allow / limit rules (incl. on SSH, tailnet) | P | allowed | M1 | done |
-| E36 | second change while one is pending | P,S,A | denied "awaiting confirmation" | M1/M2/M3 | P done `only_one_change_may_be_pending`; S done `firewall::add_allow_then_confirm_keeps_the_change` |
+| E36 | second change while one is pending | P,S,A | denied "awaiting confirmation" | M1/M2/M3 | P done `only_one_change_may_be_pending`; S done `firewall::add_allow_then_confirm_keeps_the_change`; A done `security::a_confirmed_change_stays_and_a_second_change_waits`; H done `phase3::a_firewall_change_is_202_pending_until_its_resolution_and_acked` |
 | E37 | delete foreign rule / protected (preamble) rule / unknown id / spec changed since shown | P,S | denied with reason | M1/M2 | P done; S done `firewall::lockout_changes_are_refused_before_any_change`, `firewall::nftables_backend_writes_only_its_own_table` |
 | E38 | delete managed SSH allow / tailscale0 allow / tailnet-source allow | P | denied "SSH or tailnet access" | M1 | done |
 | E39 | delete managed deny or ordinary allow | P | allowed | M1 | done |
@@ -725,24 +726,24 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E45 | `ufw show added` parsing: app profile (`OpenSSH`), multiport, `(v6)` duplicates, comments, interface rules, ranges | S | parsed or `spec: None` + `unparsed_rules` | M2 | S done `firewall::ufw_status_parses_rules_ids_managed_and_protected` |
 | E46 | nft: never touches other tables; managed table rendered with preamble; `nft -c` before `nft -f`; table absent → restore deletes it | S | exact files and argv | M2 | S done `firewall::nftables_backend_writes_only_its_own_table` |
 | E47 | snapshot written and fsynced before the first change | S | record present if the apply step is made to fail | M2 | S done `firewall::a_failed_restore_keeps_the_record_for_the_sweeper` (record + snapshot present after a failed apply) |
-| E48 | apply fails (tool exits 1) → snapshot restored, `apply_failed`, record gone | S,A,H | audit failed "previous rules restored" | M2/M3 | S done `firewall::a_failed_apply_is_restored_and_reported` |
+| E48 | apply fails (tool exits 1) → snapshot restored, `apply_failed`, record gone | S,A,H | audit failed "previous rules restored" | M2/M3 | S done `firewall::a_failed_apply_is_restored_and_reported`; A done `security::a_failed_apply_is_a_failed_verdict_with_its_resolution` |
 | E49 | apply verify fails (rule not visible after) → restored | S | `apply_failed` | M2 | S done (same test, "not visible") |
-| E50 | restore fails → `rollback_failed`, record kept, sweeper retries | S,A | audit failed "manual check needed" | M2/M3 | S done `firewall::a_failed_restore_keeps_the_record_for_the_sweeper` (sweeper restores after the 5 s grace) |
-| E51 | confirm in time → change kept, change row succeeded, confirm row succeeded | S,A,H,D | as stated | M2/M3/M5 | S done `firewall::add_allow_then_confirm_keeps_the_change` |
-| E52 | no confirm → rollback at deadline (mock timer) → change row `rolled_back` | A,H,D | ROLLED_BACK, files byte-identical | M3/M5 | open |
-| E53 | "Rollback now" → change row `rolled_back` (`rolled_back_by_operator`), rollback row succeeded | A,H,U | as stated | M3/M4 | open |
-| E54 | hub connection drops while pending | A | immediate rollback `rolled_back_hub_lost`, resolution delivered after reconnect | M3 | open |
-| E55 | agent restarts with an expired record / with time left | A | rollback `agent_restart` / resume with capped remaining | M3 | open |
-| E56 | helper killed mid-apply (record exists, no Applied) | A,S | next PendingList → rollback | M3/M2 | open |
-| E57 | confirm after deadline / after rollback / unknown id | S,A | `expired` / "too late" / `not_found` → confirm row failed | M2/M3 | S done `firewall::confirm_after_the_deadline_expires_and_unknown_ids_are_not_found`, `deny_is_prepended_and_rollback_restores_files_byte_for_byte` |
-| E58 | confirm and timer fire together | A | exactly one transition; one resolution | M3 | open |
-| E59 | resolution re-sent until `FirewallResolvedAck`; duplicate resolution after final row | A,H | finalized once; ack sent both times | M3 | open |
-| E60 | agent disconnects while a change is pending | H | change row stays pending (not failed "agent disconnected") | M3 | open |
-| E61 | late UI subscriber gets the countdown with rewritten `remaining_ms` | H,U | bar shows the right remaining time | M3/M4 | open |
-| E62 | `pending` verdict without `FirewallPending` report | H | failed "invalid pending verdict" (unchanged) | M3 | open |
-| E63 | security action to a protocol-2 agent | H | failed "agent too old", nothing dispatched | M1 | done in hub gating (`request.min_protocol()`); H test open M3 |
-| E64 | `SetStream Security` to a protocol-2 agent (also on reconnect) | H | never sent | M1 | wired (`topic.min_protocol()`); H test open M3 |
-| E65 | helper missing / sudo refuses (no JSON, exit 1) / helper not root / timeout / garbage | A | Unavailable / Restricted / Restricted / Restricted / Restricted | M3 | open |
+| E50 | restore fails → `rollback_failed`, record kept, sweeper retries | S,A | audit failed "manual check needed" | M2/M3 | S done `firewall::a_failed_restore_keeps_the_record_for_the_sweeper` (sweeper restores after the 5 s grace); A done `security::a_failing_rollback_is_retried_three_times_then_reported` |
+| E51 | confirm in time → change kept, change row succeeded, confirm row succeeded | S,A,H,D | as stated | M2/M3/M5 | S done `firewall::add_allow_then_confirm_keeps_the_change`; A done `security::a_confirmed_change_stays_and_a_second_change_waits`; H+A+S done `full_stack::firewall_changes_through_hub_agent_and_helper` |
+| E52 | no confirm → rollback at deadline (mock timer) → change row `rolled_back` | A,H,D | ROLLED_BACK, files byte-identical | M3/M5 | A done `security::an_unconfirmed_change_rolls_back_at_the_deadline_with_countdown_resyncs`, `agent_runner::the_agents_timer_rolls_a_real_helper_change_back` (byte-identical) |
+| E53 | "Rollback now" → change row `rolled_back` (`rolled_back_by_operator`), rollback row succeeded | A,H,U | as stated | M3/M4 | A done `security::rollback_now_restores_and_a_later_confirm_is_too_late` |
+| E54 | hub connection drops while pending | A | immediate rollback `rolled_back_hub_lost`, resolution delivered after reconnect | M3 | A done `security::losing_the_hub_rolls_back_at_once_and_the_resolution_waits_for_an_ack`, `full_stack::firewall_changes_through_hub_agent_and_helper` (hub stopped -> files restored -> reported to the returning hub) |
+| E55 | agent restarts with an expired record / with time left | A | rollback `agent_restart` / resume with capped remaining | M3 | A done `security::an_agent_restart_rolls_back_expired_changes_and_resumes_capped_ones` |
+| E56 | helper killed mid-apply (record exists, no Applied) | A,S | next PendingList → rollback | M3/M2 | A done (same test: a record with no Applied verdict is rolled back on recovery) |
+| E57 | confirm after deadline / after rollback / unknown id | S,A | `expired` / "too late" / `not_found` → confirm row failed | M2/M3 | S done `firewall::confirm_after_the_deadline_expires_and_unknown_ids_are_not_found`, `deny_is_prepended_and_rollback_restores_files_byte_for_byte`; A done `security::rollback_now_restores_and_a_later_confirm_is_too_late`, `a_confirm_after_the_helpers_deadline_rolls_back_and_says_too_late` |
+| E58 | confirm and timer fire together | A | exactly one transition; one resolution | M3 | A done `security::confirm_and_deadline_racing_resolve_exactly_once` |
+| E59 | resolution re-sent until `FirewallResolvedAck`; duplicate resolution after final row | A,H | finalized once; ack sent both times | M3 | A done `security::losing_the_hub_rolls_back_at_once_and_the_resolution_waits_for_an_ack`; H done `phase3::a_firewall_change_is_202_pending_until_its_resolution_and_acked` |
+| E60 | agent disconnects while a change is pending | H | change row stays pending (not failed "agent disconnected") | M3 | H done `phase3::a_firewall_change_is_202_pending_until_its_resolution_and_acked` |
+| E61 | late UI subscriber gets the countdown with rewritten `remaining_ms` | H,U | bar shows the right remaining time | M3/M4 | H done (same test, rewritten `remaining_ms`); U open (M4) |
+| E62 | `pending` verdict without `FirewallPending` report | H | failed "invalid pending verdict" (unchanged) | M3 | H done `phase3::a_pending_verdict_without_the_countdown_report_is_invalid` |
+| E63 | security action to a protocol-2 agent | H | failed "agent too old", nothing dispatched | M1 | done in hub gating (`request.min_protocol()`); H done `phase3::an_old_agent_gets_no_security_actions_and_no_security_topic` |
+| E64 | `SetStream Security` to a protocol-2 agent (also on reconnect) | H | never sent | M1 | wired (`topic.min_protocol()`); H done (same test) |
+| E65 | helper missing / sudo refuses (no JSON, exit 1) / helper not root / timeout / garbage | A | Unavailable / Restricted / Restricted / Restricted / Restricted | M3 | A done `agent_runner::sudo_refusals_map_to_restricted_and_unavailable`, `agent_runner::direct_mode_runs_the_real_helper`, `security::probe_states_map_privilege_and_failures` |
 | E66 | test config honoured unprivileged; refused as root (simulate euid via injectable check) ; root path `/`, relative, `..`, symlink, other owner; tool not executable | S | invalid with reason | M2 | S done `wire::test_config_paths_are_validated`, `units::test_overrides_are_refused_when_running_as_root` |
 | E67 | helper request > 64 KiB, unknown field, `v: 2`, unknown op | P,S | invalid | M1/M2 | P done; S done `wire::hostile_requests_are_invalid` |
 | E68 | sudoers file drift (path, `""`, no wildcard) | S | test fails on drift | M2 | S done `sudoers::sudoers_allows_exactly_the_helper_with_no_arguments` |

@@ -51,7 +51,11 @@ pub struct HubOptions {
     pub vitals_persist_every_ms: i64,
     pub fleet_push_every: Duration,
     pub vitals_retention_ms: i64,
+    /// Firewall apply / confirm / rollback (snapshot + apply + verify, or
+    /// a rollback with its retries).
     pub action_timeout_firewall: Duration,
+    /// The hub's own addresses (its bound address, `--public-ip`): passed
+    /// with every security action and never banned or denied.
     pub hub_ips: Vec<std::net::IpAddr>,
 }
 
@@ -176,6 +180,25 @@ pub(crate) fn unauthorized() -> Response {
 pub(crate) fn auth_unavailable(what: &str, e: &crate::db::DbError) -> Response {
     tracing::error!("{what} authentication failed on a database error: {e}");
     (StatusCode::SERVICE_UNAVAILABLE, "token store unavailable").into_response()
+}
+
+/// Extractor: the TCP peer of the request (the operator's address as the
+/// hub sees it). `X-Forwarded-For` is ignored on purpose: there are no
+/// trusted proxies in the MVP. `None` when the server runs without
+/// connect info.
+pub struct PeerAddr(pub Option<std::net::IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(PeerAddr(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| crabeye_proto::security::canonical_ip(c.0.ip())),
+        ))
+    }
 }
 
 /// Extractor: a valid, non-revoked UI token. Yields the actor string.

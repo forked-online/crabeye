@@ -37,6 +37,10 @@ enum Cmd {
         /// Directory with the built React UI (`apps/ui/dist`).
         #[arg(long)]
         ui_dist: Option<PathBuf>,
+        /// An address agents dial to reach this hub (e.g. its Tailscale IP
+        /// when binding 0.0.0.0); never banned or denied (repeatable).
+        #[arg(long = "public-ip")]
+        public_ip: Vec<std::net::IpAddr>,
     },
     /// Per-node agent enrollment tokens.
     Token {
@@ -144,6 +148,7 @@ async fn main() -> Result<()> {
             db,
             bind,
             ui_dist,
+            public_ip,
         } => {
             let file: ServeFile = match config {
                 Some(p) => toml::from_str(
@@ -176,6 +181,7 @@ async fn main() -> Result<()> {
             tracing::info!("crabeye-hub listening on http://{bind}");
             let opts = HubOptions {
                 ui_dist,
+                hub_ips: public_ip,
                 ..HubOptions::default()
             };
             crabeye_hub::serve(listener, db, opts, shutdown_signal()).await?;

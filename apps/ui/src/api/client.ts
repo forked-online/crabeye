@@ -1,9 +1,11 @@
 import type { ActionSubmission } from "../types/generated/ActionSubmission";
 import type { AuditEntry } from "../types/generated/AuditEntry";
 import type { NodeSummary } from "../types/generated/NodeSummary";
+import type { StreamTopic } from "../types/generated/StreamTopic";
 import type { UiClientMessage } from "../types/generated/UiClientMessage";
 import type { UiServerMessage } from "../types/generated/UiServerMessage";
 import type { WsTicket } from "../types/generated/WsTicket";
+import { topicKey } from "../lib/streams";
 
 export interface LiveHandlers {
   onMessage(msg: UiServerMessage): void;
@@ -12,8 +14,17 @@ export interface LiveHandlers {
 }
 
 export interface LiveConnection {
+  /** Phase 1 process stream of one node. */
   subscribe(nodeId: string): void;
   unsubscribe(nodeId: string): void;
+  /**
+   * Phase 2 on-demand topics, refcounted per (node, topic): the hub hears
+   * Subscribe on the first holder and Unsubscribe when the last one leaves.
+   * Held topics are re-sent after every reconnect (the hub forgets a closed
+   * socket's topics; it allows 64 per socket).
+   */
+  subscribeTopic(nodeId: string, topic: StreamTopic): void;
+  unsubscribeTopic(nodeId: string, topic: StreamTopic): void;
   close(): void;
 }
 
@@ -115,6 +126,8 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
       ),
     connect(handlers) {
       const wanted = new Set<string>();
+      const topics = new Map<string, { nodeId: string; topic: StreamTopic; count: number }>();
+      const keyOf = (nodeId: string, topic: StreamTopic) => `${nodeId}\u0000${topicKey(topic)}`;
       let ws: WebSocket | null = null;
       let closed = false;
       let retry: ReturnType<typeof setTimeout> | null = null;
@@ -145,6 +158,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
         ws = sock;
         sock.onopen = () => {
           for (const id of wanted) send({ type: "SubscribeNode", data: { node_id: id } });
+          for (const t of topics.values()) send({ type: "Subscribe", data: { node_id: t.nodeId, topic: t.topic } });
           handlers.onOpen?.();
         };
         sock.onmessage = (ev) => {
@@ -169,6 +183,25 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
         unsubscribe(id) {
           wanted.delete(id);
           send({ type: "UnsubscribeNode", data: { node_id: id } });
+        },
+        subscribeTopic(nodeId, topic) {
+          const key = keyOf(nodeId, topic);
+          const held = topics.get(key);
+          if (held) {
+            held.count += 1;
+            return;
+          }
+          topics.set(key, { nodeId, topic, count: 1 });
+          send({ type: "Subscribe", data: { node_id: nodeId, topic } });
+        },
+        unsubscribeTopic(nodeId, topic) {
+          const key = keyOf(nodeId, topic);
+          const held = topics.get(key);
+          if (!held) return;
+          held.count -= 1;
+          if (held.count > 0) return;
+          topics.delete(key);
+          send({ type: "Unsubscribe", data: { node_id: nodeId, topic: held.topic } });
         },
         close() {
           closed = true;

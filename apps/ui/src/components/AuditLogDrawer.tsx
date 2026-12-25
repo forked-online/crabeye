@@ -2,17 +2,23 @@ import { useEffect, useRef } from "react";
 import type { ActionStatus } from "../types/generated/ActionStatus";
 import type { AuditEntry } from "../types/generated/AuditEntry";
 import { clockTime, describeTarget } from "../lib/format";
+import { StackReport } from "./StackReport";
 
-export function statusClass(s: ActionStatus): string {
+/**
+ * Badge class per audit state. `rolled_back` arrives with Phase 3 (firewall
+ * changes with an automatic rollback); its style exists already, and a state
+ * this build does not know gets a neutral badge instead of no style.
+ */
+export function statusClass(s: ActionStatus | "rolled_back"): string {
   switch (s) {
-    case "succeeded":
-      return "t-Sandboxed";
-    case "denied":
-      return "t-PublicRoot";
-    case "failed":
-      return "t-ElevatedCaps";
     case "pending":
-      return "t-Root";
+    case "succeeded":
+    case "denied":
+    case "failed":
+    case "rolled_back":
+      return `st-${s}`;
+    default:
+      return "st-unknown";
   }
 }
 
@@ -70,6 +76,7 @@ export function AuditLogDrawer({ open, blocked = false, entries, nodeNames, onCl
             </div>
             <div className="audit-reason">Reason: {a.reason}</div>
             <div className="audit-msg">{a.result_message ?? "awaiting agent verdict…"}</div>
+            {a.report?.kind === "StackRestart" && <StackReport report={a.report} />}
             <div className="audit-actor">{a.actor}</div>
           </div>
         ))}

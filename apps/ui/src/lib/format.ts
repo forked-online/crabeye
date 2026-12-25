@@ -2,6 +2,7 @@ import type { ActionRequest } from "../types/generated/ActionRequest";
 import type { CgroupOwner } from "../types/generated/CgroupOwner";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { RiskTier } from "../types/generated/RiskTier";
+import type { UnitScope } from "../types/generated/UnitScope";
 
 /** Mirrors `crabeye_proto::HIGH_PRIVILEGE_CAPS` (highlighted chips). */
 export const HIGH_PRIVILEGE_CAPS = new Set([
@@ -92,4 +93,9 @@ export function describeTarget(t: ActionRequest): string {
     case "DockerStackRestart":
       return `stack=${t.project}`;
   }
+}
+
+/** "system" or "user uid 1000". */
+export function scopeLabel(scope: UnitScope): string {
+  return scope.kind === "System" ? "system" : `user uid ${scope.uid}`;
 }

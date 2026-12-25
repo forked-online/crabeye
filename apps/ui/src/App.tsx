@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createHubApi, type HubApi, type LiveConnection } from "./api/client";
-import { ActionConfirmModal } from "./components/ActionConfirmModal";
+import { ActionConfirmModal, type ConfirmTarget } from "./components/ActionConfirmModal";
 import { AuditLogDrawer } from "./components/AuditLogDrawer";
 import { ConnectScreen } from "./components/ConnectScreen";
 import { FleetOverview } from "./components/FleetOverview";
@@ -8,7 +8,8 @@ import { ProcessPermissionsTable } from "./components/ProcessPermissionsTable";
 import type { AuditEntry } from "./types/generated/AuditEntry";
 import type { NodeSummary } from "./types/generated/NodeSummary";
 import type { ProcessInfo } from "./types/generated/ProcessInfo";
-import type { Signal } from "./types/generated/Signal";
+import type { ActionRequest } from "./types/generated/ActionRequest";
+import { describeTarget } from "./lib/format";
 import type { SocketVisibility } from "./types/generated/SocketVisibility";
 
 const TOKEN_KEY = "crabeye.uiToken";
@@ -62,6 +63,19 @@ export function App({ api: injected }: { api?: HubApi }) {
   );
 }
 
+function targetKey(t: ConfirmTarget): string {
+  switch (t.kind) {
+    case "process":
+      return `p-${t.process.pid}-${t.process.start_time_ticks}`;
+    case "unit":
+      return `u-${t.unit.scope.kind === "User" ? t.unit.scope.uid : "sys"}-${t.unit.name}-${t.action}`;
+    case "container":
+      return `c-${t.container.id}-${t.action}`;
+    case "stack":
+      return `s-${t.stack.project}`;
+  }
+}
+
 interface Snapshot {
   nodeId: string;
   visibility: SocketVisibility;
@@ -77,7 +91,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [everConnected, setEverConnected] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
-  const [target, setTarget] = useState<ProcessInfo | null>(null);
+  const [target, setTarget] = useState<ConfirmTarget | null>(null);
   // The node the modal was opened for, kept so the modal never depends on the live fleet list.
   const [targetNode, setTargetNode] = useState<{ id: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -202,20 +216,20 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const modalNodeLive = targetNode ? nodes.find((n) => n.id === targetNode.id) : undefined;
   const modalUnavailable = stale ? "Hub unreachable" : !modalNodeLive ? "Node removed from the fleet" : modalNodeLive.online ? null : "Node offline";
 
-  async function dispatch(choice: { signal: Signal; reason: string }) {
+  async function dispatch(choice: { request: ActionRequest; reason: string }) {
     if (!target || !targetNode) return;
     setBusy(true);
     setDispatchError(null);
     try {
-      const entry = await api.submitAction(targetNode.id, {
-        request: { kind: "SignalProcess", pid: target.pid, start_time_ticks: target.start_time_ticks, signal: choice.signal },
-        reason: choice.reason,
-      });
+      const entry = await api.submitAction(targetNode.id, { request: choice.request, reason: choice.reason });
       setOutcome(entry);
-      if (entry.status === "succeeded") {
-        const gone = target;
+      const req = choice.request;
+      if (entry.status === "succeeded" && req.kind === "SignalProcess" && target.kind === "process") {
+        const gone = target.process;
         setSnapshot((s) => (s ? { ...s, processes: s.processes.filter((p) => !(p.pid === gone.pid && p.start_time_ticks === gone.start_time_ticks)) } : s));
-        setToast(`Audit logged + ${choice.signal} delivered to ${target.name} (#${target.pid})`);
+        setToast(`Audit logged + ${req.signal} delivered to ${gone.name} (#${gone.pid})`);
+      } else if (entry.status === "succeeded") {
+        setToast(`Audit logged + ${entry.action_type} succeeded on ${describeTarget(req)}`);
       } else {
         setToast(`Audit logged: ${entry.status.toUpperCase()} — ${entry.result_message ?? ""}`);
       }
@@ -225,9 +239,10 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         const msg = e instanceof Error ? e.message : String(e);
         // The hub writes audit_log(pending) and dispatches before it answers, so a
         // missing reply does not mean nothing was sent: never claim that.
+        const what = choice.request.kind === "SignalProcess" ? "The signal" : "The action";
         setDispatchError(
           (e as { status?: number }).status === undefined
-            ? `No reply from the hub (${msg}). The signal may or may not have been sent; check the audit log before retrying.`
+            ? `No reply from the hub (${msg}). ${what} may or may not have been sent; check the audit log before retrying.`
             : `The hub answered with an error (${msg}). Check the audit log before retrying.`,
         );
         refreshAudit();
@@ -305,7 +320,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                       setTargetNode({ id: node.id, name: node.name });
                       setOutcome(null);
                       setDispatchError(null);
-                      setTarget(p);
+                      setTarget({ kind: "process", process: p });
                     }}
                   />
                 </>
@@ -321,9 +336,9 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
 
       {target && targetNode && (
         <ActionConfirmModal
-          key={`${target.pid}-${target.start_time_ticks}`}
+          key={targetKey(target)}
           nodeName={targetNode.name}
-          process={target}
+          target={target}
           busy={busy}
           outcome={outcome}
           error={dispatchError}

@@ -182,3 +182,16 @@ describe("ServicesTab", () => {
     expect(screen.getByRole("button", { name: "Failed" })).toBeVisible();
   });
 });
+
+describe("ServicesTab layout (round 3, R3-M5)", () => {
+  it("lays the table out in fixed columns with the four actions in a two-by-two grid", () => {
+    const { push } = setup();
+    push({ type: "SystemdUnits", data: { node_id: "n-1", snapshot: unitsSnapshot() } });
+    const table = screen.getAllByRole("table")[0]!;
+    expect(table).toHaveClass("tbl-fixed");
+    expect(table.querySelector("colgroup col.col-actions")).not.toBeNull();
+    expect(table.closest(".tbl-wrap")).toHaveClass("no-anchor");
+    const actions = within(table).getAllByRole("button", { name: /^Reload / })[0]!.parentElement!;
+    expect(actions).toHaveClass("row-actions-grid");
+  });
+});

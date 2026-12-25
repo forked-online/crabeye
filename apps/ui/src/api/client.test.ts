@@ -89,6 +89,7 @@ describe("createHubApi", () => {
 
 describe("live connection (ws-ticket)", () => {
   class FakeWebSocket {
+    static CONNECTING = 0;
     static OPEN = 1;
     static instances: FakeWebSocket[] = [];
     readyState = 0;
@@ -168,6 +169,31 @@ describe("live connection (ws-ticket)", () => {
     await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
     conn.close();
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("gives up on a socket stuck connecting after 20 s and opens a new one", async () => {
+    // G2A-L5 (round 3): the watchdog only watched OPEN sockets, so a socket
+    // that never finished connecting (a hung proxy) waited forever.
+    vi.useFakeTimers();
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ ticket: `ce_wst_${++n}`, expires_in_ms: 30000 }), { status: 200 })));
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    const onClose = vi.fn();
+    const conn = api.connect({ onMessage: () => {}, onClose });
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(1));
+    const ws = FakeWebSocket.instances[0]!;
+    expect(ws.readyState).toBe(0);
+    await vi.advanceTimersByTimeAsync(HUB_RECONNECT_AFTER_MS - 2000);
+    expect(onClose).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(ws.readyState).toBe(3);
+    expect(ws.onopen).toBeNull();
+    await vi.advanceTimersByTimeAsync(2100);
+    await vi.waitFor(() => expect(FakeWebSocket.instances).toHaveLength(2));
+    expect(FakeWebSocket.instances[1]!.url).toBe("ws://hub.test/ws/ui?ticket=ce_wst_2");
+    conn.close();
   });
 
   it("gets a fresh ticket for every reconnect", async () => {

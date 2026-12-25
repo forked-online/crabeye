@@ -407,6 +407,24 @@ describe("PID deep-link", () => {
     }
   });
 
+  it("brings the 'Looking for PID' notice into view when no process list has arrived yet (R3-M4)", async () => {
+    const spy = vi.fn();
+    const orig = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = spy;
+    try {
+      const { api } = await boot();
+      fireEvent.click(tab("Services"));
+      api.push({ type: "SystemdUnits", data: { node_id: "n-1", snapshot: unitsSnapshot() } });
+      spy.mockClear();
+      fireEvent.click(within(screen.getByTestId("unit-row-system-nginx.service")).getByRole("button", { name: "Show PID 2310 in Processes" }));
+      const notice = await screen.findByTestId("pid-notice");
+      expect(notice).toHaveTextContent("Looking for PID 2310");
+      await waitFor(() => expect(spy.mock.contexts).toContain(notice));
+    } finally {
+      Element.prototype.scrollIntoView = orig;
+    }
+  });
+
   it("on phones, brings the tab content into view after a tab or node change", async () => {
     const mm = vi.fn((q: string) => ({ matches: q.includes("960px"), media: q, addEventListener() {}, removeEventListener() {} }));
     vi.stubGlobal("matchMedia", mm);

@@ -166,3 +166,35 @@ describe("DockerTab", () => {
     expect(screen.getByRole("searchbox", { name: "Search containers" })).toBeVisible();
   });
 });
+
+describe("DockerTab layout (round 3, R3-M5)", () => {
+  it("lays the table out in fixed columns so live status text never pushes Stop/Stats past the card", () => {
+    const { push } = setup();
+    const long = CONTAINERS.map((c) => (c.name === "blog-web-1" ? { ...c, status: "Up About a minute (healthy)", restart_count: 3 } : c));
+    push({ type: "DockerSnapshot", data: { node_id: "n-1", snapshot: dockerSnapshot({ containers: long }) } });
+    const table = within(screen.getByTestId("stack-blog")).getByRole("table");
+    expect(table).toHaveClass("tbl-fixed");
+    expect(table.querySelector("colgroup col.col-actions")).not.toBeNull();
+    expect(table.closest(".tbl-wrap")).toHaveClass("no-anchor");
+    // Status and meta lines ellipsize, with the full text as a tooltip.
+    const status = within(crow("blog-web-1")).getByText("Up About a minute (healthy)");
+    expect(status).toHaveClass("ellip");
+    expect(status).toHaveAttribute("title", "Up About a minute (healthy)");
+    const meta = within(crow("blog-web-1")).getByText(/3 restarts/);
+    expect(meta).toHaveClass("ellip");
+    expect(meta.getAttribute("title")).toMatch(/3 restarts/);
+    // Stats and Hide stats take the same width.
+    const stats = within(crow("blog-web-1")).getByRole("button", { name: "Stats for blog-web-1" });
+    expect(stats).toHaveClass("btn-stats");
+    fireEvent.click(stats);
+    expect(within(crow("blog-web-1")).getByRole("button", { name: "Stats for blog-web-1" })).toHaveClass("btn-stats");
+  });
+
+  it("says '1 restart' for one restart (G3A-L2)", () => {
+    const { push } = setup();
+    const one = CONTAINERS.map((c) => (c.name === "blog-web-1" ? { ...c, restart_count: 1 } : c));
+    push({ type: "DockerSnapshot", data: { node_id: "n-1", snapshot: dockerSnapshot({ containers: one }) } });
+    expect(crow("blog-web-1")).toHaveTextContent("· 1 restart");
+    expect(crow("blog-web-1")).not.toHaveTextContent("1 restarts");
+  });
+});

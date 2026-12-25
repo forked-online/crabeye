@@ -44,4 +44,17 @@ describe("FleetOverview", () => {
     render(<FleetOverview nodes={[]} selectedId={null} onSelect={() => {}} />);
     expect(screen.getByText(/No nodes enrolled yet/)).toBeInTheDocument();
   });
+
+  it("says '1 node' (singular) for a one-node fleet", () => {
+    render(<FleetOverview nodes={[NODES[0]!]} selectedId="n-1" onSelect={() => {}} />);
+    expect(screen.getByText("1 node")).toBeInTheDocument();
+  });
+
+  it("marks node state as last known while the hub connection is down", () => {
+    render(<FleetOverview nodes={NODES} selectedId="n-1" onSelect={() => {}} stale />);
+    const demo = screen.getByTestId("node-card-n-1");
+    expect(within(demo).queryByText("ONLINE")).toBeNull();
+    expect(within(demo).getByText("UNKNOWN")).toBeInTheDocument();
+    expect(demo).toHaveAttribute("title", expect.stringMatching(/last known: online/i));
+  });
 });

@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { audit } from "../test/fixtures";
 import { AuditLogDrawer } from "./AuditLogDrawer";
@@ -38,5 +38,17 @@ describe("AuditLogDrawer", () => {
   it("shows an empty state", () => {
     render(<AuditLogDrawer open entries={[]} nodeNames={{}} onClose={() => {}} />);
     expect(screen.getByText(/No audited actions yet/)).toBeInTheDocument();
+  });
+
+  it("closes on Escape only while open, and is inert (out of the tab order) when closed", () => {
+    const onClose = vi.fn();
+    const { rerender } = render(<AuditLogDrawer open={false} entries={ENTRIES} nodeNames={{}} onClose={onClose} />);
+    expect(screen.getByTestId("audit-drawer")).toHaveAttribute("inert");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).not.toHaveBeenCalled();
+    rerender(<AuditLogDrawer open entries={ENTRIES} nodeNames={{}} onClose={onClose} />);
+    expect(screen.getByTestId("audit-drawer")).not.toHaveAttribute("inert");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

@@ -108,6 +108,11 @@ describe("App", () => {
     api.drop();
     expect(screen.getByTestId("hub-conn")).toHaveTextContent("Hub Reconnecting…");
     expect(screen.getByTestId("hub-conn")).toHaveClass("warn");
+    // Nothing claims to be live while the hub is unreachable.
+    expect(screen.queryByText("1/2 Nodes Online")).toBeNull();
+    expect(screen.getByText("Hub offline: last known 1/2 online")).toBeInTheDocument();
+    expect(screen.queryByText(/On-demand stream active/)).toBeNull();
+    expect(screen.getByText(/Hub disconnected: showing the last snapshot/)).toBeInTheDocument();
   });
 
   it("says Connecting before the hub socket has ever opened", async () => {

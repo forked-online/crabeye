@@ -103,6 +103,8 @@ pub struct StorageModule {
     last_disks: StdMutex<Vec<DiskInfo>>,
     /// `RefreshSmart` (only a running topic listens).
     refresh: Arc<Notify>,
+    /// Running Storage topics (a refresh with none is dropped).
+    topics: Arc<std::sync::atomic::AtomicUsize>,
     /// Cache lifetime and the "Check now" floor (shortened by tests).
     pub smart_ttl_ms: u64,
     pub smart_refresh_min_ms: u64,
@@ -125,6 +127,7 @@ impl StorageModule {
             smart_running: Arc::new(AtomicBool::new(false)),
             last_disks: StdMutex::new(Vec::new()),
             refresh: Arc::new(Notify::new()),
+            topics: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             smart_ttl_ms: SMART_CACHE_TTL_MS,
             smart_refresh_min_ms: SMART_REFRESH_MIN_INTERVAL_MS,
         }
@@ -145,7 +148,33 @@ impl StorageModule {
     /// whose result is at least `smart_refresh_min_ms` old; with the topic
     /// off it does nothing (no SMART reads while nobody looks).
     pub fn refresh_smart(&self) {
-        self.refresh.notify_waiters();
+        if self.topics.load(Ordering::SeqCst) > 0 {
+            self.refresh.notify_one();
+        }
+    }
+
+    /// `(smart, detail)` as the helper last reported it.
+    fn smart_state_now(&self) -> (ModuleState, Option<String>) {
+        if self.helper.is_none() {
+            return (ModuleState::Unavailable, Some(smart::SMART_NO_HELPER.into()));
+        }
+        self.smart_probe
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or((ModuleState::Unavailable, Some(smart::SMART_NOT_PROBED.into())))
+    }
+
+    /// Each disk's SMART from the device rules, the cache or the helper state
+    /// (`None` = not checked yet).
+    fn fill_smart(&self, disks: &mut [DiskInfo], now: i64) {
+        let (state, detail) = self.smart_state_now();
+        let cache = self.smart_cache.lock().unwrap_or_else(|e| e.into_inner());
+        for d in disks.iter_mut() {
+            d.smart = smart::decide_without_helper(d, ModuleState::Available, None, now)
+                .or_else(|| cache.get(&d.name).cloned())
+                .or_else(|| smart::decide_without_helper(d, state, detail.as_deref(), now));
+        }
     }
 
     /// A SMART reader task is running.
@@ -157,8 +186,75 @@ impl StorageModule {
     /// `min_age_ms` old (or missing); `false` when nothing needed reading or
     /// a read is already running.
     pub fn schedule_smart(self: &Arc<Self>, min_age_ms: u64) -> bool {
-        let _ = (min_age_ms, &self.smart_running, &self.last_disks, &self.smart_cache);
-        todo!("P4-M3 schedule_smart")
+        let Some(helper) = self.helper.clone() else {
+            return false;
+        };
+        if self.smart_state_now().0 != ModuleState::Available {
+            return false;
+        }
+        let now = now_unix_ms();
+        let min_age = i64::try_from(min_age_ms).unwrap_or(i64::MAX);
+        let names: Vec<String> = {
+            let disks = self.last_disks.lock().unwrap_or_else(|e| e.into_inner());
+            let cache = self.smart_cache.lock().unwrap_or_else(|e| e.into_inner());
+            disks
+                .iter()
+                .filter(|d| smart::decide_without_helper(d, ModuleState::Available, None, now).is_none())
+                .filter(|d| {
+                    cache
+                        .get(&d.name)
+                        .is_none_or(|h| now.saturating_sub(h.checked_at_unix_ms) >= min_age)
+                })
+                .map(|d| d.name.clone())
+                .collect()
+        };
+        if names.is_empty() {
+            return false;
+        }
+        if self
+            .smart_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return false;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            struct Done(Arc<AtomicBool>);
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let done = Done(me.smart_running.clone());
+            for name in names {
+                let Ok(device) = crabeye_proto::SmartDevice::from_kernel_name(&name) else {
+                    continue;
+                };
+                let r = helper.call(crabeye_proto::sec_helper::HelperOp::SmartRead { device }).await;
+                let at = now_unix_ms();
+                let mut h = match r {
+                    Ok(crabeye_proto::sec_helper::HelperResult::Smart(h)) => h,
+                    Ok(other) => SmartDiskHealth::without_check(
+                        &name,
+                        crabeye_proto::SmartState::Unavailable,
+                        format!("unexpected helper answer {other:?}"),
+                        at,
+                    ),
+                    Err(e) => smart::call_error_health(&name, &e, at),
+                };
+                // Cached by the agent's own clock (the helper's may be fixed in tests).
+                h.device = name.clone();
+                h.checked_at_unix_ms = at;
+                me.smart_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(name, h);
+            }
+            drop(done);
+            me.changed.notify_one();
+        });
+        true
     }
 
     /// The real `/` with the real statvfs, or a validated simulated root
@@ -208,7 +304,11 @@ impl StorageModule {
             Ok(set) => set,
             Err(detail) => {
                 snap.detail = Some(detail);
-                snap.disks = c.disks;
+                let mut disks = c.disks;
+                self.fill_smart(&mut disks, now_unix_ms());
+                *self.last_disks.lock().unwrap_or_else(|e| e.into_inner()) = disks.clone();
+                (snap.smart_state, snap.smart_detail) = self.smart_state_now();
+                snap.disks = disks;
                 return snap;
             }
         };
@@ -224,6 +324,12 @@ impl StorageModule {
                 .collect();
             d.pools.sort();
         }
+        let now = now_unix_ms();
+        self.fill_smart(&mut disks, now);
+        *self.last_disks.lock().unwrap_or_else(|e| e.into_inner()) = disks.clone();
+        let (smart_state, smart_detail) = self.smart_state_now();
+        snap.smart_state = smart_state;
+        snap.smart_detail = smart_detail;
         snap.state = ModuleState::Available;
         if denied {
             snap.state = ModuleState::Restricted;
@@ -321,8 +427,7 @@ impl StorageModule {
 
     /// The `smart` capability from the helper probe.
     pub async fn smart_capability(&self) -> ModuleState {
-        // P4-M3 red: read from the helper probe in the green commit.
-        ModuleState::Unavailable
+        self.smart_state_now().0
     }
 
     /// Names of the whole disks that get an I/O row.
@@ -353,15 +458,33 @@ pub async fn run_topic(module: Arc<StorageModule>, send: impl Fn(AgentMessage) +
     io_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut tracker = DiskIoTracker::new();
     let changed = module.changed();
+    let refresh = module.refresh.clone();
+    struct Running(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    module.topics.fetch_add(1, Ordering::SeqCst);
+    let _running = Running(module.topics.clone());
     loop {
         tokio::select! {
             biased;
             _ = snap_tick.tick() => {
                 send(AgentMessage::StorageSnapshot(Box::new(module.snapshot().await)));
+                module.schedule_smart(module.smart_ttl_ms);
             }
             () = changed.notified() => {
                 send(AgentMessage::StorageSnapshot(Box::new(module.snapshot().await)));
+                module.schedule_smart(module.smart_ttl_ms);
                 snap_tick.reset();
+            }
+            () = refresh.notified() => {
+                // "Check now": disks at least the floor old are re-read (a
+                // snapshot follows when they are done); otherwise answer now.
+                if !module.schedule_smart(module.smart_refresh_min_ms) {
+                    send(AgentMessage::StorageSnapshot(Box::new(module.snapshot().await)));
+                }
             }
             _ = io_tick.tick() => {
                 let m = module.clone();

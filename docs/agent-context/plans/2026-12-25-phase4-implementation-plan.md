@@ -311,6 +311,13 @@ UnsupportedVirtual even if a hypervisor fakes a log.
 - `smart` capability from the helper probe (`HelperProbe.smart`), re-probed with the Phase 3 30 s
   probe; absent field (older helper) → Unavailable "helper too old for SMART".
 
+As built (P4-M3): a disk not checked yet has `smart: None` (the UI says "checking…"); results
+are stamped with the agent's own clock when cached; reads start only from a running Storage topic
+(Q3: the first snapshot schedules every uncached disk, later snapshots re-read results past the TTL)
+and `RefreshSmart` with no running topic is dropped; when nothing is old enough, "Check now" is
+answered with a snapshot at once. A kill at the deadline with nothing printed reads "smartctl printed
+no JSON (exit status -1)" (the contract's no-JSON rule comes first).
+
 ## 6. Docker df and DockerPrune (agent `docker/engine.rs` + `docker/reclaim.rs`, P4-M3)
 
 ### 6.1 df (read)
@@ -577,26 +584,26 @@ needs only the contract; the UI needs the hub frames; M5 needs all.
 | E31 | device hot-plugged / removed between samples | A | no row that interval | M2 | A done `storage::hotplugged_or_backwards_devices_skip_one_interval` |
 | E32 | diskstats with 14 / 18 / 20 fields; garbage line | A | parsed / skipped | M2 | A done `storage::diskstats_with_14_18_or_20_fields_and_garbage_lines` |
 | E33 | sectors are 512 B on a 4Kn disk | P,A | 512 used, `logical_block_size` display only | M1/M2 | P done `sector_size_is_fixed`; A done `storage::io_disks_come_from_sys_block_and_sectors_stay_512_bytes` |
-| E34 | SmartDevice hostile values (`;`, spaces, `..`, `/dev/mapper/x`, `xvda`, `-a`, NUL, non-ASCII, too long) | P,S | refused at decode | M1/M3 | P done `smart::device_paths_are_validated`, `sec_helper::smart_read_is_a_typed_request` |
-| E35 | SmartRead of a partition (`/dev/sda1`) or NVMe controller (`/dev/nvme0`) | S,A | refused "not a whole disk", smartctl never run | M3 | |
-| E36 | exact smartctl argv and cleared env | P,S | `--json=c -n standby -a <dev>` | M1/M3 | P done `the_argv_is_exactly_the_contract` |
-| E37 | smartctl missing | S,A,D | Unavailable "install smartmontools" (real host) | M3/M5 | |
-| E38 | helper not root / no sudo rights | S,A,D | SMART Restricted, rows Unavailable with the hint | M3/M5 | |
-| E39 | helper older than Phase 4 (probe lacks `smart`, `SmartRead` invalid) | P,A | SMART Unavailable "helper too old" | M1/M3 | P done `an_older_probe_without_smart_reads_unavailable` |
+| E34 | SmartDevice hostile values (`;`, spaces, `..`, `/dev/mapper/x`, `xvda`, `-a`, NUL, non-ASCII, too long) | P,S | refused at decode | M1/M3 | P done `smart::device_paths_are_validated`, `sec_helper::smart_read_is_a_typed_request`; S done `sec-helper smart::hostile_device_values_never_decode` |
+| E35 | SmartRead of a partition (`/dev/sda1`) or NVMe controller (`/dev/nvme0`) | S,A | refused "not a whole disk", smartctl never run | M3 | S done `sec-helper smart::partitions_and_nvme_controllers_are_refused_before_smartctl_runs`; A: only `/sys/block` disks are listed, so a partition never reaches the helper (`storage::lvm_on_luks_on_a_partition_and_md_raid1` disk list) |
+| E36 | exact smartctl argv and cleared env | P,S | `--json=c -n standby -a <dev>` | M1/M3 | P done `the_argv_is_exactly_the_contract`; S done `sec-helper smart::smart_read_runs_the_exact_argv_with_a_cleared_environment` |
+| E37 | smartctl missing | S,A,D | Unavailable "install smartmontools" (real host) | M3/M5 | S done `sec-helper smart::a_missing_smartctl_is_unavailable_with_the_package_hint`; A done `agent smart::helper_states_without_a_read` |
+| E38 | helper not root / no sudo rights | S,A,D | SMART Restricted, rows Unavailable with the hint | M3/M5 | S done `sec-helper smart::not_root_without_a_test_config_is_restricted`, `the_probe_reports_smart_available_only_when_privileged_with_smartctl`; A done `agent smart::helper_states_without_a_read` |
+| E39 | helper older than Phase 4 (probe lacks `smart`, `SmartRead` invalid) | P,A | SMART Unavailable "helper too old" | M1/M3 | P done `an_older_probe_without_smart_reads_unavailable`; A done `agent smart::an_older_helper_reads_unavailable_too_old` |
 | E40 | NVMe healthy / wear 92% + media errors / critical warning + spare | P,D | Healthy / Warning / Failing with reasons | M1/M5 | P done `smartctl_classification_table` |
 | E41 | SATA healthy / reallocated + pending + FAILED / threshold in the past + hot | P,D | Healthy / Failing / Warning | M1/M5 | P done (same) |
-| E42 | drive asleep (`-n standby`, exit 2, STANDBY message) | P,A,D | Standby, not woken, retried after the TTL | M1/M3/M5 | P done (same) |
+| E42 | drive asleep (`-n standby`, exit 2, STANDBY message) | P,A,D | Standby, not woken, retried after the TTL | M1/M3/M5 | P done (same); A done `agent smart::results_are_cached_for_the_ttl_standby_included`; S `failing_and_sleeping_drives_are_classified_in_the_helper` |
 | E43 | open failed (exit 2 without standby) | P | Unavailable with smartctl's message | M1 | P done (same) |
-| E44 | QEMU SATA disk / QEMU NVMe faking a log / vd* / xvd* | P,A,D | UnsupportedVirtual (vd/xvd without running smartctl) | M1/M3/M5 | P done (QEMU rows) |
+| E44 | QEMU SATA disk / QEMU NVMe faking a log / vd* / xvd* | P,A,D | UnsupportedVirtual (vd/xvd without running smartctl) | M1/M3/M5 | P done (QEMU rows); A done `agent smart::virtual_and_unsupported_disks_are_decided_without_the_helper` |
 | E45 | USB bridge without SMART / SMART disabled / no health data | P | Unavailable with the reason | M1 | P done (same) |
 | E46 | SAS grown defects | P | Warning | M1 | P done (same) |
 | E47 | exit bit 0 (command line), bit 2 only (note), bits 3/4 alone, bits 5/6/7 alone, killed (-9) | P | Unavailable / unchanged / Failing / Warning / Unavailable | M1 | P done `exit_bit_two_only_adds_a_note`, `exit_bits_alone_can_fail_or_warn_a_passing_drive` |
 | E48 | non-JSON / non-object output | P | Unavailable "no JSON" | M1 | P done (table) |
-| E49 | smartctl hangs | S | killed at 15 s → Unavailable | M3 | |
-| E50 | smartctl output > 1 MiB | S | cut → classified as no JSON → Unavailable | M3 | |
-| E51 | SMART cache: second snapshot within 10 min runs no smartctl | A,D | cached result, `calls.log` unchanged | M3/M5 | |
-| E52 | RefreshSmart twice within 60 s | A,H,D | second does not run smartctl; hub forwards at most 1/10 s | M3/M4/M5 | |
-| E53 | SmartRead while a firewall apply holds the state lock | S | not blocked (no lock) | M3 | |
+| E49 | smartctl hangs | S | killed at 15 s → Unavailable | M3 | S done `sec-helper smart::a_hanging_smartctl_is_killed_at_the_deadline` (deadline as a parameter; production 15 s) |
+| E50 | smartctl output > 1 MiB | S | cut → classified as no JSON → Unavailable | M3 | S done `sec-helper smart::output_past_the_cap_is_cut_and_reads_as_no_json` |
+| E51 | SMART cache: second snapshot within 10 min runs no smartctl | A,D | cached result, `calls.log` unchanged | M3/M5 | A done `agent smart::results_are_cached_for_the_ttl_standby_included` |
+| E52 | RefreshSmart twice within 60 s | A,H,D | second does not run smartctl; hub forwards at most 1/10 s | M3/M4/M5 | A done `agent smart::check_now_respects_the_60_second_floor`, `the_topic_reads_smart_and_sends_the_results` |
+| E53 | SmartRead while a firewall apply holds the state lock | S | not blocked (no lock) | M3 | S done `sec-helper smart::a_smart_read_never_waits_for_the_state_lock` |
 | E54 | df maps images/containers/volumes/build cache incl. dangling and shared cache | A,D | categories as section 6.1 | M3/M5 | |
 | E55 | df when Docker is Unavailable / Restricted / not configured | A | `docker` Some(state) / None | M3 | |
 | E56 | prune targets: empty, duplicate, `volumes`, `unused_images`, not a list | P,H | 422 / decode refused, no audit row | M1/M4 | P done `hostile_prune_requests_do_not_decode`, `targets_have_stable_wire_names_and_no_volume_target` |

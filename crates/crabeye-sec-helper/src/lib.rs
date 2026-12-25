@@ -91,6 +91,7 @@ pub fn probe(ctx: &Ctx) -> HelperProbe {
     }
     let (fail2ban, fail2ban_detail) = fail2ban::probe(ctx);
     let (firewall, firewall_detail, backend) = firewall::probe(ctx);
+    let (smart, smart_detail) = smart::probe(ctx);
     HelperProbe {
         helper_version: env!("CARGO_PKG_VERSION").to_string(),
         privileged: ctx.privileged,
@@ -100,9 +101,8 @@ pub fn probe(ctx: &Ctx) -> HelperProbe {
         firewall,
         firewall_detail,
         backend,
-        // Phase 4: the smartctl probe arrives in P4-M3.
-        smart: ModuleState::Unavailable,
-        smart_detail: Some("SMART is not implemented in this helper build yet".into()),
+        smart,
+        smart_detail,
     }
 }
 

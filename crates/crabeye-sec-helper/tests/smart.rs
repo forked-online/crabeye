@@ -168,7 +168,8 @@ fn a_hanging_smartctl_is_killed_at_the_deadline() {
     assert_eq!(code, -1);
     let h = crabeye_proto::smart_health_from_smartctl(&dev, &out, code, 1);
     assert_eq!(h.state, crabeye_proto::SmartState::Unavailable);
-    assert!(h.detail.as_deref().is_some_and(|d| d.contains("killed")));
+    // Nothing was printed before the kill: the contract words it as no JSON at exit -1.
+    assert!(h.detail.as_deref().is_some_and(|d| d.contains("killed") || d.contains("exit status -1")), "{:?}", h.detail);
 }
 
 #[test]

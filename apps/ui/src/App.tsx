@@ -193,10 +193,12 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const deepLinkNonce = useRef(0);
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
 
-  const selectTab = useCallback((id: TabId) => {
+  // `reveal: false` when the caller scrolls to something itself (a PID
+  // deep-link scrolls to its row); two smooth scrolls race and the last wins.
+  const selectTab = useCallback((id: TabId, opts?: { reveal?: boolean }) => {
     setTab(id);
     writeHash(id, selectedRef.current);
-    revealTabs();
+    if (opts?.reveal !== false) revealTabs();
   }, []);
   // The selected node lives in the hash too (a reload keeps it).
   const hashNode = useRef<string | null>(nodeFromHash());
@@ -462,7 +464,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     deepLinkNonce.current += 1;
     setDeepLink({ nodeId: selectedId, pid, nonce: deepLinkNonce.current });
     setLogs(null);
-    selectTab("processes");
+    selectTab("processes", { reveal: false });
   }
 
   function onTabKey(e: React.KeyboardEvent, i: number) {

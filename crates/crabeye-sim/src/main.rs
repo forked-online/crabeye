@@ -9,7 +9,10 @@ use crabeye_sim::helpers::{run_idle, IDLE_PARENT_ENV};
 use crabeye_sim::runtime::{run, SimOptions};
 
 #[derive(Parser)]
-#[command(name = "crabeye-sim", about = "Simulated VPS for the Crabeye showcase demo (demo tooling only)")]
+#[command(
+    name = "crabeye-sim",
+    about = "Simulated VPS for the Crabeye showcase demo (demo tooling only)"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -33,7 +36,10 @@ fn main() -> Result<()> {
     }
     let cli = Cli::parse();
     match cli.cmd {
-        Cmd::Serve { dir, journalctl_exe } => {
+        Cmd::Serve {
+            dir,
+            journalctl_exe,
+        } => {
             let exe = std::env::current_exe().context("locating crabeye-sim")?;
             let journalctl_exe = match journalctl_exe {
                 Some(p) => p,
@@ -55,7 +61,10 @@ fn main() -> Result<()> {
 
 async fn shutdown_signal() {
     use tokio::signal::unix::{signal, SignalKind};
-    let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
         std::future::pending::<()>().await;
         return;
     };

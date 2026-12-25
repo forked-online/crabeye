@@ -24,8 +24,11 @@ fn unit(scope: UnitScope, name: &str) -> UnitRef {
 fn accepts_exactly_the_agent_argv_for_every_scope() {
     let me = 1000;
     for follow in [false, true] {
-        let q = parse_journal_argv(&journal_args(&unit(UnitScope::System, "nginx.service"), me, follow), me)
-            .expect("system");
+        let q = parse_journal_argv(
+            &journal_args(&unit(UnitScope::System, "nginx.service"), me, follow),
+            me,
+        )
+        .expect("system");
         assert_eq!(q.scope, JournalScope::System);
         assert_eq!(q.unit.as_str(), "nginx.service");
         assert_eq!((q.lines, q.follow), (200, follow));
@@ -47,18 +50,81 @@ fn refuses_anything_else() {
         &[],
         &["-u", "nginx.service"],
         &["-u", "nginx.service", "-n", "200", "-o", "json"],
-        &["-u", "nginx.service", "-n", "200", "-o", "short", "--no-pager"],
+        &[
+            "-u",
+            "nginx.service",
+            "-n",
+            "200",
+            "-o",
+            "short",
+            "--no-pager",
+        ],
         &["-u", "nginx.service", "-n", "x", "-o", "json", "--no-pager"],
-        &["-u", "../etc/passwd", "-n", "200", "-o", "json", "--no-pager"],
+        &[
+            "-u",
+            "../etc/passwd",
+            "-n",
+            "200",
+            "-o",
+            "json",
+            "--no-pager",
+        ],
         &["-u", "a;b.service", "-n", "200", "-o", "json", "--no-pager"],
-        &["-u", "nginx.service", "-n", "200", "-o", "json", "--no-pager", "-f", "--since", "x"],
-        &["--user", "nginx.service", "-n", "200", "-o", "json", "--no-pager"],
-        &["_SYSTEMD_USER_UNIT=x.service", "-n", "200", "-o", "json", "--no-pager"],
-        &["_SYSTEMD_USER_UNIT=x.service", "_UID=abc", "-n", "200", "-o", "json", "--no-pager"],
-        &["-D", "/var/log/journal", "-u", "nginx.service", "-n", "200", "-o", "json", "--no-pager"],
+        &[
+            "-u",
+            "nginx.service",
+            "-n",
+            "200",
+            "-o",
+            "json",
+            "--no-pager",
+            "-f",
+            "--since",
+            "x",
+        ],
+        &[
+            "--user",
+            "nginx.service",
+            "-n",
+            "200",
+            "-o",
+            "json",
+            "--no-pager",
+        ],
+        &[
+            "_SYSTEMD_USER_UNIT=x.service",
+            "-n",
+            "200",
+            "-o",
+            "json",
+            "--no-pager",
+        ],
+        &[
+            "_SYSTEMD_USER_UNIT=x.service",
+            "_UID=abc",
+            "-n",
+            "200",
+            "-o",
+            "json",
+            "--no-pager",
+        ],
+        &[
+            "-D",
+            "/var/log/journal",
+            "-u",
+            "nginx.service",
+            "-n",
+            "200",
+            "-o",
+            "json",
+            "--no-pager",
+        ],
     ];
     for argv in bad {
-        assert!(parse_journal_argv(argv, 1000).is_err(), "{argv:?} must be refused");
+        assert!(
+            parse_journal_argv(argv, 1000).is_err(),
+            "{argv:?} must be refused"
+        );
     }
 }
 
@@ -74,7 +140,10 @@ fn entries_parse_back_with_the_agent_parser() {
         user_uid: None,
     });
     let parsed = parse_journal_line(&line);
-    assert_eq!(parsed.text, "Challenge failed for domain \"blog.example.com\"");
+    assert_eq!(
+        parsed.text,
+        "Challenge failed for domain \"blog.example.com\""
+    );
     assert_eq!(parsed.priority, Some(3));
     assert_eq!(parsed.ts_unix_ms, Some(1_766_656_800_123));
     let v: serde_json::Value = serde_json::from_str(&line).expect("json");
@@ -118,7 +187,8 @@ fn layout() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let bin = dir.path().join("sim/bin");
     std::fs::create_dir_all(&bin).expect("bin");
     let prog = bin.join("journalctl");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_crabeye-sim-journalctl"), &prog).expect("symlink");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_crabeye-sim-journalctl"), &prog)
+        .expect("symlink");
     let file = dir.path().join("sim/journal/system/nginx.service.jsonl");
     std::fs::create_dir_all(file.parent().expect("parent")).expect("journal dir");
     (dir, prog, file)
@@ -142,8 +212,16 @@ fn the_binary_prints_the_last_200_entries() {
     let text: String = (0..250).map(|i| entry(i) + "\n").collect();
     std::fs::write(&file, text).expect("write");
     let argv = journal_args(&unit(UnitScope::System, "nginx.service"), 0, false);
-    let out = Command::new(&prog).args(&argv).env_clear().output().expect("run");
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(&prog)
+        .args(&argv)
+        .env_clear()
+        .output()
+        .expect("run");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines: Vec<String> = String::from_utf8(out.stdout)
         .expect("utf8")
         .lines()
@@ -154,7 +232,11 @@ fn the_binary_prints_the_last_200_entries() {
     assert_eq!(lines.last().map(String::as_str), Some("line 249"));
 
     // Strict argv: anything else is an error with a message, nothing printed.
-    let out = Command::new(&prog).args(["--since", "today"]).env_clear().output().expect("run");
+    let out = Command::new(&prog)
+        .args(["--since", "today"])
+        .env_clear()
+        .output()
+        .expect("run");
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     assert!(!out.stderr.is_empty());
@@ -177,7 +259,10 @@ fn the_binary_follows_appended_entries() {
     assert_eq!(parse_journal_line(first.trim_end()).text, "line 0");
     let start = Instant::now();
     {
-        let mut f = std::fs::OpenOptions::new().append(true).open(&file).expect("open");
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .expect("open");
         // A partial line first: it must not be printed until it is complete.
         let e = entry(1);
         let (a, b) = e.split_at(10);

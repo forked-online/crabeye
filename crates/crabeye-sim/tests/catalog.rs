@@ -30,22 +30,48 @@ fn units_are_valid_unique_and_cover_every_showcase_case() {
             .find(|u| u.scope == SimScope::System && u.name == n)
             .unwrap_or_else(|| panic!("system unit {n} missing"))
     };
-    for n in ["nginx.service", "postgresql.service", "redis-server.service"] {
+    for n in [
+        "nginx.service",
+        "postgresql.service",
+        "redis-server.service",
+    ] {
         let u = system(n);
         assert_eq!(u.initial, Initial::Running, "{n}");
         assert!(!u.chatter.is_empty(), "{n} writes log lines");
     }
-    for n in ["sshd.service", "tailscaled.service", "crabeye-agent.service"] {
+    for n in [
+        "sshd.service",
+        "tailscaled.service",
+        "crabeye-agent.service",
+    ] {
         let u = system(n);
-        assert!(is_protected_unit(&UnitName::parse(u.name).expect("name")), "{n} protected");
+        assert!(
+            is_protected_unit(&UnitName::parse(u.name).expect("name")),
+            "{n} protected"
+        );
     }
-    assert!(system("crabeye-agent.service").main_pid_from_agent, "MainPID is the showcase agent");
-    assert!(all.iter().any(|u| u.initial == Initial::Failed), "a failed unit");
-    assert!(all.iter().any(|u| u.initial == Initial::Inactive), "an inactive unit");
+    assert!(
+        system("crabeye-agent.service").main_pid_from_agent,
+        "MainPID is the showcase agent"
+    );
+    assert!(
+        all.iter().any(|u| u.initial == Initial::Failed),
+        "a failed unit"
+    );
+    assert!(
+        all.iter().any(|u| u.initial == Initial::Inactive),
+        "an inactive unit"
+    );
     assert!(all.iter().any(|u| u.kind == UnitKind::Timer), "a timer");
     assert!(all.iter().any(|u| u.scope == SimScope::User), "a user unit");
-    let failing = all.iter().find(|u| u.initial == Initial::Failed).expect("failed");
-    assert!(failing.start_fails, "the failed unit fails again when started");
+    let failing = all
+        .iter()
+        .find(|u| u.initial == Initial::Failed)
+        .expect("failed");
+    assert!(
+        failing.start_fails,
+        "the failed unit fails again when started"
+    );
     // Helper process names stay inside the kernel's 15-byte comm.
     for u in &all {
         if let Some(p) = &u.process {
@@ -67,7 +93,10 @@ fn containers_cover_stacks_protection_and_exposures() {
         assert!(c.process.comm.len() <= 15, "{}", c.process.comm);
         let labels = c.labels_map();
         if let Some(p) = c.project {
-            assert_eq!(labels.get(COMPOSE_PROJECT_LABEL).map(String::as_str), Some(p));
+            assert_eq!(
+                labels.get(COMPOSE_PROJECT_LABEL).map(String::as_str),
+                Some(p)
+            );
             assert_eq!(
                 labels.get(COMPOSE_SERVICE_LABEL).map(String::as_str),
                 c.service,
@@ -75,29 +104,46 @@ fn containers_cover_stacks_protection_and_exposures() {
                 c.name
             );
         }
-        by_project.entry(c.project).or_default().push(c.service.unwrap_or(c.name));
+        by_project
+            .entry(c.project)
+            .or_default()
+            .push(c.service.unwrap_or(c.name));
     }
     let mut blog = by_project.get(&Some("blog")).cloned().unwrap_or_default();
     blog.sort_unstable();
     assert_eq!(blog, ["cache", "db", "web"]);
-    let monitoring = by_project.get(&Some("monitoring")).cloned().unwrap_or_default();
+    let monitoring = by_project
+        .get(&Some("monitoring"))
+        .cloned()
+        .unwrap_or_default();
     assert!(monitoring.contains(&"grafana") && monitoring.contains(&"prometheus"));
-    assert!(by_project.get(&None).is_some_and(|s| !s.is_empty()), "standalone containers");
+    assert!(
+        by_project.get(&None).is_some_and(|s| !s.is_empty()),
+        "standalone containers"
+    );
 
     let protected: Vec<_> = all
         .iter()
         .filter(|c| {
             container_protection_reason(
                 c.name,
-                c.labels_map().get(PROTECTED_CONTAINER_LABEL).map(String::as_str),
+                c.labels_map()
+                    .get(PROTECTED_CONTAINER_LABEL)
+                    .map(String::as_str),
             )
             .is_some()
         })
         .collect();
-    assert!(protected.iter().any(|c| c.name.starts_with("crabeye-")), "a crabeye-* container");
+    assert!(
+        protected.iter().any(|c| c.name.starts_with("crabeye-")),
+        "a crabeye-* container"
+    );
     assert!(
         protected.iter().any(|c| !c.name.starts_with("crabeye")
-            && c.labels_map().get(PROTECTED_CONTAINER_LABEL).map(String::as_str) == Some("true")),
+            && c.labels_map()
+                .get(PROTECTED_CONTAINER_LABEL)
+                .map(String::as_str)
+                == Some("true")),
         "a container protected by the crabeye.protected=true label"
     );
     assert!(
@@ -111,17 +157,28 @@ fn containers_cover_stacks_protection_and_exposures() {
         .filter(|p| p.public.is_some())
         .map(|p| classify_binding(p.ip))
         .collect();
-    for e in [Exposure::Public, Exposure::Loopback, Exposure::Tailscale, Exposure::PrivateLan] {
+    for e in [
+        Exposure::Public,
+        Exposure::Loopback,
+        Exposure::Tailscale,
+        Exposure::PrivateLan,
+    ] {
         assert!(exposures.contains(&e), "a port binding classified {e:?}");
     }
-    assert!(all.iter().any(|c| !c.initial_running), "a stopped container");
+    assert!(
+        all.iter().any(|c| !c.initial_running),
+        "a stopped container"
+    );
 }
 
 #[test]
 fn templates_render_counters_and_rotate_values() {
     let a = render("GET /p/{n} from {ip}", 1);
     let b = render("GET /p/{n} from {ip}", 2);
-    assert!(a.starts_with("GET /p/1 from ") && b.starts_with("GET /p/2 from "), "{a} / {b}");
+    assert!(
+        a.starts_with("GET /p/1 from ") && b.starts_with("GET /p/2 from "),
+        "{a} / {b}"
+    );
     assert_ne!(a, b);
     assert!(!a.contains('{') && !b.contains('}'));
     assert_eq!(render("plain", 7), "plain");

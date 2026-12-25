@@ -53,13 +53,82 @@ pub struct JobPlan {
     pub end: (&'static str, &'static str),
 }
 
+/// `(ActiveState, SubState)` of a unit of `kind` right after a start.
+fn started(kind: UnitKind, start_fails: bool) -> (JobResult, (&'static str, &'static str)) {
+    if start_fails {
+        return (JobResult::Failed, ("failed", "failed"));
+    }
+    match kind {
+        UnitKind::Service => (JobResult::Done, ("active", "running")),
+        // A oneshot without RemainAfterExit runs and goes back to inactive.
+        UnitKind::Oneshot => (JobResult::Done, ("inactive", "dead")),
+        UnitKind::Timer => (JobResult::Done, ("active", "waiting")),
+        UnitKind::Socket => (JobResult::Done, ("active", "listening")),
+    }
+}
+
+fn steady(kind: UnitKind, now: ActiveNow) -> (&'static str, &'static str) {
+    match now {
+        ActiveNow::Active => started(kind, false).1,
+        ActiveNow::Inactive => ("inactive", "dead"),
+        ActiveNow::Failed => ("failed", "failed"),
+    }
+}
+
+/// What a job does to a unit, as systemd would: start of an active unit is a
+/// no-op that completes, stop of an inactive one too, restart stops then
+/// starts (a new MainPID for services), reload needs an active service.
 pub fn plan_unit_job(
-    _kind: UnitKind,
-    _start_fails: bool,
-    _now: ActiveNow,
-    _verb: Verb,
+    kind: UnitKind,
+    start_fails: bool,
+    now: ActiveNow,
+    verb: Verb,
 ) -> Result<JobPlan, JobRefusal> {
-    Err(JobRefusal::NotApplicable)
+    let long_running = kind == UnitKind::Service && !start_fails;
+    let active = now == ActiveNow::Active;
+    let plan = |stop_process, start_process, result, end| JobPlan {
+        stop_process,
+        start_process,
+        result,
+        end,
+    };
+    Ok(match verb {
+        Verb::Start if active => plan(false, false, JobResult::Done, steady(kind, now)),
+        Verb::Start => {
+            let (result, end) = started(kind, start_fails);
+            plan(
+                false,
+                long_running && result == JobResult::Done,
+                result,
+                end,
+            )
+        }
+        Verb::Stop if active => plan(
+            kind == UnitKind::Service,
+            false,
+            JobResult::Done,
+            ("inactive", "dead"),
+        ),
+        Verb::Stop => plan(false, false, JobResult::Done, steady(kind, now)),
+        Verb::Restart => {
+            let (result, end) = started(kind, start_fails);
+            plan(
+                active && kind == UnitKind::Service,
+                long_running && result == JobResult::Done,
+                result,
+                end,
+            )
+        }
+        Verb::Reload => {
+            if !matches!(kind, UnitKind::Service | UnitKind::Oneshot) {
+                return Err(JobRefusal::NotApplicable);
+            }
+            if !active {
+                return Err(JobRefusal::UnitInactive);
+            }
+            plan(false, false, JobResult::Done, steady(kind, now))
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,12 +148,20 @@ pub struct ContainerPlan {
     pub running_after: bool,
 }
 
-pub fn plan_container(running: bool, _verb: ContainerVerb) -> ContainerPlan {
-    ContainerPlan {
-        status: 500,
-        stop_process: false,
-        start_process: false,
-        count_restart: false,
-        running_after: running,
+/// The Engine's answer to start/stop/restart: 304 when already there.
+pub fn plan_container(running: bool, verb: ContainerVerb) -> ContainerPlan {
+    let plan = |status, stop_process, start_process, count_restart, running_after| ContainerPlan {
+        status,
+        stop_process,
+        start_process,
+        count_restart,
+        running_after,
+    };
+    match verb {
+        ContainerVerb::Start if running => plan(304, false, false, false, true),
+        ContainerVerb::Start => plan(204, false, true, false, true),
+        ContainerVerb::Stop if running => plan(204, true, false, false, false),
+        ContainerVerb::Stop => plan(304, false, false, false, false),
+        ContainerVerb::Restart => plan(204, running, true, running, true),
     }
 }

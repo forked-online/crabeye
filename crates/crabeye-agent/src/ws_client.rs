@@ -20,7 +20,7 @@ use crabeye_proto::{
 };
 
 use crate::actions::{now_unix_ms, ActionRunner, NixSignalSender, SignalGuard};
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, HostInfoOverride};
 use crate::docker::{DockerActionHandler, DockerModule, DockerSettings};
 use crate::procfs::vitals::VitalsSampler;
 use crate::procfs::{ProcFs, ProcessCollector, SelfIdentity};
@@ -41,6 +41,8 @@ pub struct AgentRuntime {
     pub docker: Option<Arc<DockerModule>>,
     pub streams: Arc<StreamContext>,
     pub reprobe_every: Duration,
+    /// Shown instead of the probed host identity (config `[host_info_override]`).
+    pub host_info_override: Option<HostInfoOverride>,
 }
 
 impl AgentRuntime {
@@ -53,7 +55,12 @@ impl AgentRuntime {
     pub fn for_config(cfg: &AgentConfig) -> Self {
         let systemd = Arc::new(SystemdModule::new(SystemdSettings::from_config(cfg)));
         let docker = Arc::new(DockerModule::new(DockerSettings::from_config(cfg)));
-        Self::with_modules(Some(systemd), Some(docker))
+        let mut rt = Self::with_modules(Some(systemd.clone()), Some(docker.clone()));
+        let mut streams = StreamContext::new(Some(systemd), Some(docker));
+        streams.journalctl = cfg.journalctl_path.clone().into_os_string();
+        rt.streams = Arc::new(streams);
+        rt.host_info_override = cfg.host_info_override.clone();
+        rt
     }
 
     /// Real `/proc` and `kill(2)` with the given modules (tests pass fakes).
@@ -80,12 +87,17 @@ impl AgentRuntime {
             systemd,
             docker,
             reprobe_every: REPROBE_EVERY,
+            host_info_override: None,
         }
     }
 
     /// The host identity sent in `Hello` (probed, then the config override).
     pub fn host_info(&self) -> HostInfo {
-        self.fs.host_info()
+        let info = self.fs.host_info();
+        match &self.host_info_override {
+            Some(o) => o.apply(info),
+            None => info,
+        }
     }
 
     /// Probe every module now and build the capability set.
@@ -173,8 +185,8 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
     let (mut sink, mut stream) = ws.split();
 
     // Hello -> Welcome.
-    let fs = rt.fs.clone();
-    let host_info = tokio::task::spawn_blocking(move || fs.host_info())
+    let rt_info = rt.clone();
+    let host_info = tokio::task::spawn_blocking(move || rt_info.host_info())
         .await
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
     let capabilities = rt.probe_capabilities().await;

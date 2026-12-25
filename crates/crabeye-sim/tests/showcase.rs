@@ -14,7 +14,7 @@ use crabeye_agent::docker::{DockerModule, DockerSettings};
 use crabeye_agent::streams::{docker_log_stream, journal_log_stream, LogEvent, StreamContext};
 use crabeye_agent::systemd::{SystemdModule, SystemdSettings};
 use crabeye_proto::{
-    ActionStatus, ActionReport, ComposeProjectName, ContainerState, DockerContainerAction,
+    ActionReport, ActionStatus, ComposeProjectName, ContainerState, DockerContainerAction,
     ModuleState, SystemdUnitAction, SystemdUnitsSnapshot, UnitActiveState, UnitName, UnitRef,
     UnitScope,
 };
@@ -44,7 +44,11 @@ impl Drop for Sim {
 }
 
 fn have_dbus_daemon() -> bool {
-    match Command::new("dbus-daemon").arg("--version").stdout(Stdio::null()).status() {
+    match Command::new("dbus-daemon")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .status()
+    {
         Ok(s) => s.success(),
         Err(_) => {
             eprintln!("SKIP: dbus-daemon binary not found; the showcase needs it");
@@ -102,7 +106,9 @@ fn systemd(p: &SimPaths) -> Arc<SystemdModule> {
 }
 
 fn docker(p: &SimPaths) -> Arc<DockerModule> {
-    Arc::new(DockerModule::new(DockerSettings::from_config(&agent_config(p))))
+    Arc::new(DockerModule::new(DockerSettings::from_config(
+        &agent_config(p),
+    )))
 }
 
 fn comm(pid: u32) -> Option<String> {
@@ -114,7 +120,9 @@ fn comm(pid: u32) -> Option<String> {
 fn alive(pid: u32) -> bool {
     // A reaped or zombie-free exit: /proc/<pid> is gone, or it is a zombie.
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(s) => !s.rsplit_once(") ").is_some_and(|(_, rest)| rest.starts_with('Z')),
+        Ok(s) => !s
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('Z')),
         Err(_) => false,
     }
 }
@@ -127,7 +135,11 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
     }
 }
 
-fn find<'a>(snap: &'a SystemdUnitsSnapshot, scope: UnitScope, name: &str) -> &'a crabeye_proto::SystemdUnitInfo {
+fn find<'a>(
+    snap: &'a SystemdUnitsSnapshot,
+    scope: UnitScope,
+    name: &str,
+) -> &'a crabeye_proto::SystemdUnitInfo {
     snap.units
         .iter()
         .find(|u| u.scope == scope && u.name.as_str() == name)
@@ -150,23 +162,42 @@ async fn the_agent_sees_a_full_vps_with_real_main_pids() {
     let Some(sim) = start_sim() else { return };
     let p = &sim.paths;
     let sd = systemd(p);
-    assert_eq!(sd.capabilities().await, (ModuleState::Available, ModuleState::Available));
+    assert_eq!(
+        sd.capabilities().await,
+        (ModuleState::Available, ModuleState::Available)
+    );
     let snap = sd.snapshot().await;
     assert!(snap.units.len() >= 12, "{} units", snap.units.len());
     assert_eq!(snap.skipped_invalid_names, 0);
     let uid = nix::unistd::geteuid().as_raw();
-    assert!(snap.units.iter().any(|u| u.scope == UnitScope::User { uid }), "user units listed");
+    assert!(
+        snap.units
+            .iter()
+            .any(|u| u.scope == UnitScope::User { uid }),
+        "user units listed"
+    );
 
     let nginx = find(&snap, UnitScope::System, "nginx.service");
     assert_eq!(nginx.active_state, UnitActiveState::Active);
     let pid = nginx.main_pid.expect("nginx MainPID");
-    assert_eq!(comm(pid).as_deref(), Some("nginx"), "MainPID is a real process named nginx");
+    assert_eq!(
+        comm(pid).as_deref(),
+        Some("nginx"),
+        "MainPID is a real process named nginx"
+    );
     assert!(nginx.protected_reason.is_none());
-    assert!(find(&snap, UnitScope::System, "sshd.service").protected_reason.is_some());
-    let sshd_pid = find(&snap, UnitScope::System, "sshd.service").main_pid.expect("sshd pid");
+    assert!(find(&snap, UnitScope::System, "sshd.service")
+        .protected_reason
+        .is_some());
+    let sshd_pid = find(&snap, UnitScope::System, "sshd.service")
+        .main_pid
+        .expect("sshd pid");
     assert_eq!(comm(sshd_pid).as_deref(), Some("sshd"));
     assert_eq!(
-        snap.units.iter().filter(|u| u.active_state == UnitActiveState::Failed).count(),
+        snap.units
+            .iter()
+            .filter(|u| u.active_state == UnitActiveState::Failed)
+            .count(),
         1,
         "exactly one failed unit"
     );
@@ -184,17 +215,42 @@ async fn the_agent_sees_a_full_vps_with_real_main_pids() {
     let d = docker.snapshot().await;
     assert_eq!(d.state, ModuleState::Available);
     assert!(d.engine_version.is_some());
-    let blog = d.stacks.iter().find(|s| s.project.as_str() == "blog").expect("blog stack");
+    let blog = d
+        .stacks
+        .iter()
+        .find(|s| s.project.as_str() == "blog")
+        .expect("blog stack");
     assert_eq!((blog.total, blog.services.len()), (3, 3));
-    let monitoring = d.stacks.iter().find(|s| s.project.as_str() == "monitoring").expect("monitoring");
+    let monitoring = d
+        .stacks
+        .iter()
+        .find(|s| s.project.as_str() == "monitoring")
+        .expect("monitoring");
     assert!(monitoring.protected_count >= 1);
-    let web = d.containers.iter().find(|c| c.name == "blog-web-1").expect("blog-web-1");
+    let web = d
+        .containers
+        .iter()
+        .find(|c| c.name == "blog-web-1")
+        .expect("blog-web-1");
     let web_pid = web.pid.expect("State.Pid");
     assert_eq!(comm(web_pid).as_deref(), Some("nginx"));
-    assert_ne!(web_pid, pid, "the container and the unit run separate processes");
-    assert!(d.containers.iter().any(|c| c.name.starts_with("crabeye-") && c.protected_reason.is_some()));
-    assert!(d.containers.iter().any(|c| c.state == ContainerState::Exited));
-    assert!(d.containers.iter().flat_map(|c| &c.ports).any(|p| p.exposure.is_some()));
+    assert_ne!(
+        web_pid, pid,
+        "the container and the unit run separate processes"
+    );
+    assert!(d
+        .containers
+        .iter()
+        .any(|c| c.name.starts_with("crabeye-") && c.protected_reason.is_some()));
+    assert!(d
+        .containers
+        .iter()
+        .any(|c| c.state == ContainerState::Exited));
+    assert!(d
+        .containers
+        .iter()
+        .flat_map(|c| &c.ports)
+        .any(|p| p.exposure.is_some()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -203,35 +259,58 @@ async fn unit_jobs_change_state_pids_and_respect_the_agent_guardrails() {
     let p = &sim.paths;
     let sd = systemd(p);
     let before = sd.snapshot().await;
-    let old = find(&before, UnitScope::System, "nginx.service").main_pid.expect("pid");
+    let old = find(&before, UnitScope::System, "nginx.service")
+        .main_pid
+        .expect("pid");
 
-    let v = sd.execute(&sys("nginx.service"), SystemdUnitAction::Restart).await;
+    let v = sd
+        .execute(&sys("nginx.service"), SystemdUnitAction::Restart)
+        .await;
     assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
     let after = sd.snapshot().await;
-    let new = find(&after, UnitScope::System, "nginx.service").main_pid.expect("new pid");
+    let new = find(&after, UnitScope::System, "nginx.service")
+        .main_pid
+        .expect("new pid");
     assert_ne!(old, new, "restart starts a new MainPID");
     assert_eq!(comm(new).as_deref(), Some("nginx"));
     wait_until("the old nginx process to exit", || !alive(old));
 
-    let v = sd.execute(&sys("nginx.service"), SystemdUnitAction::Stop).await;
+    let v = sd
+        .execute(&sys("nginx.service"), SystemdUnitAction::Stop)
+        .await;
     assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
     let s = sd.snapshot().await;
     let n = find(&s, UnitScope::System, "nginx.service");
-    assert_eq!((n.active_state, n.main_pid), (UnitActiveState::Inactive, None));
+    assert_eq!(
+        (n.active_state, n.main_pid),
+        (UnitActiveState::Inactive, None)
+    );
     wait_until("the stopped nginx process to exit", || !alive(new));
-    let v = sd.execute(&sys("nginx.service"), SystemdUnitAction::Start).await;
+    let v = sd
+        .execute(&sys("nginx.service"), SystemdUnitAction::Start)
+        .await;
     assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
     let s = sd.snapshot().await;
-    assert_eq!(find(&s, UnitScope::System, "nginx.service").active_state, UnitActiveState::Active);
+    assert_eq!(
+        find(&s, UnitScope::System, "nginx.service").active_state,
+        UnitActiveState::Active
+    );
 
     // The agent refuses protected units before any bus call reaches the sim.
-    let v = sd.execute(&sys("sshd.service"), SystemdUnitAction::Stop).await;
+    let v = sd
+        .execute(&sys("sshd.service"), SystemdUnitAction::Stop)
+        .await;
     assert_eq!(v.status, ActionStatus::Denied, "{}", v.message);
-    let v = sd.execute(&sys("tailscaled.service"), SystemdUnitAction::Restart).await;
+    let v = sd
+        .execute(&sys("tailscaled.service"), SystemdUnitAction::Restart)
+        .await;
     assert_eq!(v.status, ActionStatus::Denied, "{}", v.message);
     let log = calls(&p.calls_log);
     assert!(log.contains("RestartUnit nginx.service"), "{log}");
-    assert!(!log.contains("sshd") && !log.contains("tailscaled"), "{log}");
+    assert!(
+        !log.contains("sshd") && !log.contains("tailscaled"),
+        "{log}"
+    );
 
     // The failed oneshot fails again; reloading an inactive unit is refused.
     let failed = before
@@ -239,14 +318,20 @@ async fn unit_jobs_change_state_pids_and_respect_the_agent_guardrails() {
         .iter()
         .find(|u| u.active_state == UnitActiveState::Failed)
         .expect("failed unit");
-    let v = sd.execute(&sys(failed.name.as_str()), SystemdUnitAction::Start).await;
+    let v = sd
+        .execute(&sys(failed.name.as_str()), SystemdUnitAction::Start)
+        .await;
     assert_eq!(v.status, ActionStatus::Failed, "{}", v.message);
     assert!(v.message.contains("failed"), "{}", v.message);
-    let v = sd.execute(&sys("apache2.service"), SystemdUnitAction::Reload).await;
+    let v = sd
+        .execute(&sys("apache2.service"), SystemdUnitAction::Reload)
+        .await;
     assert_eq!(v.status, ActionStatus::Failed, "{}", v.message);
 
     // Unknown units come back as NoSuchUnit (failed), user units work too.
-    let v = sd.execute(&sys("nope.service"), SystemdUnitAction::Start).await;
+    let v = sd
+        .execute(&sys("nope.service"), SystemdUnitAction::Start)
+        .await;
     assert_eq!(v.status, ActionStatus::Failed, "{}", v.message);
     let uid = nix::unistd::geteuid().as_raw();
     let user = before
@@ -273,44 +358,78 @@ async fn container_actions_stack_restart_and_external_kills() {
     let docker = docker(p);
     let d = docker.snapshot().await;
     let by_name = |snap: &crabeye_proto::DockerSnapshot, n: &str| {
-        snap.containers.iter().find(|c| c.name == n).cloned().unwrap_or_else(|| panic!("{n}"))
+        snap.containers
+            .iter()
+            .find(|c| c.name == n)
+            .cloned()
+            .unwrap_or_else(|| panic!("{n}"))
     };
     let cache = by_name(&d, "blog-cache-1");
     let cache_pid = cache.pid.expect("pid");
-    let v = docker.execute_container(&cache.id, &cache.name, DockerContainerAction::Stop).await;
+    let v = docker
+        .execute_container(&cache.id, &cache.name, DockerContainerAction::Stop)
+        .await;
     assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
     let d2 = docker.snapshot().await;
     let c = by_name(&d2, "blog-cache-1");
     assert_eq!((c.state, c.pid), (ContainerState::Exited, None));
     wait_until("the container process to exit", || !alive(cache_pid));
-    let v = docker.execute_container(&cache.id, &cache.name, DockerContainerAction::Stop).await;
+    let v = docker
+        .execute_container(&cache.id, &cache.name, DockerContainerAction::Stop)
+        .await;
     assert_eq!(v.status, ActionStatus::Succeeded);
     assert!(v.message.contains("already"), "{}", v.message);
-    let v = docker.execute_container(&cache.id, &cache.name, DockerContainerAction::Start).await;
+    let v = docker
+        .execute_container(&cache.id, &cache.name, DockerContainerAction::Start)
+        .await;
     assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
-    assert_eq!(by_name(&docker.snapshot().await, "blog-cache-1").state, ContainerState::Running);
+    assert_eq!(
+        by_name(&docker.snapshot().await, "blog-cache-1").state,
+        ContainerState::Running
+    );
 
-    let hub = d.containers.iter().find(|c| c.name.starts_with("crabeye-")).expect("crabeye-*");
-    let v = docker.execute_container(&hub.id, &hub.name, DockerContainerAction::Restart).await;
+    let hub = d
+        .containers
+        .iter()
+        .find(|c| c.name.starts_with("crabeye-"))
+        .expect("crabeye-*");
+    let v = docker
+        .execute_container(&hub.id, &hub.name, DockerContainerAction::Restart)
+        .await;
     assert_eq!(v.status, ActionStatus::Denied, "{}", v.message);
-    assert!(!calls(&p.calls_log).contains(&hub.name), "no Engine call for a protected container");
+    assert!(
+        !calls(&p.calls_log).contains(&hub.name),
+        "no Engine call for a protected container"
+    );
 
     let project = ComposeProjectName::parse("monitoring").expect("project");
     let v = docker.restart_stack(&project).await;
     assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
-    let Some(ActionReport::StackRestart(r)) = v.report else { panic!("no report") };
-    assert!(!r.skipped_protected.is_empty(), "the labelled member is skipped");
+    let Some(ActionReport::StackRestart(r)) = v.report else {
+        panic!("no report")
+    };
+    assert!(
+        !r.skipped_protected.is_empty(),
+        "the labelled member is skipped"
+    );
     assert!(r.restarted.iter().any(|m| m.name.contains("grafana")));
     assert!(r.failed.is_empty());
     let d3 = docker.snapshot().await;
-    let grafana = d3.containers.iter().find(|c| c.name.contains("grafana")).expect("grafana");
+    let grafana = d3
+        .containers
+        .iter()
+        .find(|c| c.name.contains("grafana"))
+        .expect("grafana");
     assert_eq!(grafana.restart_count, 1);
 
     // A helper killed from outside (e.g. the Processes tab) shows up as an exit.
     let web = by_name(&d3, "blog-web-1");
     let web_pid = web.pid.expect("pid");
-    nix::sys::signal::kill(nix::unistd::Pid::from_raw(web_pid as i32), nix::sys::signal::Signal::SIGTERM)
-        .expect("kill helper");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(web_pid as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .expect("kill helper");
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let w = by_name(&docker.snapshot().await, "blog-web-1");
@@ -318,7 +437,10 @@ async fn container_actions_stack_restart_and_external_kills() {
             assert_eq!(w.pid, None);
             break;
         }
-        assert!(Instant::now() < deadline, "the external kill was never noticed");
+        assert!(
+            Instant::now() < deadline,
+            "the external kill was never noticed"
+        );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -343,15 +465,26 @@ async fn unit_and_container_logs_flow_through_the_agent_streams() {
         }
     }
     assert_eq!(lines.len(), 200, "the initial tail is 200 entries");
-    assert!(lines.iter().all(|l| l.ts_unix_ms.is_some() && !l.text.is_empty()));
+    assert!(lines
+        .iter()
+        .all(|l| l.ts_unix_ms.is_some() && !l.text.is_empty()));
     // New lines keep coming while nginx runs (access log chatter) or after a job.
-    let v = sd.execute(&sys("nginx.service"), SystemdUnitAction::Reload).await;
+    let v = sd
+        .execute(&sys("nginx.service"), SystemdUnitAction::Reload)
+        .await;
     assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
     let more = tokio::time::timeout(Duration::from_secs(5), journal.next()).await;
-    assert!(matches!(more, Ok(Some(LogEvent::Line(_)))), "followed lines arrive");
+    assert!(
+        matches!(more, Ok(Some(LogEvent::Line(_)))),
+        "followed lines arrive"
+    );
 
     let d = docker.snapshot().await;
-    let web = d.containers.iter().find(|c| c.name == "blog-web-1").expect("web");
+    let web = d
+        .containers
+        .iter()
+        .find(|c| c.name == "blog-web-1")
+        .expect("web");
     let mut logs = docker_log_stream(&docker, &web.id).await;
     let first = tokio::time::timeout(Duration::from_secs(5), logs.next()).await;
     match first {
@@ -383,7 +516,9 @@ fn stopping_the_sim_tears_down_helpers_buses_and_sockets() {
     term(&child);
     let status = child.wait().expect("wait");
     assert!(status.success(), "clean exit on SIGTERM: {status}");
-    wait_until("every helper process to exit", || pids.iter().all(|p| !alive(*p)));
+    wait_until("every helper process to exit", || {
+        pids.iter().all(|p| !alive(*p))
+    });
     for s in sockets {
         assert!(!s.exists(), "{} removed", s.display());
     }

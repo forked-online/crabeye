@@ -72,3 +72,17 @@ shell.
   sockets; the demo shows Unavailable states on hosts without systemd/Docker.
 - Known gaps: per-user agent for other users' units, real-host verification of
   zbus/bollard/polkit, single container stop near the 10 s hub wait.
+
+## Addendum (2026-12-25): showcase node
+- `demo.sh --showcase` demonstrates Phase 2 on hosts without systemd/Docker by
+  running a **second real agent** against `crates/crabeye-sim` rather than a
+  parallel fake protocol: a simulated `org.freedesktop.systemd1` on private
+  `dbus-daemon`s, a simulated Engine API on a temp socket and a journalctl
+  stand-in. Hub, UI and agent code are unchanged by the demo.
+- Agent config gains `journalctl_path` (default `journalctl`; absolute path or
+  bare name, nothing relative or option-like) and `[host_info_override]`
+  (validated hostname/os/kernel, Tailscale-range IP). The journal stand-in
+  finds its files from argv[0] because the agent clears the child environment.
+- Simulated MainPID/State.Pid values are real idle helper processes so PID
+  deep-links land on real Processes rows; helpers are spawned from one
+  long-lived thread because `PR_SET_PDEATHSIG` follows the spawning thread.

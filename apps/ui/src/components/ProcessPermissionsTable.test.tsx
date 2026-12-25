@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { PROCESSES } from "../test/fixtures";
+import { proc, PROCESSES } from "../test/fixtures";
 import { ProcessPermissionsTable } from "./ProcessPermissionsTable";
 
 function rows() {
@@ -88,5 +88,57 @@ describe("ProcessPermissionsTable", () => {
     }
     fireEvent.click(within(screen.getByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     expect(onStop).toHaveBeenCalledWith(expect.objectContaining({ pid: 6819, start_time_ticks: 244910 }));
+  });
+
+  it("keeps a full-capability root row compact: high-privilege caps first, at most 4 chips, +N more toggle", () => {
+    // Every Linux capability, in bit order (CAP_CHOWN first), as an unprivileged-root systemd would report.
+    const ALL = [
+      "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID",
+      "CAP_SETPCAP", "CAP_LINUX_IMMUTABLE", "CAP_NET_BIND_SERVICE", "CAP_NET_BROADCAST", "CAP_NET_ADMIN", "CAP_NET_RAW", "CAP_IPC_LOCK",
+      "CAP_IPC_OWNER", "CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_CHROOT", "CAP_SYS_PTRACE", "CAP_SYS_PACCT", "CAP_SYS_ADMIN",
+      "CAP_SYS_BOOT", "CAP_SYS_NICE", "CAP_SYS_RESOURCE", "CAP_SYS_TIME", "CAP_SYS_TTY_CONFIG", "CAP_MKNOD", "CAP_LEASE",
+      "CAP_AUDIT_WRITE", "CAP_AUDIT_CONTROL", "CAP_SETFCAP", "CAP_MAC_OVERRIDE", "CAP_MAC_ADMIN", "CAP_SYSLOG", "CAP_WAKE_ALARM",
+      "CAP_BLOCK_SUSPEND", "CAP_AUDIT_READ", "CAP_PERFMON", "CAP_BPF", "CAP_CHECKPOINT_RESTORE",
+    ];
+    expect(ALL).toHaveLength(41);
+    const root = proc({ pid: 1, name: "systemd", euid: 0, risk_tier: "Root", protected: true, cap_eff: ALL, cap_eff_mask: 0x1ffffffffff });
+    render(<ProcessPermissionsTable processes={[root]} visibility="Full" onStop={() => {}} />);
+    const row = screen.getByTestId("proc-row-1");
+    const chips = () => within(row).queryAllByText(/^CAP_/).map((c) => c.textContent);
+
+    // Collapsed: 4 chips, all high-privilege, in the shared HIGH_PRIVILEGE_CAPS order.
+    expect(chips()).toEqual(["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_DAC_OVERRIDE"]);
+    for (const c of within(row).getAllByText(/^CAP_/)) expect(c).toHaveClass("cap", "hi");
+    const more = within(row).getByRole("button", { name: "+37 more" });
+    expect(more).toHaveAttribute("aria-expanded", "false");
+
+    // Expanded: all 41, high-privilege ones still first, then the rest in bit order.
+    fireEvent.click(more);
+    const all = chips();
+    expect(all).toHaveLength(41);
+    expect(all.slice(0, 10)).toEqual([
+      "CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH",
+      "CAP_SETUID", "CAP_SETGID", "CAP_SYS_RAWIO", "CAP_SYS_MODULE", "CAP_BPF",
+    ]);
+    expect(all[10]).toBe("CAP_CHOWN");
+    const less = within(row).getByRole("button", { name: "Show less" });
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(less);
+    expect(chips()).toHaveLength(4);
+  });
+
+  it("shows every chip with no toggle when a process has 4 or fewer capabilities", () => {
+    const p = proc({ pid: 77, cap_eff: ["CAP_KILL", "CAP_NET_BIND_SERVICE", "CAP_SETUID", "CAP_CHOWN"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    const row = screen.getByTestId("proc-row-77");
+    expect(within(row).getAllByText(/^CAP_/).map((c) => c.textContent)).toEqual(["CAP_SETUID", "CAP_KILL", "CAP_NET_BIND_SERVICE", "CAP_CHOWN"]);
+    expect(within(row).queryByRole("button", { name: /more/ })).toBeNull();
+  });
+
+  it("search still finds capabilities hidden behind +N more", () => {
+    const p = proc({ pid: 88, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_SYS_BOOT"] });
+    render(<ProcessPermissionsTable processes={[p, ...PROCESSES]} visibility="Full" onStop={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_sys_boot" } });
+    expect(rows()).toEqual(["proc-row-88"]);
   });
 });

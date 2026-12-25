@@ -1,0 +1,135 @@
+# Showcase: a simulated VPS node (`scripts/demo.sh --showcase`)
+
+`scripts/demo.sh` runs on the real host and shows graceful `Unavailable` states
+where the host has no systemd as PID 1 or no Docker daemon. `--showcase` adds a
+second node, **`vps-showcase`**, so every Phase 2 pillar (Services, Docker
+Stacks, logs, guarded actions, PID deep-links) can be demonstrated and QA'd
+without sudo, without systemd and without Docker.
+
+```bash
+scripts/demo.sh --showcase            # boot, print URL + token, wait for Ctrl-C
+scripts/demo.sh --showcase --check    # boot, run every demo check plus the showcase checks, exit
+```
+
+Needs the `dbus-daemon` binary (package `dbus-daemon`/`dbus`) besides the usual
+`cargo`, `pnpm`, `curl`, `node`. Open the printed
+`http://127.0.0.1:7474/#token=…` link; the fleet lists `local-demo` and
+`vps-showcase`. Ctrl-C (or the end of `--check`) stops everything and deletes the
+temp directory.
+
+## What is real and what is simulated
+
+The showcase node is a **second, real `crabeye-agent` process** with its own
+enrollment token. Nothing in the agent, hub or UI knows it is a demo; only its
+config points at simulated endpoints served by `crabeye-sim`
+(`crates/crabeye-sim`, demo tooling, never deployed):
+
+| Agent path | Real code exercised | Simulated by |
+|---|---|---|
+| systemd (system scope) | zbus probe, `ListUnitsByPatterns`, unit/Service properties, `Subscribe`, `PropertiesChanged`/`JobRemoved` signals, `Start/Stop/Restart/ReloadUnit` jobs, guardrails | a private `dbus-daemon` (`$TMP/sim/system_bus_socket`) on which `crabeye-sim` owns `org.freedesktop.systemd1` |
+| systemd (user scope) | the same, on a user bus owned by the agent's uid | a second private `dbus-daemon` (`$TMP/sim/user/bus`) |
+| Docker | bollard client, list/inspect/events/logs/stats, start/stop/restart, stack restart, guardrails | an Engine API on `$TMP/sim/docker.sock` (anything outside the agent's allowlist answers 404 and is logged in `calls.log`) |
+| unit logs | `journalctl` argv builder, child process, JSON parser, ring + 100 ms batcher | `crabeye-sim-journalctl`, linked as `$TMP/sim/bin/journalctl`; it accepts **only** the agent's exact argv and prints JSON lines from the journal files the simulator writes |
+| host identity | `Hello` | `[host_info_override]`: hostname `vps-showcase`, Debian 12, kernel `6.1.0-28-cloud-amd64`, Tailscale IP `100.88.12.34` |
+| processes, vitals | unchanged | **not simulated**: this host's real `/proc` |
+
+Two agent config keys make this possible (both validated at load, both useful
+outside the demo):
+
+```toml
+journalctl_path = "/usr/bin/journalctl"   # default "journalctl" (on PATH); absolute path or bare name only
+[host_info_override]                        # optional; any subset
+hostname = "vps-showcase"                   # DNS-style name
+os_name = "Debian GNU/Linux 12 (bookworm)"  # 1..=128 chars, no control characters
+kernel = "6.1.0-28-cloud-amd64"
+tailscale_ip = "100.88.12.34"               # must be 100.64.0.0/10 or fd7a:115c:a1e0::/48
+```
+
+## What the node shows
+
+**Services** (14 system + 3 user units)
+
+| Unit | State | Notes |
+|---|---|---|
+| nginx, postgresql, redis-server, docker, containerd | active (running) | real helper process per MainPID, live log chatter |
+| sshd, tailscaled, crabeye-agent, systemd-journald | active (running) | **protected**: Stop/Restart refused by the agent; `crabeye-agent.service`'s MainPID is the showcase agent's own PID |
+| certbot.service | failed | starting it fails again (audit `failed`, journal shows the ACME error) |
+| apache2.service | inactive (disabled) | Start works; Reload is refused (`UnitInactive`, audit `failed`) |
+| certbot.timer, logrotate.timer | active (waiting) | timers |
+| docker.socket | active (listening) | socket unit |
+| user: syncthing.service | active (running) | user scope, real helper PID |
+| user: restic-backup.service / .timer | inactive / waiting | user oneshot + timer |
+
+Jobs really change state: Stop kills the helper (MainPID gone), Start/Restart
+spawn a new one (a new MainPID), each phase writes systemd-style journal lines,
+emits `PropertiesChanged`, and `JobRemoved` carries `done` or `failed`.
+
+**Docker Stacks** (9 containers)
+
+| Container | Stack | Ports (exposure) | Notes |
+|---|---|---|---|
+| blog-web-1 (nginx) | blog / web | 0.0.0.0:8080 and [::]:8080 (Public) | healthy |
+| blog-db-1 (postgres) | blog / db | 127.0.0.1:5432 (Loopback) | healthy |
+| blog-cache-1 (redis) | blog / cache | 6379 unpublished | |
+| monitoring-grafana-1 | monitoring / grafana | 100.88.12.34:3000 (Tailscale) | healthy |
+| monitoring-prometheus-1 | monitoring / prometheus | 10.0.0.5:9090 (PrivateLan) | |
+| monitoring-node-exporter-1 | monitoring / node-exporter | 127.0.0.1:9100 | **protected** by label `crabeye.protected=true`: Restart stack skips it and reports it |
+| uptime-kuma | standalone | [::]:3001 (Public) | healthy |
+| restic-backup | standalone | – | exited (0): try Start |
+| crabeye-hub | standalone | 100.88.12.34:7474 | **protected** by its `crabeye-*` name |
+
+Logs follow (`logs?follow&tail=200`), stats stream once a second with plausible
+CPU/memory/network numbers, and every state change is an Engine event.
+
+**PID deep-links.** Every running service and container is an idle helper
+process spawned by `crabeye-sim` from a symlink named after the daemon, so
+`/proc/<pid>/comm` reads `nginx`, `postgres`, `redis-server`, `grafana`, ... and
+the command line reads like the daemon's (`nginx: master process ...`). Clicking
+a MainPID or `State.Pid` lands on that real row in vps-showcase's Processes tab
+(the node's process list is this host's `/proc`). Helpers named like protected
+daemons (`sshd`, `tailscaled`, `crabeye-hub`) are refused by the process guard
+too. If you SIGTERM a helper from the Processes tab, the simulator notices: the
+unit turns `failed` ("Main process exited, code=killed, status=15") or the
+container `exited`, exactly as a crash would look.
+
+## `--showcase --check`
+
+Runs every existing demo check against `local-demo` (unchanged), then 15
+showcase checks: identity and `Available` systemd_system / systemd_user /
+docker; a SystemdUnits snapshot (both scopes, sshd protected, certbot failed);
+a DockerSnapshot (both stacks, both protected containers, all four exposure
+classes); a LogBatch from the nginx journal and from blog-web-1; MainPID and
+State.Pid are real `nginx` processes; `restart nginx.service` succeeds and the
+old MainPID is gone; `stop sshd.service` is denied; `DockerStackRestart
+monitoring` succeeds and reports the skipped member; `restart blog-web-1`
+succeeds; `restart crabeye-hub` is denied; `calls.log` shows no call for either
+protected target ever reached the simulator; `audit_log` holds 3 succeeded + 2
+denied rows for the node with the stack report persisted.
+
+## Safety
+
+- Unprivileged; no sudo; nothing touches `/etc`, the system or session bus, or a
+  Docker daemon. Everything lives under the demo's `mktemp -d` (`$TMP/sim`, mode
+  0700) and is removed on exit.
+- Zero shell in Rust: `dbus-daemon`, the helpers and the journalctl stand-in are
+  spawned with `Command::new(path).args([...])`. The script builds no command
+  from untrusted input; the showcase agent config is written from the script's
+  own temp paths (refused if they contain quotes, backslashes or newlines).
+- Teardown: SIGTERM to `crabeye-sim` stops every helper (SIGTERM, then SIGKILL
+  after 1 s), both `dbus-daemon`s and removes the sockets. Helpers also carry
+  `PR_SET_PDEATHSIG`, so they die with the simulator even on SIGKILL.
+
+## Layout of `$TMP/sim`
+
+```
+system_bus_socket   user/bus   docker.sock      sockets the showcase agent uses
+bin/journalctl      -> crabeye-sim-journalctl   (journal root = <bin>/../journal)
+journal/system/<unit>.jsonl   journal/user-<uid>/<unit>.jsonl
+helpers/<daemon>    -> crabeye-sim              (idle helper symlinks)
+calls.log           every state-changing call that reached the simulator
+agent.pid           written by demo.sh: crabeye-agent.service's MainPID
+ready               created once everything is served
+```
+
+To run the simulator alone: `target/debug/crabeye-sim serve --dir /tmp/somewhere`
+(stop it with Ctrl-C), then point any agent config at the paths above.

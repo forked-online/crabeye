@@ -508,7 +508,8 @@ capabilities contain `systemd_system`/`systemd_user`/`docker`; `POST /api/ws-tic
 opens `/ws/ui` once (second use 401, `?token=` 401); a `Subscribe SystemdUnits` returns a snapshot with
 an Unavailable scope; `SystemdUnit stop sshd.service` → audit `denied` (the agent refuses before any bus
 contact); an invalid unit name → 422 with no audit row. `--showcase` (simulated VPS with fake systemd
-and fake Docker) is optional now, mandatory by Phase 4.
+and fake Docker) is optional now, mandatory by Phase 4. **Done 2026-12-25**: `crates/crabeye-sim` +
+`demo.sh --showcase [--check]`, see `docs/guides/showcase.md` and the ADR addendum.
 
 ## 12. Milestones and ownership
 

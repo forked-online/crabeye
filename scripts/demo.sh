@@ -1,23 +1,32 @@
 #!/usr/bin/env bash
 # Crabeye working demo (Phases 1 and 2) — one command, unprivileged, no sudo.
 #
-#   scripts/demo.sh            build, boot hub + agent + disposable target, wait for Ctrl-C
-#   scripts/demo.sh --check    same, then run the automated end-to-end checks and exit
+#   scripts/demo.sh                       build, boot hub + agent + disposable target, wait for Ctrl-C
+#   scripts/demo.sh --check               same, then run the automated end-to-end checks and exit
+#   scripts/demo.sh --showcase            also register a simulated VPS node (vps-showcase)
+#   scripts/demo.sh --showcase --check    showcase, then the checks plus the showcase checks
 #
 # Everything runs from a fresh `mktemp -d` (SQLite DB, tokens, agent config,
 # logs) that is removed on exit together with every process this script starts.
 # Spec: docs/agent-context/plans/2026-12-25-phase1-working-demo-spec.md
+# Showcase: docs/guides/showcase.md (a second, real crabeye-agent pointed at
+# crabeye-sim: private D-Bus buses with a simulated systemd, a simulated Docker
+# Engine socket and a journalctl stand-in; no sudo, nothing outside the temp dir).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIND="${CRABEYE_DEMO_BIND:-127.0.0.1:7474}"
 HUB_HTTP="http://${BIND}"
 HUB_WS="ws://${BIND}/ws/agent"
-MODE="${1:-}"
-case "$MODE" in
-  "" | --check) ;;
-  *) echo "usage: scripts/demo.sh [--check]" >&2; exit 2 ;;
-esac
+MODE=""
+SHOWCASE=""
+for arg in "$@"; do
+  case "$arg" in
+    --check) MODE="--check" ;;
+    --showcase) SHOWCASE=1 ;;
+    *) echo "usage: scripts/demo.sh [--showcase] [--check]" >&2; exit 2 ;;
+  esac
+done
 
 say() { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -25,6 +34,9 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 for tool in cargo pnpm curl node; do
   command -v "$tool" >/dev/null 2>&1 || die "'$tool' is required"
 done
+if [ -n "$SHOWCASE" ]; then
+  command -v dbus-daemon >/dev/null 2>&1 || die "'dbus-daemon' is required for --showcase (package dbus-daemon / dbus)"
+fi
 if [ "$(id -u)" -eq 0 ]; then
   say "warning: running as root; the demo is meant to run unprivileged (you will not see the Restricted fallback)"
 fi
@@ -33,15 +45,18 @@ TMP=""
 HUB_PID=""
 AGENT_PID=""
 TARGET_PID=""
+SHOWCASE_AGENT_PID=""
+SIM_PID=""
 cleanup() {
   local code=$?
   trap - EXIT INT TERM
-  for pid in "$TARGET_PID" "$AGENT_PID" "$HUB_PID"; do
+  # The simulator stops its helpers and D-Bus daemons on SIGTERM.
+  for pid in "$TARGET_PID" "$SHOWCASE_AGENT_PID" "$AGENT_PID" "$SIM_PID" "$HUB_PID"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       kill "$pid" 2>/dev/null || true
     fi
   done
-  for pid in "$TARGET_PID" "$AGENT_PID" "$HUB_PID"; do
+  for pid in "$TARGET_PID" "$SHOWCASE_AGENT_PID" "$AGENT_PID" "$SIM_PID" "$HUB_PID"; do
     [ -n "$pid" ] && wait "$pid" 2>/dev/null || true
   done
   if [ -n "$TMP" ] && [ -d "$TMP" ]; then
@@ -54,7 +69,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # ---- 1. Build ---------------------------------------------------------------
-say "Building crabeye-hub and crabeye-agent (cargo build --workspace)"
+say "Building crabeye-hub, crabeye-agent and crabeye-sim (cargo build --workspace)"
 (cd "$ROOT" && cargo build --workspace --quiet)
 BIN="$ROOT/target/debug"
 say "Building the React UI (apps/ui, pnpm build)"
@@ -101,6 +116,53 @@ case "$NODES" in *'"online":true'*) ;; *) cat "$TMP/agent.log" >&2; die "agent n
 sleep 300 &
 TARGET_PID=$!
 
+# ---- 3b. Showcase: a simulated VPS node (optional) ---------------------------
+# A second, real crabeye-agent registered as "vps-showcase" and pointed at
+# crabeye-sim. All paths below come from this script's own mktemp directory.
+SHOWCASE_ID=""
+if [ -n "$SHOWCASE" ]; then
+  SIM="$TMP/sim"
+  case "$SIM" in *"'"* | *'"'* | *'\'* | *$'\n'*) die "temp path $SIM cannot be written into TOML safely" ;; esac
+  say "Starting crabeye-sim (simulated systemd buses, Docker Engine and journal in $SIM)"
+  "$BIN/crabeye-sim" serve --dir "$SIM" --journalctl-exe "$BIN/crabeye-sim-journalctl" >"$TMP/sim.log" 2>&1 &
+  SIM_PID=$!
+  for _ in $(seq 1 150); do
+    [ -f "$SIM/ready" ] && break
+    kill -0 "$SIM_PID" 2>/dev/null || { cat "$TMP/sim.log" >&2; die "crabeye-sim exited"; }
+    sleep 0.1
+  done
+  [ -f "$SIM/ready" ] || { cat "$TMP/sim.log" >&2; die "crabeye-sim never became ready"; }
+  "$BIN/crabeye-hub" token create --db "$DB" --name vps-showcase \
+    --write-agent-config "$TMP/showcase-agent.toml" --hub-url "$HUB_WS" 2>/dev/null
+  cat >>"$TMP/showcase-agent.toml" <<TOML
+system_bus_path = '$SIM/system_bus_socket'
+user_bus_paths = ['$SIM/user/bus']
+docker_socket = '$SIM/docker.sock'
+journalctl_path = '$SIM/bin/journalctl'
+
+[host_info_override]
+hostname = 'vps-showcase'
+os_name = 'Debian GNU/Linux 12 (bookworm)'
+kernel = '6.1.0-28-cloud-amd64'
+tailscale_ip = '100.88.12.34'
+TOML
+  say "Starting the showcase crabeye-agent (node vps-showcase)"
+  # Only the simulated user bus: never the desktop session's real one.
+  env -u XDG_RUNTIME_DIR "$BIN/crabeye-agent" --config "$TMP/showcase-agent.toml" >"$TMP/showcase-agent.log" 2>&1 &
+  SHOWCASE_AGENT_PID=$!
+  # crabeye-agent.service's MainPID on the simulated VPS is this real process.
+  echo "$SHOWCASE_AGENT_PID" >"$SIM/agent.pid"
+  for _ in $(seq 1 100); do
+    NODES="$(api "$HUB_HTTP/api/nodes" 2>/dev/null || true)"
+    info="$(printf '%s' "$NODES" | node "$ROOT/scripts/showcase-check.mjs" node-info vps-showcase 2>/dev/null || true)"
+    case "$info" in *'"online":true'*'"docker":"Available"'*) break ;; esac
+    kill -0 "$SHOWCASE_AGENT_PID" 2>/dev/null || { cat "$TMP/showcase-agent.log" >&2; die "showcase agent exited"; }
+    sleep 0.1
+  done
+  case "$info" in *'"online":true'*) ;; *) cat "$TMP/showcase-agent.log" >&2; die "showcase node never came online" ;; esac
+  SHOWCASE_ID="$(printf '%s' "$NODES" | node "$ROOT/scripts/showcase-check.mjs" node-id vps-showcase)"
+fi
+
 # /proc/<pid>/stat field 22 (start_time_ticks); comm may contain spaces, so cut at the last ')'.
 start_ticks() {
   local stat rest
@@ -134,6 +196,28 @@ cat <<BANNER
   └──────────────────────────────────────────────────────────────────────────
 
 BANNER
+if [ -n "$SHOWCASE" ]; then
+  cat <<BANNER
+  ┌─ Showcase node: vps-showcase (simulated VPS, real agent) ─────────────────
+  │ Node          vps-showcase  Debian 12, kernel 6.1.0-28-cloud-amd64, 100.88.12.34
+  │ Agent PID     $SHOWCASE_AGENT_PID (real crabeye-agent; crabeye-agent.service MainPID)
+  │ Simulator     crabeye-sim PID $SIM_PID, state in $SIM
+  │ Logs          $TMP/{sim,showcase-agent}.log, sim calls in $SIM/calls.log
+  │
+  │  f. Services: 14 system + 3 user units (nginx, postgresql, sshd, ...);
+  │     sshd/tailscaled/crabeye-agent/systemd-* refuse Stop/Restart,
+  │     certbot.service is failed, apache2 inactive. Restart nginx: new MainPID.
+  │  g. Docker: stacks "blog" (web, db, cache) and "monitoring" (one member
+  │     labelled crabeye.protected=true is skipped by Restart stack),
+  │     uptime-kuma, an exited restic-backup, protected crabeye-hub.
+  │  h. Click a MainPID / container PID: the Processes tab of vps-showcase
+  │     highlights the real helper process (nginx, postgres, grafana, ...).
+  │  i. Logs: unit journals and container logs stream live.
+  │ Processes and vitals on this node are this host's (real /proc).
+  └──────────────────────────────────────────────────────────────────────────
+
+BANNER
+fi
 
 if [ "$MODE" != "--check" ]; then
   wait "$HUB_PID"
@@ -141,7 +225,7 @@ if [ "$MODE" != "--check" ]; then
 fi
 
 # ---- --check: automated end-to-end verification -----------------------------
-NODE_ID="$(printf '%s' "$NODES" | grep -o '"id":"[^"]*"' | head -n1 | cut -d'"' -f4)"
+NODE_ID="$(printf '%s' "$NODES" | node "$ROOT/scripts/showcase-check.mjs" node-id local-demo)"
 fails=0
 check() {
   if [ "$1" = ok ]; then printf '  \033[32mPASS\033[0m %s\n' "$2"; else printf '  \033[31mFAIL\033[0m %s\n' "$2"; fails=$((fails + 1)); fi
@@ -217,4 +301,70 @@ code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $UI_TOK
   "$HUB_HTTP/api/nodes/$NODE_ID/actions")"
 after="$(api "$HUB_HTTP/api/audit" | grep -o '"id":"' | wc -l | tr -d ' ')"
 [ "$code" = 422 ] && [ "$before" = "$after" ] && check ok "invalid unit name -> 422, nothing audited" || check fail "invalid unit name returned $code (audit rows $before -> $after)"
+
+# ---- Showcase checks (--showcase --check) -------------------------------------
+if [ -n "$SHOWCASE" ]; then
+  say "Showcase checks (simulated VPS node vps-showcase, real agent)"
+  NODES="$(api "$HUB_HTTP/api/nodes")"
+  info="$(printf '%s' "$NODES" | node "$ROOT/scripts/showcase-check.mjs" node-info vps-showcase)"
+  echo "  vps-showcase -> $info"
+  case "$info" in *'"online":true'*'"os_name":"Debian GNU/Linux 12 (bookworm)"'*'"tailscale_ip":"100.88.12.34"'*) check ok "vps-showcase registered and online with its own OS / kernel / Tailscale IP" ;; *) check fail "vps-showcase identity: $info" ;; esac
+  case "$info" in *'"systemd_system":"Available","systemd_user":"Available","docker":"Available"'*) check ok "vps-showcase reports systemd_system / systemd_user / docker Available" ;; *) check fail "vps-showcase capabilities: $info" ;; esac
+  ws="$(node "$ROOT/scripts/showcase-check.mjs" ws "ws://$BIND/ws/ui" "$(ticket)" "$SHOWCASE_ID" 2>&1 || true)"
+  echo "  topics -> $ws"
+  case "$ws" in *'"units":{"count":'*'"System:Available","User('*'):Available"'*'"sshd_protected":true'*'"failed":["certbot.service"]'*) check ok "SystemdUnits snapshot: system + user scopes Available, sshd protected, certbot failed" ;; *) check fail "no usable SystemdUnits snapshot" ;; esac
+  case "$ws" in *'"docker":{"state":"Available"'*'"blog:3/3"'*'"monitoring:'*'"crabeye-hub"'*'"monitoring-node-exporter-1"'*) check ok "DockerSnapshot: blog and monitoring stacks, protected crabeye-hub and labelled node-exporter" ;; *) check fail "no usable DockerSnapshot" ;; esac
+  case "$ws" in *'"exposures":["Loopback","PrivateLan","Public","Tailscale"]'*) check ok "container port bindings classify to Loopback / PrivateLan / Public / Tailscale" ;; *) check fail "exposure classes missing" ;; esac
+  case "$ws" in *'"unitLog":{"lines":'*'"containerLog":{"lines":'*) check ok "LogBatch frames for the nginx.service journal and the blog-web-1 container" ;; *) check fail "log batches missing" ;; esac
+  nginx_pid="$(printf '%s' "$ws" | grep -o '"nginx_pid":[0-9]*' | cut -d: -f2)"
+  web_pid="$(printf '%s' "$ws" | grep -o '"web_pid":[0-9]*' | cut -d: -f2)"
+  web_id="$(printf '%s' "$ws" | grep -o '"web_id":"[0-9a-f]\{64\}"' | cut -d'"' -f4)"
+  hub_id="$(printf '%s' "$ws" | grep -o '"hub_id":"[0-9a-f]\{64\}"' | cut -d'"' -f4)"
+  comm_of() { [ -n "$1" ] && cat "/proc/$1/comm" 2>/dev/null || true; }
+  [ "$(comm_of "$nginx_pid")" = nginx ] && [ "$(comm_of "$web_pid")" = nginx ] \
+    && check ok "MainPID $nginx_pid and State.Pid $web_pid are real processes named nginx (PID deep-link targets)" \
+    || check fail "MainPID/State.Pid are not real nginx processes ($nginx_pid, $web_pid)"
+  showcase_action() { # request-json reason
+    api -X POST -H 'Content-Type: application/json' \
+      -d "{\"request\":$1,\"reason\":\"$2\"}" "$HUB_HTTP/api/nodes/$SHOWCASE_ID/actions"
+  }
+  r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"nginx.service"},"action":"restart"}' 'showcase: restart nginx')"
+  echo "  restart nginx.service -> $r"
+  case "$r" in *'"status":"succeeded"'*) check ok "SystemdUnit restart nginx.service succeeded (D-Bus job + JobRemoved)" ;; *) check fail "nginx restart not succeeded" ;; esac
+  sleep 0.3
+  [ -n "$nginx_pid" ] && ! kill -0 "$nginx_pid" 2>/dev/null && check ok "the old nginx MainPID $nginx_pid is gone after the restart" || check fail "old nginx MainPID still alive"
+  r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"sshd.service"},"action":"stop"}' 'showcase: try to stop sshd')"
+  echo "  stop sshd.service -> $r"
+  case "$r" in *'"status":"denied"'*'protected unit'*) check ok "SystemdUnit stop sshd.service denied by the agent" ;; *) check fail "sshd stop not denied" ;; esac
+  r="$(showcase_action '{"kind":"DockerStackRestart","project":"monitoring"}' 'showcase: restart the monitoring stack')"
+  echo "  restart stack monitoring -> $r"
+  case "$r" in *'"status":"succeeded"'*'monitoring-node-exporter-1'*) check ok "DockerStackRestart monitoring succeeded, protected member skipped and reported" ;; *) check fail "stack restart: $r" ;; esac
+  if [ -n "$web_id" ]; then
+    r="$(showcase_action "{\"kind\":\"DockerContainer\",\"id\":\"$web_id\",\"name\":\"blog-web-1\",\"action\":\"restart\"}" 'showcase: restart blog-web-1')"
+    echo "  restart blog-web-1 -> $r"
+    case "$r" in *'"status":"succeeded"'*) check ok "DockerContainer restart blog-web-1 succeeded" ;; *) check fail "container restart not succeeded" ;; esac
+  else
+    check fail "no blog-web-1 id"
+  fi
+  if [ -n "$hub_id" ]; then
+    r="$(showcase_action "{\"kind\":\"DockerContainer\",\"id\":\"$hub_id\",\"name\":\"crabeye-hub\",\"action\":\"restart\"}" 'showcase: try to restart crabeye-hub')"
+    echo "  restart crabeye-hub -> $r"
+    case "$r" in *'"status":"denied"'*'protected'*) check ok "DockerContainer restart crabeye-hub denied by the agent" ;; *) check fail "crabeye-hub restart not denied" ;; esac
+  else
+    check fail "no crabeye-hub id"
+  fi
+  if grep -q -e 'sshd' -e 'crabeye-hub' "$SIM/calls.log"; then
+    check fail "a protected target reached the simulator: $(cat "$SIM/calls.log")"
+  else
+    check ok "no call for the protected unit or container reached the simulator (calls.log)"
+  fi
+  audit="$(api "$HUB_HTTP/api/audit" | node "$ROOT/scripts/showcase-check.mjs" audit "$SHOWCASE_ID")"
+  echo "  audit (vps-showcase) -> $audit"
+  n_sc_ok="$(printf '%s' "$audit" | grep -o '"status":"succeeded"' | wc -l | tr -d ' ')"
+  n_sc_denied="$(printf '%s' "$audit" | grep -o '"status":"denied"' | wc -l | tr -d ' ')"
+  case "$audit" in *'"skipped_protected":["monitoring-node-exporter-1"]'*) report=ok ;; *) report=missing ;; esac
+  [ "$n_sc_ok" = 3 ] && [ "$n_sc_denied" = 2 ] && [ "$report" = ok ] \
+    && check ok "audit_log for vps-showcase: 3 succeeded + 2 denied, stack restart report persisted" \
+    || check fail "showcase audit counts succeeded=$n_sc_ok denied=$n_sc_denied report=$report"
+fi
 if [ "$fails" -eq 0 ]; then say "All checks passed"; else die "$fails check(s) failed"; fi

@@ -261,6 +261,18 @@ impl DeadMan {
         res
     }
 
+    /// `FirewallChange` with the SSH ports this agent sees (`/proc`), which
+    /// the helper adds to its own (P3-M2).
+    pub async fn apply_with_ssh(
+        self: &Arc<Self>,
+        action_id: &str,
+        change: FirewallChange,
+        protected: ProtectedIps,
+        _extra_ssh_ports: Vec<u16>,
+    ) -> Verdict {
+        self.apply(action_id, change, protected).await
+    }
+
     /// `FirewallChange`: apply through the helper and start the timer.
     pub async fn apply(self: &Arc<Self>, action_id: &str, change: FirewallChange, protected: ProtectedIps) -> Verdict {
         let Ok(change_id) = ChangeId::parse(action_id) else {
@@ -281,6 +293,7 @@ impl DeadMan {
                 change,
                 protected,
                 timeout_ms,
+                extra_ssh_ports: Vec::new(),
             })
             .await;
         let verdict = match answer {

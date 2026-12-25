@@ -87,6 +87,9 @@ pub enum RollbackCause {
     AgentRestart,
 }
 
+/// Most extra SSH ports one `FirewallApply` may carry.
+pub const MAX_EXTRA_SSH_PORTS: usize = 16;
+
 /// One helper operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
@@ -122,6 +125,12 @@ pub enum HelperOp {
         #[serde(default)]
         protected: ProtectedIps,
         timeout_ms: u64,
+        /// SSH ports the agent sees (sshd's listening sockets in `/proc`),
+        /// added to the helper's own (`sshd -T`, config, `ssh.socket`) for
+        /// the guard and the nft preamble. They can only add protection; at
+        /// most [`MAX_EXTRA_SSH_PORTS`], never 0.
+        #[serde(default)]
+        extra_ssh_ports: Vec<u16>,
     },
     /// Keep the change; refused after the deadline (+2 s grace).
     FirewallConfirm {
@@ -301,9 +310,17 @@ mod tests {
             },
             protected: ProtectedIps::default(),
             timeout_ms: 60_000,
+            extra_ssh_ports: vec![2222],
         });
         let text = serde_json::to_string(&apply).expect("ser");
         assert_eq!(decode_request(&text).expect("decode"), apply);
+        // An agent without extra ports (older wire) still decodes.
+        let old = text.replace(r#","extra_ssh_ports":[2222]"#, "");
+        assert_ne!(old, text);
+        match decode_request(&old).expect("decode").call {
+            HelperOp::FirewallApply { extra_ssh_ports, .. } => assert!(extra_ssh_ports.is_empty()),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

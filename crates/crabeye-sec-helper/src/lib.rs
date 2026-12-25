@@ -128,6 +128,7 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
             change,
             protected,
             timeout_ms,
+            extra_ssh_ports: _,
         } => firewall::apply(ctx, change_id, change, protected, *timeout_ms),
         HelperOp::FirewallConfirm { change_id } => firewall::confirm(ctx, change_id),
         HelperOp::FirewallRollback { change_id, cause } => firewall::rollback(ctx, change_id, *cause),

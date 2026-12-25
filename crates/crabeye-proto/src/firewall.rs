@@ -1077,6 +1077,64 @@ mod tests {
     }
 
     #[test]
+    fn default_deny_needs_ssh_from_both_families_and_tailscale_tcp_and_udp() {
+        // P3-M5 / G2-L6: an IPv4-only SSH allow ("from 0.0.0.0/0") counted as
+        // "anywhere", so default deny locked SSH over IPv6 out; a TCP-only
+        // tailscale0 allow left the tailnet's UDP (WireGuard, DNS) dropped.
+        let deny = FirewallChange::SetDefaultIncoming { policy: FirewallPolicy::Deny };
+        let p = ops();
+        let tail = rule("ufw:9", on("tailscale0", Allow), false);
+        let ssh_both = |extra: Vec<FirewallRule>| {
+            let mut r = vec![
+                rule("ufw:1", spec(Allow, Tcp, Some(22), None), false),
+                rule("ufw:2", spec(Allow, Tcp, Some(2222), None), false),
+            ];
+            r.extend(extra);
+            status(r)
+        };
+        // SSH 22 only from 0.0.0.0/0: refused, naming IPv6.
+        let v4_only = status(vec![
+            rule("ufw:1", spec(Allow, Tcp, Some(22), Some("0.0.0.0/0")), false),
+            rule("ufw:2", spec(Allow, Tcp, Some(2222), None), false),
+            tail.clone(),
+        ]);
+        let why = firewall_change_refusal(&deny, &v4_only, &p);
+        assert!(why.as_deref().is_some_and(|w| w.contains("22/tcp") && w.contains("IPv6")), "{why:?}");
+        // Only from ::/0: refused, naming IPv4.
+        let v6_only = status(vec![
+            rule("ufw:1", spec(Allow, Tcp, Some(22), Some("::/0")), false),
+            rule("ufw:2", spec(Allow, Tcp, Some(2222), None), false),
+            tail.clone(),
+        ]);
+        let why = firewall_change_refusal(&deny, &v6_only, &p);
+        assert!(why.as_deref().is_some_and(|w| w.contains("22/tcp") && w.contains("IPv4")), "{why:?}");
+        // Both 0.0.0.0/0 and ::/0 (as UFW lists "Anywhere" and "Anywhere (v6)"): fine.
+        let split = status(vec![
+            rule("ufw:1", spec(Allow, Tcp, Some(22), Some("0.0.0.0/0")), false),
+            rule("ufw:2", spec(Allow, Tcp, Some(22), Some("::/0")), false),
+            rule("ufw:3", spec(Allow, Tcp, Some(2222), None), false),
+            tail.clone(),
+        ]);
+        assert_eq!(firewall_change_refusal(&deny, &split, &p), None);
+        // tailscale0 TCP only: refused, naming UDP.
+        let mut tcp_only = on("tailscale0", Allow);
+        tcp_only.proto = Tcp;
+        let why = firewall_change_refusal(&deny, &ssh_both(vec![rule("ufw:9", tcp_only.clone(), false)]), &p);
+        assert!(why.as_deref().is_some_and(|w| w.contains("tailscale0") && w.contains("UDP")), "{why:?}");
+        // tailscale0 TCP and UDP as two rules: fine; proto any: fine.
+        let mut udp_only = on("tailscale0", Allow);
+        udp_only.proto = Udp;
+        let both = ssh_both(vec![rule("ufw:9", tcp_only, false), rule("ufw:10", udp_only, false)]);
+        assert_eq!(firewall_change_refusal(&deny, &both, &p), None);
+        assert_eq!(firewall_change_refusal(&deny, &ssh_both(vec![tail]), &p), None);
+        // tailscale0 only from the IPv4 tailnet: IPv6 tailnet traffic would drop.
+        let mut v4_tail = on("tailscale0", Allow);
+        v4_tail.source = Some(cidr("100.64.0.0/10"));
+        let why = firewall_change_refusal(&deny, &ssh_both(vec![rule("ufw:9", v4_tail, false)]), &p);
+        assert!(why.as_deref().is_some_and(|w| w.contains("tailscale0")), "{why:?}");
+    }
+
+    #[test]
     fn empty_ssh_ports_fall_back_to_22() {
         let mut st = status(vec![]);
         st.ssh_ports.clear();

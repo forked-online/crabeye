@@ -557,3 +557,141 @@ fn a_default_policy_change_rolls_back_with_ufws_defaults_file() {
     let resp = sb.call(json!({"op":"FirewallStatus"}));
     assert_eq!(ok_result(&resp)["default_incoming"], "allow");
 }
+
+/// An nft sandbox with no managed table yet; `sshd_t` is `sshd -T`'s output.
+fn nft_sandbox(sshd_t: &str) -> Sandbox {
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sb.fake("sshd", vec![rule(&["-T"], sshd_t)]);
+    let absent = "Error: No such file or directory\nlist table inet crabeye_managed\n";
+    sb.fake(
+        "nft",
+        vec![
+            in_state(rule(&["-j", "list", "ruleset"], &ruleset(&[NFT_FOREIGN])), "initial"),
+            in_state(rule(&["-j", "list", "ruleset"], &ruleset(&[NFT_FOREIGN, NFT_MANAGED])), "applied"),
+            in_state(rule_exit(&["list", "table", "inet", "crabeye_managed"], "", absent, 1), "initial"),
+            in_state(rule(&["list", "table", "inet", "crabeye_managed"], "table inet crabeye_managed {}\n"), "applied"),
+            rule(&["-c", "-f", "*"], ""),
+            in_state(then(rule(&["-f", "*"], ""), "applied"), "initial"),
+            in_state(then(rule(&["-f", "*"], ""), "initial"), "applied"),
+        ],
+    );
+    sb
+}
+
+/// The text of the managed table the last `nft -f apply.nft` loaded.
+fn applied_table(sb: &Sandbox, id: &str) -> String {
+    let path = sb.state_dir().join(format!("pending/{id}/apply.nft")).display().to_string();
+    sb.calls("nft")
+        .into_iter()
+        .rev()
+        .find(|c| c.args == vec!["-f".to_string(), path.clone()])
+        .and_then(|c| c.files.get(&path).and_then(Value::as_str).map(str::to_string))
+        .expect("nft -f apply.nft")
+}
+
+#[test]
+fn the_managed_table_keeps_neighbour_discovery_icmp_errors_and_dhcp_replies() {
+    // P3-B4: a default-deny managed chain dropped IPv6 neighbour discovery
+    // (the host stops answering NS within minutes: a delayed lockout the 60 s
+    // switch cannot catch), ICMP errors and DHCP/DHCPv6 replies (the lease
+    // renewal fails later). The preamble must accept them before any user rule.
+    let sb = nft_sandbox("port 22\n");
+    // (The fixture's managed table lists the comment crabeye:chg-nft.)
+    let resp = apply(&sb, "chg-nft", add(spec("deny", "udp", Some((5000, 5000)), None, None)));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    let text = applied_table(&sb, "chg-nft");
+    let preamble = [
+        "icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept comment \"crabeye-preamble\"",
+        "icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept comment \"crabeye-preamble\"",
+        "ip6 saddr fe80::/10 icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } accept comment \"crabeye-preamble\"",
+        "icmp type { destination-unreachable, time-exceeded, parameter-problem } accept comment \"crabeye-preamble\"",
+        "meta nfproto ipv4 udp sport 67 udp dport 68 accept comment \"crabeye-preamble\"",
+        "ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept comment \"crabeye-preamble\"",
+    ];
+    let user = text.find("comment \"crabeye:chg-nft\"").expect("the user rule");
+    for line in preamble {
+        let at = text.find(line).unwrap_or_else(|| panic!("missing preamble line {line} in\n{text}"));
+        assert!(at < user, "{line} must come before the user's rules");
+    }
+}
+
+#[test]
+fn ufw_changes_never_touch_before_rules() {
+    // P3-B4, UFW side: UFW's before.rules / before6.rules accept ICMP, ND and
+    // DHCP before the user rules. Crabeye must never write them: a default
+    // deny, a rule and their rollbacks leave them byte-identical and no tool
+    // call names them.
+    let before = "*filter\n-A ufw-before-input -p icmp --icmp-type destination-unreachable -j ACCEPT\n-A ufw-before-input -p udp --sport 67 --dport 68 -j ACCEPT\nCOMMIT\n";
+    let before6 = "*filter\n-A ufw6-before-input -p icmpv6 --icmpv6-type neighbor-solicitation -m hl --hl-eq 255 -j ACCEPT\nCOMMIT\n";
+    let sb = ufw_sandbox(vec![
+        json!({"args":["prepend","deny","proto","udp","from","any","to","any","port","5000","comment","crabeye:chg-b6"],"stdout":"Rule inserted\n","next":"added"}),
+        in_state(rule(&["show", "added"], &with_line("deny proto udp from any to any port 5000 comment 'crabeye:chg-b6'")), "added"),
+    ]);
+    std::fs::write(sb.path("/etc/ufw/before.rules"), before).expect("before");
+    std::fs::write(sb.path("/etc/ufw/before6.rules"), before6).expect("before6");
+    let resp = apply(&sb, "chg-b6", add(spec("deny", "udp", Some((5000, 5000)), None, None)));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    let resp = sb.call(json!({"op":"FirewallRollback","change_id":"chg-b6","cause":"operator"}));
+    assert_eq!(ok_result(&resp)["outcome"], "rolled_back_by_operator", "{resp}");
+    assert_eq!(std::fs::read_to_string(sb.path("/etc/ufw/before.rules")).expect("before"), before);
+    assert_eq!(std::fs::read_to_string(sb.path("/etc/ufw/before6.rules")).expect("before6"), before6);
+    for c in sb.calls("ufw") {
+        assert!(!c.args.iter().any(|a| a.contains("before")), "{:?}", c.args);
+    }
+    let snap = sb.state_dir().join("pending");
+    assert!(!snap.join("chg-b6").exists(), "resolved: the pending directory is gone");
+}
+
+#[test]
+fn ssh_ports_include_listenaddress_ports_and_ssh_socket() {
+    // P3-M2: `sshd -T` prints `port 22` even when every ListenAddress names
+    // its own port (`ListenAddress 0.0.0.0:2222`), so the helper protected
+    // only 22 and let "deny 2222/tcp" through. Socket-activated sshd
+    // (ssh.socket, ListenStream=) is protected too.
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sb.fake("sshd", vec![rule(&["-T"], "port 22\naddressfamily any\nlistenaddress 0.0.0.0:2222\nlistenaddress [::]:2223\nlistenaddress 10.0.0.1\n")]);
+    std::fs::create_dir_all(sb.path("/etc/systemd/system/ssh.socket.d")).expect("dir");
+    std::fs::write(sb.path("/etc/systemd/system/ssh.socket.d/override.conf"), "[Socket]\nListenStream=\nListenStream=0.0.0.0:2200\nListenStream=[::]:2201\nListenStream=/run/ssh.sock\n").expect("socket");
+    std::fs::create_dir_all(sb.path("/run/systemd/generator/ssh.socket.d")).expect("dir");
+    std::fs::write(sb.path("/run/systemd/generator/ssh.socket.d/addresses.conf"), "[Socket]\nListenStream=2244\n").expect("generator");
+    sb.fake("ufw", vec![rule(&["status", "verbose"], &ufw_status("allow")), rule(&["show", "added"], &show_added(&["allow 80/tcp"]))]);
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    let st = ok_result(&resp);
+    assert_eq!(st["ssh_port_source"], "SshdT");
+    assert_eq!(st["ssh_ports"], json!([22, 2222, 2223, 2200, 2201, 2244]), "{st}");
+    for port in [2222, 2223, 2200, 2244] {
+        let resp = apply(&sb, &format!("chg-ssh{port}"), add(spec("deny", "tcp", Some((port, port)), None, None)));
+        assert_eq!(error_kind(&resp), "denied", "deny {port}/tcp: {resp}");
+    }
+}
+
+#[test]
+fn the_agent_may_add_ssh_ports_but_never_remove_any() {
+    // P3-M2: the agent sees sshd's listening sockets in /proc; it passes them
+    // as extra SSH ports, which the helper adds to its own (guard and nft
+    // preamble). Extra ports can only add protection.
+    let sb = nft_sandbox("port 22\n");
+    let call = |id: &str, change: Value, extra: Value| {
+        sb.call(json!({
+            "op":"FirewallApply","change_id":id,"change":change,
+            "protected":{"hub":[],"operators":[]},
+            "timeout_ms":60000,"extra_ssh_ports":extra
+        }))
+    };
+    let resp = call("chg-x1", add(spec("deny", "tcp", Some((2299, 2299)), None, None)), json!([2299]));
+    assert_eq!(error_kind(&resp), "denied", "{resp}");
+    assert!(error_message(&resp).contains("2299"), "{resp}");
+    let resp = call("chg-x2", add(spec("deny", "tcp", Some((22, 22)), None, None)), json!([]));
+    assert_eq!(error_kind(&resp), "denied", "an empty list removes nothing: {resp}");
+    let resp = call("chg-nft", add(spec("allow", "tcp", Some((8443, 8443)), None, None)), json!([2299]));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    let text = applied_table(&sb, "chg-nft");
+    assert!(text.contains("tcp dport { 22, 2299 } accept comment \"crabeye-preamble\""), "{text}");
+    let resp = call("chg-x4", add(spec("allow", "tcp", Some((8444, 8444)), None, None)), json!([0]));
+    assert_eq!(error_kind(&resp), "invalid", "port 0 is refused: {resp}");
+    let many: Vec<u16> = (3000..3040).collect();
+    let resp = call("chg-x5", add(spec("allow", "tcp", Some((8445, 8445)), None, None)), json!(many));
+    assert_eq!(error_kind(&resp), "invalid", "at most 16 extra ports: {resp}");
+}

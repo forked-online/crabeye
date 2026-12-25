@@ -684,3 +684,22 @@ fn sec_helper_config_is_validated() {
         assert!(err.contains(needle), "{bad}: {err}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_agents_own_ssh_ports_travel_with_the_apply() {
+    // P3-M2: the helper sees only sshd -T / config / ssh.socket; the agent's
+    // /proc view (sshd's listening sockets) goes with every apply.
+    let fake = Fake::new();
+    let dm = deadman(fake.clone());
+    let v = dm.apply_with_ssh(ID, allow(8443), ProtectedIps::default(), vec![2299, 22]).await;
+    assert_eq!(v.status, ActionStatus::Pending, "{v:?}");
+    let sent = fake
+        .calls()
+        .into_iter()
+        .find_map(|o| match o {
+            HelperOp::FirewallApply { extra_ssh_ports, .. } => Some(extra_ssh_ports),
+            _ => None,
+        })
+        .expect("an apply");
+    assert_eq!(sent, vec![2299, 22]);
+}

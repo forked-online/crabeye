@@ -92,16 +92,33 @@ pub async fn submit_action(
         Err(e) => return internal(e),
     }
 
+    // The pending row, dispatch, wait and finalize run in their own task: the
+    // request future is dropped when the client goes away, and the row must
+    // still end with the agent's verdict (or "timed out") rather than stay
+    // pending forever (R3-M2). The handler only awaits the task's result.
+    let run = tokio::spawn(run_action(st, actor, node_id, body.request, reason));
+    match run.await {
+        Ok(Ok(entry)) => Json(entry).into_response(),
+        Ok(Err(e)) => internal(e),
+        Err(e) => internal(e),
+    }
+}
+
+/// Write `audit_log(pending)`, dispatch, wait for the verdict and finalize,
+/// publishing both rows. Runs detached from the HTTP request.
+async fn run_action(
+    st: AppState,
+    actor: String,
+    node_id: String,
+    request: ActionRequest,
+    reason: String,
+) -> Result<AuditEntry, String> {
     // Audit first: nothing is dispatched unless the pending row is durable.
-    let request = body.request;
-    let (a, n, r, why) = (actor.clone(), node_id.clone(), request.clone(), reason.clone());
-    let pending = match st
+    let (a, n, r, why) = (actor, node_id.clone(), request.clone(), reason);
+    let pending = st
         .db(move |db| db.audit_create_pending(&a, &n, &r, &why))
         .await
-    {
-        Ok(p) => p,
-        Err(e) => return internal(e),
-    };
+        .map_err(|e| e.to_string())?;
     st.broker.publish(UiServerMessage::Audit(pending.clone()));
 
     let phase2 = !matches!(request, ActionRequest::SignalProcess { .. });
@@ -160,15 +177,12 @@ pub async fn submit_action(
         };
 
     let pid = pending.id.clone();
-    let entry: AuditEntry = match st
+    let entry: AuditEntry = st
         .db(move |db| {
             db.audit_finalize_with_report(&pid, status, &message, finished, report.as_ref())
         })
         .await
-    {
-        Ok(e) => e,
-        Err(e) => return internal(e),
-    };
+        .map_err(|e| e.to_string())?;
     st.broker.publish(UiServerMessage::Audit(entry.clone()));
-    Json(entry).into_response()
+    Ok(entry)
 }

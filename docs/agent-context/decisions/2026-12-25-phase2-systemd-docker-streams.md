@@ -177,3 +177,11 @@ containers (`crabeye-hub`, `crabeye.protected=true`) ran. Without Docker's
 - Not covered (KNOWN-GAPS): other runtimes (`k3s`, `rke2`, `crio`, `lxd`,
   `incus`), and template units that run a compose project
   (`docker-compose@app.service`), whose stop stops that project's containers.
+
+## Addendum (2026-12-25, review round 3): action finalization outlives the request (R3-M2)
+`POST /api/nodes/{id}/actions` validates the reason and node in the handler,
+then runs the pending audit row, dispatch, the wait and the finalize (and both
+broadcasts) in a spawned task that the handler awaits. A client that goes away
+drops only the handler: the row still ends with the agent's verdict, "timed
+out" or "agent disconnected", never pending. No other handler writes a
+pending row (the UI socket submits no actions).

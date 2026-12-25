@@ -290,6 +290,40 @@ describe("App", () => {
     expect(screen.getByText(/last snapshot before the node went offline/)).toBeInTheDocument();
   });
 
+  it("still shows hub HTTP errors (not network failures) while the socket is down", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    api.listNodes = vi.fn(async () => {
+      throw Object.assign(new Error("503 token store unavailable"), { status: 503 });
+    });
+    api.drop();
+    expect(await screen.findByText("503 token store unavailable")).toBeInTheDocument();
+  });
+
+  it("disables Confirm in an open modal when the node goes offline", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    api.push({ type: "Fleet", data: { nodes: NODES.map((n) => ({ ...n, online: false })) } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled());
+  });
+
+  it("disables Stop while the hub is unreachable", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    const stop = within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" });
+    expect(stop).toBeEnabled();
+    api.drop();
+    await waitFor(() => expect(stop).toBeDisabled());
+  });
+
   it("re-subscribes when another node is selected", async () => {
     const api = fakeApi();
     render(<App api={api} />);

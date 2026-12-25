@@ -194,4 +194,30 @@ describe("ActionConfirmModal", () => {
     render(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
   });
+
+  it("disables Confirm with a note when the node or hub became unavailable while the modal was open", () => {
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} unavailableReason="Node offline" onConfirm={() => {}} onClose={() => {}} />);
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
+    expect(within(screen.getByRole("dialog")).getByText(/Node offline: nothing can be sent right now/)).toBeInTheDocument();
+  });
+
+  it("keeps focus inside the dialog while a dispatch is in flight", () => {
+    const { rerender } = render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    screen.getByRole("button", { name: "Confirm & Dispatch" }).focus();
+    rerender(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    expect(screen.getByRole("dialog")).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it("falls back when the opener still exists but is disabled", () => {
+    const opener = document.createElement("button");
+    const fallback = document.createElement("input");
+    document.body.append(opener, fallback);
+    opener.focus();
+    const { unmount } = render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} focusFallback={() => fallback} onConfirm={() => {}} onClose={() => {}} />);
+    opener.disabled = true; // e.g. Stop disabled because the node went offline
+    unmount();
+    expect(document.activeElement).toBe(fallback);
+    opener.remove();
+    fallback.remove();
+  });
 });

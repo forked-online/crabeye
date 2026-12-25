@@ -98,6 +98,13 @@ impl ActionRequest {
                 format!("DockerContainer({})", action.as_str())
             }
             ActionRequest::DockerStackRestart(_) => "DockerStackRestart".to_string(),
+            ActionRequest::DockerPrune { targets } => {
+                // Decode validated the list; label in run order.
+                let ordered = crate::docker_reclaim::validate_prune_targets(targets)
+                    .unwrap_or_else(|_| targets.clone());
+                let names = ordered.iter().map(|t| t.as_str()).collect::<Vec<_>>().join("+");
+                format!("DockerPrune({names})")
+            }
             other => phase3_action_type(other),
         }
     }
@@ -110,14 +117,31 @@ impl ActionRequest {
             ActionRequest::SystemdUnit { .. }
             | ActionRequest::DockerContainer { .. }
             | ActionRequest::DockerStackRestart(_) => crate::MIN_PROTOCOL_PHASE2,
-            _ => crate::MIN_PROTOCOL_PHASE3,
+            ActionRequest::DockerPrune { .. } => crate::MIN_PROTOCOL_PHASE4,
+            ActionRequest::UnbanIp { .. }
+            | ActionRequest::BanIp { .. }
+            | ActionRequest::AddWhitelist { .. }
+            | ActionRequest::RemoveWhitelist { .. }
+            | ActionRequest::FirewallChange { .. }
+            | ActionRequest::ConfirmFirewallChange { .. }
+            | ActionRequest::RollbackFirewallChange { .. } => crate::MIN_PROTOCOL_PHASE3,
         }
     }
 
     /// Fail2ban and firewall actions (they carry `protected_ips` and run
-    /// through `crabeye-sec-helper`).
+    /// through `crabeye-sec-helper`). An explicit list: later phases' actions
+    /// are not security actions just because their protocol floor is higher.
     pub fn is_security(&self) -> bool {
-        self.min_protocol() >= crate::MIN_PROTOCOL_PHASE3
+        matches!(
+            self,
+            ActionRequest::UnbanIp { .. }
+                | ActionRequest::BanIp { .. }
+                | ActionRequest::AddWhitelist { .. }
+                | ActionRequest::RemoveWhitelist { .. }
+                | ActionRequest::FirewallChange { .. }
+                | ActionRequest::ConfirmFirewallChange { .. }
+                | ActionRequest::RollbackFirewallChange { .. }
+        )
     }
 }
 

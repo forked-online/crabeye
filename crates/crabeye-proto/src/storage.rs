@@ -127,8 +127,30 @@ pub enum FsClass {
 /// when the source is a path (`/dev/...`), else `Pseudo` (an unknown kernel
 /// filesystem with a source like `none` or `systemd-1`).
 pub fn classify_fs(fstype: &str, source: &str) -> FsClass {
-    let _ = (fstype, source);
-    todo!("P4-M1 green")
+    if PSEUDO_FS_TYPES.contains(&fstype) || fstype.starts_with("cgroup") {
+        return FsClass::Pseudo;
+    }
+    if fstype == "fuseblk" {
+        return FsClass::Block;
+    }
+    if fstype == "fuse" || fstype.starts_with("fuse.") {
+        return FsClass::Fuse;
+    }
+    if NETWORK_FS_TYPES.contains(&fstype) {
+        return FsClass::Network;
+    }
+    if matches!(fstype, "zfs" | "bcachefs") || source.starts_with('/') {
+        return FsClass::Block;
+    }
+    FsClass::Pseudo
+}
+
+/// `part / whole * 100` in 0..=100, 0 when `whole` is 0.
+fn pct(part: u64, whole: u64) -> f32 {
+    if whole == 0 {
+        return 0.0;
+    }
+    ((part as f64 / whole as f64) * 100.0).clamp(0.0, 100.0) as f32
 }
 
 /// Byte usage from `statvfs`, computed like `df`.
@@ -149,8 +171,16 @@ pub struct ByteUsage {
 /// `statvfs` byte fields to [`ByteUsage`]; saturating (a lying filesystem
 /// with `f_bfree > f_blocks` reads as 0 used, never a panic).
 pub fn byte_usage(f_frsize: u64, f_blocks: u64, f_bfree: u64, f_bavail: u64) -> ByteUsage {
-    let _ = (f_frsize, f_blocks, f_bfree, f_bavail);
-    todo!("P4-M1 green")
+    let total_bytes = f_blocks.saturating_mul(f_frsize);
+    let used_bytes = f_blocks.saturating_sub(f_bfree).saturating_mul(f_frsize);
+    let available_bytes = f_bavail.saturating_mul(f_frsize);
+    let used_pct = pct(used_bytes, used_bytes.saturating_add(available_bytes));
+    ByteUsage {
+        total_bytes,
+        used_bytes,
+        available_bytes,
+        used_pct,
+    }
 }
 
 /// Inode usage, when the filesystem has a fixed inode table.
@@ -181,8 +211,24 @@ pub const NO_INODE_TABLE_NA: &str = "this filesystem reports no inode table";
 /// `NotApplicable(BTRFS_INODES_NA)`; `f_files == 0` is
 /// `NotApplicable(NO_INODE_TABLE_NA)`; `f_ffree > f_files` saturates to 0 used.
 pub fn inode_usage(fstype: &str, f_files: u64, f_ffree: u64) -> InodeUsage {
-    let _ = (fstype, f_files, f_ffree);
-    todo!("P4-M1 green")
+    if fstype == "btrfs" {
+        return InodeUsage::NotApplicable {
+            reason: BTRFS_INODES_NA.into(),
+        };
+    }
+    if f_files == 0 {
+        return InodeUsage::NotApplicable {
+            reason: NO_INODE_TABLE_NA.into(),
+        };
+    }
+    let free = f_ffree.min(f_files);
+    let used = f_files - free;
+    InodeUsage::Known {
+        total: f_files,
+        used,
+        free,
+        used_pct: pct(used, f_files),
+    }
 }
 
 /// What one block device in a chain is.
@@ -211,8 +257,23 @@ pub enum BlockDeviceKind {
 /// `LVM-...` -> (`Lvm`, "LVM"), `mpath-...` -> (`DeviceMapper`, "multipath"),
 /// anything else (empty included) -> (`DeviceMapper`, None).
 pub fn dm_kind_from_uuid(dm_uuid: &str) -> (BlockDeviceKind, Option<String>) {
-    let _ = dm_uuid;
-    todo!("P4-M1 green")
+    if let Some(rest) = dm_uuid.strip_prefix("CRYPT-") {
+        let kind = rest.split('-').next().unwrap_or("");
+        let label = match kind {
+            "LUKS1" | "LUKS2" => kind.to_string(),
+            "PLAIN" => "plain dm-crypt".to_string(),
+            "" => "dm-crypt".to_string(),
+            other => other.to_string(),
+        };
+        return (BlockDeviceKind::Crypt, Some(label));
+    }
+    if dm_uuid.starts_with("LVM-") {
+        return (BlockDeviceKind::Lvm, Some("LVM".into()));
+    }
+    if dm_uuid.starts_with("mpath-") {
+        return (BlockDeviceKind::DeviceMapper, Some("multipath".into()));
+    }
+    (BlockDeviceKind::DeviceMapper, None)
 }
 
 /// One device in a chain.
@@ -329,16 +390,37 @@ pub enum DiskTransport {
 /// `hda` -> Ata, `vda` -> Virtio, `xvda` -> Xen, `mmcblk0` -> Mmc, else
 /// Unknown). The agent upgrades `Scsi` to `Sata` from `device/vendor`.
 pub fn disk_transport_from_name(name: &str) -> DiskTransport {
-    let _ = name;
-    todo!("P4-M1 green")
+    let rest = |prefix: &str| {
+        name.strip_prefix(prefix)
+            .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .is_some()
+    };
+    if rest("nvme") {
+        DiskTransport::Nvme
+    } else if rest("xvd") {
+        DiskTransport::Xen
+    } else if rest("vd") {
+        DiskTransport::Virtio
+    } else if rest("sd") {
+        DiskTransport::Scsi
+    } else if rest("hd") {
+        DiskTransport::Ata
+    } else if rest("mmcblk") {
+        DiskTransport::Mmc
+    } else {
+        DiskTransport::Unknown
+    }
 }
 
 /// Disk I/O covers whole hardware disks only: not [`IO_EXCLUDED_DISK_PREFIXES`]
 /// nor [`IO_STACKED_DISK_PREFIXES`]. (Partitions are excluded by the agent:
 /// they are not in `/sys/block`.)
 pub fn is_io_disk(name: &str) -> bool {
-    let _ = name;
-    todo!("P4-M1 green")
+    !name.is_empty()
+        && !IO_EXCLUDED_DISK_PREFIXES
+            .iter()
+            .chain(IO_STACKED_DISK_PREFIXES)
+            .any(|p| name.starts_with(p))
 }
 
 /// One whole disk (`/sys/block/<name>` with a `device` link).
@@ -434,8 +516,27 @@ pub fn disk_io_rates(
     cur: &DiskCounters,
     elapsed_ms: u64,
 ) -> Option<DiskIoRates> {
-    let _ = (name, prev, cur, elapsed_ms);
-    todo!("P4-M1 green")
+    if elapsed_ms == 0 {
+        return None;
+    }
+    let d = |a: u64, b: u64| b.checked_sub(a);
+    let reads = d(prev.reads_completed, cur.reads_completed)?;
+    let sectors_read = d(prev.sectors_read, cur.sectors_read)?;
+    let writes = d(prev.writes_completed, cur.writes_completed)?;
+    let sectors_written = d(prev.sectors_written, cur.sectors_written)?;
+    let ticks = d(prev.io_ticks_ms, cur.io_ticks_ms)?;
+    let secs = elapsed_ms as f64 / 1000.0;
+    let per_sec = |n: u64| n as f64 / secs;
+    let sector = DISKSTATS_SECTOR_BYTES as f64;
+    Some(DiskIoRates {
+        name: name.to_string(),
+        read_bytes_per_sec: sectors_read as f64 * sector / secs,
+        write_bytes_per_sec: sectors_written as f64 * sector / secs,
+        read_iops: per_sec(reads),
+        write_iops: per_sec(writes),
+        util_pct: pct(ticks, elapsed_ms),
+        in_flight: cur.in_flight,
+    })
 }
 
 /// Topic `Storage`: live disk I/O, every [`DISK_IO_INTERVAL_MS`]. The first

@@ -61,6 +61,7 @@ impl StreamTopic {
     pub fn min_protocol(&self) -> u32 {
         match self {
             StreamTopic::Security => crate::MIN_PROTOCOL_PHASE3,
+            StreamTopic::Storage => crate::MIN_PROTOCOL_PHASE4,
             _ => crate::MIN_PROTOCOL_PHASE2,
         }
     }

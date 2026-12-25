@@ -101,13 +101,16 @@ impl NodeCapabilities {
 
     /// Phase 4 capability set: Phase 3 plus storage (pools, disk I/O) and SMART.
     pub fn phase4(phase3: NodeCapabilities, storage: ModuleState, smart: ModuleState) -> Self {
-        let _ = (phase3, storage, smart);
-        todo!("P4-M1 green")
+        Self {
+            storage,
+            smart: Some(smart),
+            ..phase3
+        }
     }
 
     /// SMART's state (`None` reads as Unavailable).
     pub fn smart_state(&self) -> ModuleState {
-        todo!("P4-M1 green")
+        self.smart.unwrap_or_default()
     }
 }
 

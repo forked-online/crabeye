@@ -109,7 +109,7 @@ pub const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 ///    topic, `FirewallPending`/`FirewallResolved`/`FirewallResolvedAck`).
 /// 4: Phase 4 (the `Storage` topic with `StorageSnapshot`/`DiskIo`,
 ///    `RefreshSmart`, the `DockerPrune` action).
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Lowest agent `protocol_version` the hub may send `SetStream` or a Phase 2
 /// `ExecuteAction` to. An older agent cannot decode them and would drop the

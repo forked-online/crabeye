@@ -127,8 +127,18 @@ impl std::error::Error for PruneTargetsError {}
 pub fn validate_prune_targets(
     targets: &[DockerPruneTarget],
 ) -> Result<Vec<DockerPruneTarget>, PruneTargetsError> {
-    let _ = targets;
-    todo!("P4-M1 green")
+    if targets.is_empty() {
+        return Err(PruneTargetsError("a prune needs at least one target".into()));
+    }
+    for (i, t) in targets.iter().enumerate() {
+        if targets[..i].contains(t) {
+            return Err(PruneTargetsError(format!("target {} is listed twice", t.as_str())));
+        }
+    }
+    Ok(DockerPruneTarget::ALL
+        .into_iter()
+        .filter(|t| targets.contains(t))
+        .collect())
 }
 
 /// serde `deserialize_with` for `ActionRequest::DockerPrune { targets }`:
@@ -177,27 +187,99 @@ pub struct DockerPruneReport {
 
 impl DockerPruneReport {
     pub fn status(&self) -> ActionStatus {
-        todo!("P4-M1 green")
+        if self.failed.is_empty() && self.target_errors.is_empty() {
+            ActionStatus::Succeeded
+        } else {
+            ActionStatus::Failed
+        }
     }
 
     /// Saturating sum of every reclaimed byte count.
     pub fn total_reclaimed_bytes(&self) -> u64 {
-        todo!("P4-M1 green")
+        self.containers_reclaimed_bytes
+            .saturating_add(self.images_reclaimed_bytes)
+            .saturating_add(self.build_cache_reclaimed_bytes)
     }
 
     /// One line for the audit message, e.g. `reclaimed 1.5 GiB: removed 1
-    /// stopped container (old-migration); deleted 2 dangling images (512 MiB);
+    /// stopped container (old-migration); deleted 2 dangling images (512.0 MiB);
     /// deleted 7 build cache records (1.0 GiB); kept protected: crabeye-backup;
     /// volumes are never pruned`.
     pub fn summary(&self) -> String {
-        todo!("P4-M1 green")
+        let names = |members: &[StackMember]| {
+            members
+                .iter()
+                .map(|m| m.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let plural = |n: u64, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
+        let mut text = format!("reclaimed {}", human_bytes(self.total_reclaimed_bytes()));
+        let mut done = Vec::new();
+        if self.targets.contains(&DockerPruneTarget::StoppedContainers) {
+            let n = self.removed_containers.len() as u64;
+            let mut t = format!("removed {n} stopped {}", plural(n, "container", "containers"));
+            if n > 0 {
+                t.push_str(&format!(" ({})", names(&self.removed_containers)));
+            }
+            done.push(t);
+        }
+        if self.targets.contains(&DockerPruneTarget::DanglingImages) {
+            let n = self.images_deleted;
+            done.push(format!(
+                "deleted {n} dangling {} ({})",
+                plural(n, "image", "images"),
+                human_bytes(self.images_reclaimed_bytes)
+            ));
+        }
+        if self.targets.contains(&DockerPruneTarget::BuildCache) {
+            let n = self.build_cache_records_deleted;
+            done.push(format!(
+                "deleted {n} build cache {} ({})",
+                plural(n, "record", "records"),
+                human_bytes(self.build_cache_reclaimed_bytes)
+            ));
+        }
+        if !done.is_empty() {
+            text.push_str(": ");
+            text.push_str(&done.join("; "));
+        }
+        if !self.skipped_protected.is_empty() {
+            text.push_str(&format!("; kept protected: {}", names(&self.skipped_protected)));
+        }
+        if !self.skipped_not_stopped.is_empty() {
+            text.push_str(&format!("; kept (running again): {}", names(&self.skipped_not_stopped)));
+        }
+        if !self.failed.is_empty() {
+            let failed = self
+                .failed
+                .iter()
+                .map(|f| format!("{} ({})", f.name, f.error))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("; failed: {failed}"));
+        }
+        for e in &self.target_errors {
+            text.push_str(&format!("; {}: {}", e.target.as_str(), e.error));
+        }
+        text.push_str("; volumes are never pruned");
+        text
     }
 }
 
 /// `1536` -> `1.5 KiB`; IEC units, one decimal from KiB up, `B` below.
 pub fn human_bytes(n: u64) -> String {
-    let _ = n;
-    todo!("P4-M1 green")
+    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    format!("{v:.1} {}", UNITS[i])
 }
 
 #[cfg(test)]

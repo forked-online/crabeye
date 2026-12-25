@@ -71,14 +71,28 @@ pub struct SmartDevice(String);
 
 impl SmartDevice {
     pub fn parse(path: &str) -> Result<Self, SmartDeviceError> {
-        let _ = path;
-        todo!("P4-M1 green")
+        let refuse = |why: &str| Err(SmartDeviceError(format!("device {path:?} refused: {why}")));
+        if path.len() > SMART_DEVICE_MAX_LEN {
+            return refuse("too long");
+        }
+        let Some(name) = path.strip_prefix("/dev/") else {
+            return refuse("must start with /dev/");
+        };
+        let rest = ["nvme", "sd", "vd", "hd"]
+            .iter()
+            .find_map(|p| name.strip_prefix(p));
+        let Some(rest) = rest else {
+            return refuse("only nvme*, sd*, vd* and hd* disks are read");
+        };
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
+            return refuse("must match ^/dev/(nvme|sd|vd|hd)[a-z0-9]+$");
+        }
+        Ok(Self(path.to_string()))
     }
 
     /// `SmartDevice::parse("/dev/" + name)`.
     pub fn from_kernel_name(name: &str) -> Result<Self, SmartDeviceError> {
-        let _ = name;
-        todo!("P4-M1 green")
+        Self::parse(&format!("/dev/{name}"))
     }
 
     pub fn as_str(&self) -> &str {
@@ -114,8 +128,7 @@ impl fmt::Display for SmartDevice {
 /// `--json=c -n standby -a <device>`. `-n standby` makes smartctl skip (and
 /// not spin up) a drive that is asleep; `-a` reads health, attributes and logs.
 pub fn smartctl_args(device: &SmartDevice) -> [&str; 5] {
-    let _ = device;
-    todo!("P4-M1 green")
+    ["--json=c", "-n", "standby", "-a", device.as_str()]
 }
 
 /// A disk's health as Crabeye shows it.
@@ -233,8 +246,20 @@ impl SmartDiskHealth {
 /// `qemu`, `vbox`, `virtualbox`, `vmware`, `virtual disk`, `virtual hd`,
 /// `msft virtual`, `xen`, `virtio` or `bochs`.
 pub fn is_virtual_disk_model(text: &str) -> bool {
-    let _ = text;
-    todo!("P4-M1 green")
+    const MARKERS: &[&str] = &[
+        "qemu",
+        "vbox",
+        "virtualbox",
+        "vmware",
+        "virtual disk",
+        "virtual hd",
+        "msft virtual",
+        "xen",
+        "virtio",
+        "bochs",
+    ];
+    let lower = text.to_ascii_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Classify smartctl's JSON (`--json=c` output) and its exit status.
@@ -270,8 +295,207 @@ pub fn smart_health_from_smartctl(
     exit_status: i32,
     checked_at_unix_ms: i64,
 ) -> SmartDiskHealth {
-    let _ = (device, output, exit_status, checked_at_unix_ms);
-    todo!("P4-M1 green")
+    use serde_json::Value;
+
+    let mut h = SmartDiskHealth::without_check(
+        device.kernel_name(),
+        SmartState::Unavailable,
+        String::new(),
+        checked_at_unix_ms,
+    );
+    h.exit_status = Some(exit_status);
+    h.detail = None;
+    let unavailable = |mut h: SmartDiskHealth, why: String| {
+        h.state = SmartState::Unavailable;
+        h.reasons.clear();
+        h.detail = Some(why);
+        h
+    };
+
+    let json: Value = match serde_json::from_str(output) {
+        Ok(v @ Value::Object(_)) => v,
+        _ => {
+            return unavailable(h, format!("smartctl printed no JSON (exit status {exit_status})"));
+        }
+    };
+    let get = |path: &[&str]| -> Option<&Value> {
+        path.iter().try_fold(&json, |v, k| v.get(*k))
+    };
+    let text = |path: &[&str]| get(path).and_then(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let num = |path: &[&str]| get(path).and_then(Value::as_u64);
+    let int = |path: &[&str]| get(path).and_then(Value::as_i64);
+
+    h.protocol = match (text(&["device", "protocol"]), text(&["device", "type"])) {
+        (Some(p), _) if p.eq_ignore_ascii_case("nvme") => SmartProtocol::Nvme,
+        (Some(p), _) if p.eq_ignore_ascii_case("ata") => SmartProtocol::Ata,
+        (Some(p), _) if p.eq_ignore_ascii_case("scsi") => SmartProtocol::Scsi,
+        (_, Some(t)) if t == "nvme" => SmartProtocol::Nvme,
+        (_, Some(t)) if matches!(t.as_str(), "sat" | "ata") => SmartProtocol::Ata,
+        (_, Some(t)) if t == "scsi" => SmartProtocol::Scsi,
+        _ => SmartProtocol::Unknown,
+    };
+    h.model = text(&["model_name"]).or_else(|| text(&["scsi_model_name"])).or_else(|| {
+        match (text(&["scsi_vendor"]), text(&["scsi_product"])) {
+            (Some(v), Some(p)) => Some(format!("{v} {p}")),
+            (v, p) => v.or(p),
+        }
+    });
+    h.serial = text(&["serial_number"]);
+    h.firmware = text(&["firmware_version"]);
+    h.capacity_bytes = num(&["user_capacity", "bytes"]).or_else(|| num(&["nvme_total_capacity"]));
+    h.smart_passed = get(&["smart_status", "passed"]).and_then(Value::as_bool);
+
+    let nvme = get(&["nvme_smart_health_information_log"]);
+    let nvme_num = |k: &str| nvme.and_then(|l| l.get(k)).and_then(Value::as_u64);
+    let ata_table: Vec<&Value> = get(&["ata_smart_attributes", "table"])
+        .and_then(Value::as_array)
+        .map(|t| t.iter().collect())
+        .unwrap_or_default();
+    let ata_raw = |id: u64| {
+        ata_table
+            .iter()
+            .find(|a| a.get("id").and_then(Value::as_u64) == Some(id))
+            .and_then(|a| a.get("raw").and_then(|r| r.get("value")).and_then(Value::as_u64))
+    };
+    let a = &mut h.attributes;
+    a.temperature_c = int(&["temperature", "current"])
+        .or_else(|| nvme.and_then(|l| l.get("temperature")).and_then(Value::as_i64));
+    a.power_on_hours = num(&["power_on_time", "hours"]).or_else(|| nvme_num("power_on_hours"));
+    a.power_cycles = num(&["power_cycle_count"]).or_else(|| nvme_num("power_cycles"));
+    a.reallocated_sectors = ata_raw(5);
+    a.pending_sectors = ata_raw(197);
+    a.offline_uncorrectable = ata_raw(198);
+    a.nvme_percentage_used = nvme_num("percentage_used");
+    a.nvme_available_spare_pct = nvme_num("available_spare");
+    a.nvme_available_spare_threshold_pct = nvme_num("available_spare_threshold");
+    a.nvme_media_errors = nvme_num("media_errors");
+    a.nvme_critical_warning = nvme_num("critical_warning");
+    a.nvme_unsafe_shutdowns = nvme_num("unsafe_shutdowns");
+    a.scsi_grown_defects = num(&["scsi_grown_defect_list"]);
+
+    if exit_status < 0 {
+        return unavailable(h, "smartctl was killed before it finished (timeout)".into());
+    }
+    let identity = [h.model.clone(), text(&["scsi_vendor"]), text(&["model_family"])];
+    if let Some(v) = identity.iter().flatten().find(|t| is_virtual_disk_model(t)) {
+        h.state = SmartState::UnsupportedVirtual;
+        h.detail = Some(format!("virtual disk ({v}): there is no physical drive to read SMART from"));
+        return h;
+    }
+    let messages: Vec<String> = get(&["smartctl", "messages"])
+        .and_then(Value::as_array)
+        .map(|m| {
+            m.iter()
+                .filter_map(|x| x.get("string").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let first_message = || messages.first().cloned().unwrap_or_else(|| "no message".into());
+    if exit_status & SMARTCTL_BIT_CMDLINE != 0 {
+        return unavailable(h, format!("smartctl did not accept the command line: {}", first_message()));
+    }
+    if exit_status & SMARTCTL_BIT_OPEN_FAILED != 0 {
+        let asleep = messages.iter().any(|m| {
+            let u = m.to_ascii_uppercase();
+            u.contains("STANDBY") || u.contains("SLEEP")
+        });
+        if asleep {
+            h.state = SmartState::Standby;
+            h.detail = Some("drive is asleep; not woken (-n standby), checked again later".into());
+            return h;
+        }
+        return unavailable(h, format!("smartctl could not open or identify the device: {}", first_message()));
+    }
+    if get(&["smart_support", "available"]).and_then(Value::as_bool) == Some(false) {
+        return unavailable(h, "the device lacks SMART support".into());
+    }
+    if get(&["smart_support", "enabled"]).and_then(Value::as_bool) == Some(false) {
+        return unavailable(h, "SMART is disabled on the drive".into());
+    }
+
+    let mut failing = Vec::new();
+    let mut warning = Vec::new();
+    if exit_status & SMARTCTL_BIT_DISK_FAILING != 0 {
+        failing.push("smartctl reports the disk is FAILING".to_string());
+    }
+    if h.smart_passed == Some(false) {
+        failing.push("overall health self-assessment FAILED".to_string());
+    }
+    if exit_status & SMARTCTL_BIT_PREFAIL_NOW != 0 {
+        failing.push("a prefail attribute is at or below its threshold now".to_string());
+    }
+    for attr in &ata_table {
+        let name = attr.get("name").and_then(Value::as_str).unwrap_or("attribute");
+        let id = attr.get("id").and_then(Value::as_u64).unwrap_or(0);
+        match attr.get("when_failed").and_then(Value::as_str) {
+            Some("now") => failing.push(format!("attribute {name} ({id}) is at or below its threshold now")),
+            Some("past") => warning.push(format!("attribute {name} ({id}) was at or below its threshold in the past")),
+            _ => {}
+        }
+    }
+    let a = h.attributes.clone();
+    if let Some(cw) = a.nvme_critical_warning {
+        if cw & NVME_CRITICAL_FAILING_BITS != 0 {
+            failing.push(format!("NVMe critical warning 0x{cw:02x}"));
+        }
+        if cw & NVME_CRITICAL_TEMPERATURE_BIT != 0 {
+            warning.push("NVMe critical warning: temperature above threshold".to_string());
+        }
+    }
+    if let (Some(spare), Some(threshold)) = (a.nvme_available_spare_pct, a.nvme_available_spare_threshold_pct) {
+        if spare < threshold {
+            failing.push(format!("NVMe available spare {spare}% is below its threshold {threshold}%"));
+        }
+    }
+    if exit_status & SMARTCTL_BIT_THRESHOLD_PAST != 0 {
+        warning.push("an attribute crossed its threshold in the past".to_string());
+    }
+    if exit_status & SMARTCTL_BIT_ERROR_LOG != 0 {
+        warning.push("the device error log has entries".to_string());
+    }
+    if exit_status & SMARTCTL_BIT_SELFTEST_LOG != 0 {
+        warning.push("the self-test log has errors".to_string());
+    }
+    let mut count = |v: Option<u64>, what: &str| {
+        if let Some(n) = v.filter(|n| *n > 0) {
+            warning.push(format!("{n} {what}"));
+        }
+    };
+    count(a.reallocated_sectors, "reallocated sectors");
+    count(a.pending_sectors, "pending sectors");
+    count(a.offline_uncorrectable, "offline uncorrectable sectors");
+    count(a.nvme_media_errors, "media errors");
+    count(a.scsi_grown_defects, "grown defects (SCSI grown defect list)");
+    if let Some(used) = a.nvme_percentage_used.filter(|u| *u >= SMART_NVME_WEAR_WARN_PCT) {
+        warning.push(format!("NVMe endurance {used}% used"));
+    }
+    let limit = if h.protocol == SmartProtocol::Nvme {
+        SMART_TEMP_WARN_C_NVME
+    } else {
+        SMART_TEMP_WARN_C_ATA
+    };
+    if let Some(t) = a.temperature_c.filter(|t| *t >= limit) {
+        warning.push(format!("temperature {t} °C (warning at {limit} °C)"));
+    }
+
+    let note = (exit_status & SMARTCTL_BIT_COMMAND_FAILED != 0)
+        .then(|| "note: some smartctl command failed (exit bit 2); the data shown was read".to_string());
+    h.state = if !failing.is_empty() {
+        SmartState::Failing
+    } else if !warning.is_empty() {
+        SmartState::Warning
+    } else if h.smart_passed == Some(true) || nvme.is_some() {
+        SmartState::Healthy
+    } else {
+        let why = match &note {
+            Some(n) => format!("no SMART health data in smartctl's output; {n}"),
+            None => "no SMART health data in smartctl's output".to_string(),
+        };
+        return unavailable(h, why);
+    };
+    h.reasons = failing.into_iter().chain(warning).collect();
+    h.detail = note;
+    h
 }
 
 #[cfg(test)]

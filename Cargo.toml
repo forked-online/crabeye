@@ -5,6 +5,7 @@ members = [
     "crates/crabeye-agent",
     "crates/crabeye-hub",
     "crates/crabeye-sim",
+    "crates/crabeye-sec-helper",
 ]
 # Tauri shell builds separately (native webkit2gtk / Android NDK deps).
 exclude = ["apps/ui/src-tauri"]

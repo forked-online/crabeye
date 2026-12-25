@@ -1,0 +1,526 @@
+//! Firewall: backend detection, UFW / nftables parsing, the exact argv of
+//! every change, snapshot -> apply -> verify -> restore, confirm, rollback,
+//! the pending list and the sweeper.
+
+mod support;
+
+use serde_json::{json, Value};
+use support::*;
+
+const NOW: i64 = 1_766_000_000_000;
+const BASE: &[&str] = &[
+    "allow 22/tcp",
+    "allow 2222/tcp",
+    "allow in on tailscale0",
+    "allow 80,443/tcp",
+    "allow from 10.0.0.0/8 to any port 5432 proto tcp comment 'crabeye:earlier'",
+];
+const USER_RULES: &str = "*filter\n### tuple ### allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in\nCOMMIT\n";
+const USER6_RULES: &str = "*filter\n### tuple ### allow tcp 22 ::/0 any ::/0 in\nCOMMIT\n";
+
+fn sshd(sb: &mut Sandbox) {
+    sb.fake("sshd", vec![rule(&["-T"], "port 22\nport 2222\naddressfamily any\n")]);
+}
+
+/// UFW active, default deny, BASE rules; `extra` rules first (they win).
+fn ufw_sandbox(extra: Vec<Value>) -> Sandbox {
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sshd(&mut sb);
+    std::fs::write(sb.path("/etc/ufw/user.rules"), USER_RULES).expect("user.rules");
+    std::fs::write(sb.path("/etc/ufw/user6.rules"), USER6_RULES).expect("user6.rules");
+    let mut rules = extra;
+    rules.push(rule(&["status", "verbose"], &ufw_status("deny")));
+    rules.push(in_state(rule(&["show", "added"], &show_added(BASE)), "initial"));
+    rules.push(then(rule(&["reload"], "Firewall reloaded\n"), "initial"));
+    sb.fake("ufw", rules);
+    sb
+}
+
+fn apply(sb: &Sandbox, id: &str, change: Value) -> Value {
+    sb.call(json!({
+        "op":"FirewallApply","change_id":id,"change":change,
+        "protected":{"hub":["100.85.184.35"],"operators":["198.51.100.20"]},
+        "timeout_ms":60000
+    }))
+}
+
+fn add(rule: Value) -> Value {
+    json!({"op":"AddRule","rule":rule})
+}
+
+fn spec(action: &str, proto: &str, port: Option<(u16, u16)>, source: Option<&str>, iface: Option<&str>) -> Value {
+    json!({
+        "action":action,"proto":proto,
+        "port":port.map(|(s,e)| json!({"start":s,"end":e})),
+        "source":source,"interface":iface
+    })
+}
+
+fn mutating_ufw_calls(sb: &Sandbox) -> Vec<Vec<String>> {
+    sb.calls("ufw")
+        .into_iter()
+        .map(|c| c.args)
+        .filter(|a| !matches!(a.first().map(String::as_str), Some("status" | "show")))
+        .collect()
+}
+
+fn with_line(line: &str) -> String {
+    let mut lines: Vec<&str> = BASE.to_vec();
+    lines.push(line);
+    show_added(&lines)
+}
+
+fn files(sb: &Sandbox) -> (String, String) {
+    (
+        std::fs::read_to_string(sb.path("/etc/ufw/user.rules")).expect("user.rules"),
+        std::fs::read_to_string(sb.path("/etc/ufw/user6.rules")).expect("user6.rules"),
+    )
+}
+
+#[test]
+fn ufw_status_parses_rules_ids_managed_and_protected() {
+    let mut sb = Sandbox::new();
+    sshd(&mut sb);
+    sb.fake(
+        "ufw",
+        vec![
+            rule(&["status", "verbose"], &ufw_status("deny")),
+            rule(
+                &["show", "added"],
+                &show_added(&[
+                    "allow OpenSSH",
+                    "allow 80,443/tcp",
+                    "allow 22/tcp",
+                    "allow in on tailscale0",
+                    "allow from 10.0.0.0/8 to any port 5432 proto tcp comment 'crabeye:abc'",
+                    "deny 6000:6007/tcp",
+                    "allow from 2001:db8::/32 to any port 443 proto tcp",
+                    "allow 22/tcp",
+                    "allow out 53",
+                    "limit proto tcp from any to any port 2222",
+                ]),
+            ),
+        ],
+    );
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    let st = ok_result(&resp);
+    assert_eq!(st["state"], "Available");
+    assert_eq!(st["backend"], "Ufw");
+    assert_eq!(st["active"], true);
+    assert_eq!(st["default_incoming"], "deny");
+    assert_eq!(st["ssh_ports"], json!([22, 2222]));
+    assert_eq!(st["ssh_port_source"], "SshdT");
+    assert_eq!(st["chains"], json!([{"id":"ufw","policy":"deny","managed":false}]));
+    let rules = st["rules"].as_array().expect("rules");
+    assert_eq!(rules.len(), 9, "the (v6) twin of allow 22/tcp folds: {rules:?}");
+    let ids: Vec<&str> = rules.iter().map(|r| r["id"].as_str().expect("id")).collect();
+    assert_eq!(ids, ["ufw:1", "ufw:2", "ufw:3", "ufw:4", "ufw:5", "ufw:6", "ufw:7", "ufw:8", "ufw:9"]);
+    assert_eq!(rules[0]["spec"], Value::Null, "app profile");
+    assert_eq!(rules[0]["raw"], "allow OpenSSH");
+    assert_eq!(rules[1]["spec"], Value::Null, "multiport");
+    assert_eq!(rules[2]["spec"], spec("allow", "tcp", Some((22, 22)), None, None));
+    assert!(rules[2]["protected_reason"].as_str().unwrap_or_default().contains("SSH"));
+    assert_eq!(rules[3]["spec"], spec("allow", "any", None, None, Some("tailscale0")));
+    assert!(rules[3]["protected_reason"].as_str().unwrap_or_default().contains("tailnet"));
+    assert_eq!(rules[4]["spec"], spec("allow", "tcp", Some((5432, 5432)), Some("10.0.0.0/8"), None));
+    assert_eq!(rules[4]["managed"], true);
+    assert_eq!(rules[4]["family"], "V4");
+    assert_eq!(rules[5]["spec"], spec("deny", "tcp", Some((6000, 6007)), None, None));
+    assert_eq!(rules[5]["managed"], false);
+    assert_eq!(rules[6]["family"], "V6");
+    assert_eq!(rules[7]["spec"], Value::Null, "outgoing rules are not modelled");
+    assert_eq!(rules[8]["spec"], spec("limit", "tcp", Some((2222, 2222)), None, None));
+    assert_eq!(st["unparsed_rules"], 3);
+    assert_eq!(st["pending"], Value::Null);
+}
+
+#[test]
+fn backend_detection_and_degraded_states() {
+    // UFW inactive, nft present -> nftables (no input chains: no firewall).
+    let mut sb = Sandbox::new();
+    sb.fake("ufw", vec![rule(&["status", "verbose"], "Status: inactive\n")]);
+    sb.fake("nft", vec![rule(&["-j", "list", "ruleset"], r#"{"nftables":[{"metainfo":{"version":"1.0.9"}}]}"#)]);
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    let st = ok_result(&resp);
+    assert_eq!(st["backend"], "Nftables");
+    assert_eq!(st["active"], false);
+    assert!(st["warnings"].as_array().expect("w").iter().any(|w| w == "no firewall filters incoming traffic"));
+    assert_eq!(st["ssh_port_source"], "Default");
+    assert_eq!(st["ssh_ports"], json!([22]));
+
+    // Neither tool.
+    let sb = Sandbox::new();
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    let st = ok_result(&resp);
+    assert_eq!(st["backend"], "None");
+    assert_eq!(st["state"], "Unavailable");
+    assert!(st["warnings"].as_array().expect("w").iter().any(|w| w == "no firewall filters incoming traffic"));
+    let resp = apply(&sb, "chg-none", add(spec("allow", "tcp", Some((443, 443)), None, None)));
+    assert_eq!(error_kind(&resp), "unavailable");
+
+    // UFW refuses (not root), no nft -> Restricted.
+    let mut sb = Sandbox::new();
+    sb.fake("ufw", vec![rule_exit(&["status", "verbose"], "", "ERROR: You need to be root to run this script\n", 1)]);
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    assert_eq!(ok_result(&resp)["state"], "Restricted");
+    let resp = apply(&sb, "chg-r", add(spec("allow", "tcp", Some((443, 443)), None, None)));
+    assert_eq!(error_kind(&resp), "restricted");
+
+    // sshd -T unavailable: the config files decide.
+    let sb = Sandbox::new();
+    std::fs::write(sb.path("/etc/ssh/sshd_config"), "Include /etc/ssh/sshd_config.d/*.conf\nPort 22\n# Port 99\nMatch User x\n  Port 7777\n").expect("cfg");
+    std::fs::create_dir_all(sb.path("/etc/ssh/sshd_config.d")).expect("dir");
+    std::fs::write(sb.path("/etc/ssh/sshd_config.d/10-port.conf"), "ListenAddress [::]:2200\nListenAddress 0.0.0.0:2201\n").expect("dropin");
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    let st = ok_result(&resp);
+    assert_eq!(st["ssh_port_source"], "Config");
+    assert_eq!(st["ssh_ports"], json!([22, 2200, 2201]));
+}
+
+#[test]
+fn add_allow_then_confirm_keeps_the_change() {
+    let sb = ufw_sandbox(vec![
+        then(
+            json!({
+                "args":["allow","proto","tcp","from","any","to","any","port","8443","comment","crabeye:chg-allow"],
+                "stdout":"Rule added\nRule added (v6)\n",
+                "write":[{"path": "PLACEHOLDER", "content": "changed\n"}]
+            }),
+            "added",
+        ),
+        in_state(rule(&["show", "added"], &with_line("allow proto tcp from any to any port 8443 comment 'crabeye:chg-allow'")), "added"),
+    ]);
+    // The add rewrites user.rules like UFW does.
+    let mut script: Value = serde_json::from_str(&std::fs::read_to_string(sb.bin.join("ufw.script.json")).expect("s")).expect("j");
+    script["rules"][0]["write"][0]["path"] = json!(sb.path("/etc/ufw/user.rules"));
+    std::fs::write(sb.bin.join("ufw.script.json"), script.to_string()).expect("w");
+
+    let resp = apply(&sb, "chg-allow", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    let r = ok_result(&resp);
+    assert_eq!(r["kind"], "Applied", "{resp}");
+    assert_eq!(r["change_id"], "chg-allow");
+    assert_eq!(r["backend"], "Ufw");
+    assert_eq!(r["applied_at_unix_ms"], NOW);
+    assert_eq!(r["deadline_unix_ms"], NOW + 60_000);
+    assert_eq!(r["timeout_ms"], 60_000);
+    assert_eq!(r["remaining_ms"], 60_000);
+    assert_eq!(
+        mutating_ufw_calls(&sb),
+        vec![vec!["allow", "proto", "tcp", "from", "any", "to", "any", "port", "8443", "comment", "crabeye:chg-allow"]]
+    );
+    let pending = sb.state_dir().join("pending/chg-allow");
+    assert!(pending.join("record.json").is_file());
+    assert_eq!(std::fs::read_to_string(pending.join("ufw-user.rules")).expect("snap"), USER_RULES);
+
+    // The status shows the pending change; a second change is refused.
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    assert_eq!(ok_result(&resp)["pending"]["change_id"], "chg-allow");
+    let resp = apply(&sb, "chg-second", add(spec("allow", "tcp", Some((9000, 9000)), None, None)));
+    assert_eq!(error_kind(&resp), "denied");
+    assert!(error_message(&resp).contains("awaiting confirmation"));
+
+    let resp = sb.call(json!({"op":"FirewallConfirm","change_id":"chg-allow"}));
+    let r = ok_result(&resp);
+    assert_eq!(r["kind"], "Resolved");
+    assert_eq!(r["outcome"], "confirmed");
+    assert!(!pending.exists(), "snapshot and record are gone after a confirm");
+    assert_eq!(files(&sb).0, "changed\n", "the change is kept");
+
+    let resp = sb.call(json!({"op":"FirewallPendingList"}));
+    let r = ok_result(&resp);
+    assert_eq!(r["pending"], json!([]));
+    assert_eq!(r["resolved"][0]["change_id"], "chg-allow");
+    let resp = sb.call(json!({"op":"FirewallAck","change_id":"chg-allow"}));
+    ok_result(&resp);
+    let resp = sb.call(json!({"op":"FirewallAck","change_id":"chg-allow"}));
+    ok_result(&resp);
+    let resp = sb.call(json!({"op":"FirewallPendingList"}));
+    assert_eq!(ok_result(&resp)["resolved"], json!([]));
+}
+
+#[test]
+fn deny_is_prepended_and_rollback_restores_files_byte_for_byte() {
+    let mut sb = ufw_sandbox(vec![]);
+    let user_rules = sb.path("/etc/ufw/user.rules");
+    let mut rules = vec![
+        then(
+            json!({
+                "args":["prepend","deny","proto","tcp","from","203.0.113.0/24","to","any","port","8080","comment","crabeye:chg-deny"],
+                "stdout":"Rule inserted\n",
+                "write":[{"path": user_rules, "content": "denied!\n"}]
+            }),
+            "added",
+        ),
+        in_state(rule(&["show", "added"], &with_line("deny proto tcp from 203.0.113.0/24 to any port 8080 comment 'crabeye:chg-deny'")), "added"),
+    ];
+    rules.push(rule(&["status", "verbose"], &ufw_status("deny")));
+    rules.push(in_state(rule(&["show", "added"], &show_added(BASE)), "initial"));
+    rules.push(then(rule(&["reload"], "Firewall reloaded\n"), "initial"));
+    sb.fake("ufw", rules);
+    let resp = apply(&sb, "chg-deny", add(spec("deny", "tcp", Some((8080, 8080)), Some("203.0.113.0/24"), None)));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    assert_eq!(files(&sb).0, "denied!\n");
+
+    sb.now_ms = Some(NOW + 5_000);
+    let resp = sb.call(json!({"op":"FirewallRollback","change_id":"chg-deny","cause":"operator"}));
+    let r = ok_result(&resp);
+    assert_eq!(r["outcome"], "rolled_back_by_operator");
+    assert!(r["message"].as_str().unwrap_or_default().contains("previous rules restored"));
+    assert_eq!(files(&sb), (USER_RULES.to_string(), USER6_RULES.to_string()), "byte-identical");
+    assert_eq!(mutating_ufw_calls(&sb).last().cloned(), Some(vec!["reload".to_string()]));
+    assert!(!sb.state_dir().join("pending/chg-deny").exists());
+    // Confirm after the rollback: not_found, says it was resolved.
+    let resp = sb.call(json!({"op":"FirewallConfirm","change_id":"chg-deny"}));
+    assert_eq!(error_kind(&resp), "not_found");
+    assert!(error_message(&resp).contains("already resolved"));
+}
+
+#[test]
+fn delete_and_default_use_the_strict_argv() {
+    let sb = ufw_sandbox(vec![
+        then(
+            rule(&["--force", "delete", "allow", "proto", "tcp", "from", "10.0.0.0/8", "to", "any", "port", "5432", "comment", "crabeye:earlier"], "Rule deleted\n"),
+            "deleted",
+        ),
+        in_state(rule(&["show", "added"], &show_added(&BASE[..4])), "deleted"),
+    ]);
+    let resp = apply(
+        &sb,
+        "chg-del",
+        json!({"op":"DeleteRule","rule_id":"ufw:5","rule":spec("allow","tcp",Some((5432,5432)),Some("10.0.0.0/8"),None)}),
+    );
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    assert_eq!(
+        mutating_ufw_calls(&sb),
+        vec![vec!["--force", "delete", "allow", "proto", "tcp", "from", "10.0.0.0/8", "to", "any", "port", "5432", "comment", "crabeye:earlier"]]
+    );
+
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sshd(&mut sb);
+    sb.fake(
+        "ufw",
+        vec![
+            then(rule(&["default", "deny", "incoming"], "Default incoming policy changed to 'deny'\n"), "deny"),
+            in_state(rule(&["status", "verbose"], &ufw_status("deny")), "deny"),
+            rule(&["status", "verbose"], &ufw_status("allow")),
+            rule(&["show", "added"], &show_added(BASE)),
+        ],
+    );
+    let resp = apply(&sb, "chg-default", json!({"op":"SetDefaultIncoming","policy":"deny"}));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    assert_eq!(mutating_ufw_calls(&sb), vec![vec!["default", "deny", "incoming"]]);
+}
+
+#[test]
+fn lockout_changes_are_refused_before_any_change() {
+    let sb = ufw_sandbox(vec![]);
+    for (change, needle) in [
+        (add(spec("deny", "tcp", Some((22, 22)), None, None)), "would deny SSH"),
+        (add(spec("deny", "tcp", Some((2222, 2222)), Some("203.0.113.0/24"), None)), "would deny SSH"),
+        (add(spec("reject", "tcp", Some((2000, 3000)), None, None)), "would deny SSH"),
+        (add(spec("deny", "any", None, None, None)), "would deny SSH"),
+        (add(spec("deny", "any", None, None, Some("tailscale0"))), "tailscale0"),
+        (add(spec("deny", "any", None, None, Some("lo"))), "never deny traffic on lo"),
+        (add(spec("deny", "udp", Some((53, 53)), Some("100.64.0.0/10"), None)), "protected source"),
+        (add(spec("deny", "tcp", Some((8080, 8080)), Some("198.51.100.0/24"), None)), "operator"),
+        (json!({"op":"DeleteRule","rule_id":"ufw:1","rule":spec("allow","tcp",Some((22,22)),None,None)}), "foreign rule"),
+        (json!({"op":"DeleteRule","rule_id":"ufw:9","rule":spec("allow","tcp",Some((22,22)),None,None)}), "no longer exists"),
+        (json!({"op":"DeleteRule","rule_id":"ufw:5","rule":spec("allow","tcp",Some((5433,5433)),Some("10.0.0.0/8"),None)}), "changed since"),
+    ] {
+        let resp = apply(&sb, "chg-x", change.clone());
+        assert_eq!(error_kind(&resp), "denied", "{change}: {resp}");
+        assert!(error_message(&resp).contains(needle), "{change}: {resp}");
+    }
+    assert!(mutating_ufw_calls(&sb).is_empty(), "{:?}", mutating_ufw_calls(&sb));
+    let pending: Vec<_> = std::fs::read_dir(sb.state_dir().join("pending")).expect("dir").collect();
+    assert!(pending.is_empty());
+}
+
+#[test]
+fn a_failed_apply_is_restored_and_reported() {
+    // The tool fails.
+    let sb = ufw_sandbox(vec![rule_exit(&["allow", "proto", "tcp", "from", "any", "to", "any", "port", "8443", "comment", "crabeye:chg-fail"], "", "ERROR: Bad port\n", 1)]);
+    let resp = apply(&sb, "chg-fail", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    let r = ok_result(&resp);
+    assert_eq!(r["kind"], "Resolved");
+    assert_eq!(r["outcome"], "apply_failed");
+    let msg = r["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("ERROR: Bad port") && msg.ends_with("previous rules restored"), "{msg}");
+    assert!(!sb.state_dir().join("pending/chg-fail").exists());
+    assert_eq!(files(&sb), (USER_RULES.to_string(), USER6_RULES.to_string()));
+
+    // The tool says yes but the rule is not there afterwards.
+    let sb = ufw_sandbox(vec![rule(&["allow", "proto", "tcp", "from", "any", "to", "any", "port", "8443", "comment", "crabeye:chg-ghost"], "Rule added\n")]);
+    let resp = apply(&sb, "chg-ghost", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    let r = ok_result(&resp);
+    assert_eq!(r["outcome"], "apply_failed");
+    assert!(r["message"].as_str().unwrap_or_default().contains("not visible"));
+}
+
+#[test]
+fn a_failed_restore_keeps_the_record_for_the_sweeper() {
+    let mut sb = ufw_sandbox(vec![
+        rule_exit(&["allow", "proto", "tcp", "from", "any", "to", "any", "port", "8443", "comment", "crabeye:chg-stuck"], "", "ERROR: boom\n", 1),
+        rule_exit(&["reload"], "", "ERROR: problem running iptables\n", 1),
+    ]);
+    let resp = apply(&sb, "chg-stuck", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    let r = ok_result(&resp);
+    assert_eq!(r["outcome"], "rollback_failed");
+    assert!(r["message"].as_str().unwrap_or_default().contains("manual check needed"));
+    // The snapshot and the record were written before the change and stay.
+    let dir = sb.state_dir().join("pending/chg-stuck");
+    assert!(dir.join("record.json").is_file());
+    assert_eq!(std::fs::read_to_string(dir.join("ufw-user6.rules")).expect("snap"), USER6_RULES);
+    let resp = sb.call(json!({"op":"FirewallRollback","change_id":"chg-stuck","cause":"timeout"}));
+    assert_eq!(error_kind(&resp), "failed");
+    assert!(error_message(&resp).starts_with("rollback failed"));
+
+    // Later reloads work again; the sweeper restores it once the deadline passed.
+    let mut rules = vec![rule(&["status", "verbose"], &ufw_status("deny"))];
+    rules.push(rule(&["show", "added"], &show_added(BASE)));
+    rules.push(rule(&["reload"], "Firewall reloaded\n"));
+    sb.script("ufw", rules);
+    sb.now_ms = Some(NOW + 60_000 + 1_000);
+    let (code, resp) = sb.run_raw(b"", &["--sweep"]);
+    assert_eq!(code, 0, "{resp}");
+    assert!(dir.exists(), "still inside the 5 s grace: untouched");
+    sb.now_ms = Some(NOW + 60_000 + 6_000);
+    let (code, resp) = sb.run_raw(b"", &["--sweep"]);
+    assert_eq!(code, 0, "{resp}");
+    let r = ok_result(&resp);
+    assert_eq!(r["pending"], json!([]));
+    assert_eq!(r["resolved"][0]["outcome"], "rolled_back_by_sweeper");
+    assert!(!dir.exists());
+}
+
+#[test]
+fn confirm_after_the_deadline_expires_and_unknown_ids_are_not_found() {
+    let sb_rules = vec![
+        then(rule(&["allow", "proto", "udp", "from", "any", "to", "any", "port", "51820", "comment", "crabeye:chg-late"], "Rule added\n"), "added"),
+        in_state(rule(&["show", "added"], &with_line("allow proto udp from any to any port 51820 comment 'crabeye:chg-late'")), "added"),
+    ];
+    let mut sb = ufw_sandbox(sb_rules);
+    let resp = apply(&sb, "chg-late", add(spec("allow", "udp", Some((51820, 51820)), None, None)));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+
+    // The pending list recomputes the time left from the (fixed) clock.
+    sb.now_ms = Some(NOW + 45_000);
+    let resp = sb.call(json!({"op":"FirewallPendingList"}));
+    assert_eq!(ok_result(&resp)["pending"][0]["remaining_ms"], 15_000);
+    // Within the 2 s grace a confirm still works... but not after it.
+    sb.now_ms = Some(NOW + 62_500);
+    let resp = sb.call(json!({"op":"FirewallConfirm","change_id":"chg-late"}));
+    assert_eq!(error_kind(&resp), "expired");
+    let resp = sb.call(json!({"op":"FirewallPendingList"}));
+    assert_eq!(ok_result(&resp)["pending"][0]["remaining_ms"], 0);
+
+    let resp = sb.call(json!({"op":"FirewallConfirm","change_id":"chg-never"}));
+    assert_eq!(error_kind(&resp), "not_found");
+    let resp = sb.call(json!({"op":"FirewallRollback","change_id":"chg-never","cause":"timeout"}));
+    assert_eq!(error_kind(&resp), "not_found");
+}
+
+const NFT_FOREIGN: &str = r#"{"table":{"family":"inet","name":"filter","handle":1}},
+{"chain":{"family":"inet","table":"filter","name":"input","handle":1,"type":"filter","hook":"input","prio":0,"policy":"accept"}},
+{"rule":{"family":"inet","table":"filter","chain":"input","handle":4,"expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8080}},{"drop":null}]}},
+{"rule":{"family":"inet","table":"filter","chain":"input","handle":5,"expr":[{"match":{"op":"in","left":{"ct":{"key":"state"}},"right":["established","related"]}},{"accept":null}]}},
+{"table":{"family":"ip","name":"filter","handle":2}},
+{"chain":{"family":"ip","table":"filter","name":"DOCKER-USER","handle":3}}"#;
+
+const NFT_MANAGED: &str = r#"{"table":{"family":"inet","name":"crabeye_managed","handle":9}},
+{"chain":{"family":"inet","table":"crabeye_managed","name":"input","handle":1,"type":"filter","hook":"input","prio":-1,"policy":"accept"}},
+{"rule":{"family":"inet","table":"crabeye_managed","chain":"input","handle":2,"comment":"crabeye-preamble","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"lo"}},{"accept":null}]}},
+{"rule":{"family":"inet","table":"crabeye_managed","chain":"input","handle":8,"comment":"crabeye:chg-nft","expr":[{"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"dport"}},"right":8443}},{"accept":null}]}}"#;
+
+fn ruleset(parts: &[&str]) -> String {
+    let mut s = String::from(r#"{"nftables":[{"metainfo":{"version":"1.0.9","json_schema_version":1}}"#);
+    for p in parts {
+        s.push(',');
+        s.push_str(p);
+    }
+    s.push_str("]}");
+    s
+}
+
+#[test]
+fn nftables_backend_writes_only_its_own_table() {
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sshd(&mut sb);
+    let absent = "Error: No such file or directory\nlist table inet crabeye_managed\n";
+    sb.fake(
+        "nft",
+        vec![
+            in_state(rule(&["-j", "list", "ruleset"], &ruleset(&[NFT_FOREIGN])), "initial"),
+            in_state(rule(&["-j", "list", "ruleset"], &ruleset(&[NFT_FOREIGN, NFT_MANAGED])), "applied"),
+            in_state(rule_exit(&["list", "table", "inet", "crabeye_managed"], "", absent, 1), "initial"),
+            in_state(rule(&["list", "table", "inet", "crabeye_managed"], "table inet crabeye_managed {}\n"), "applied"),
+            rule(&["-c", "-f", "*"], ""),
+            in_state(then(rule(&["-f", "*"], ""), "applied"), "initial"),
+            in_state(then(rule(&["-f", "*"], ""), "initial"), "applied"),
+        ],
+    );
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    let st = ok_result(&resp);
+    assert_eq!(st["backend"], "Nftables");
+    assert_eq!(st["active"], true);
+    assert_eq!(st["default_incoming"], "allow");
+    assert_eq!(st["docker_chains"], true);
+    assert_eq!(st["nft_tables"], json!(["inet filter", "ip filter"]));
+    assert_eq!(st["chains"], json!([{"id":"nft:inet:filter:input","policy":"allow","managed":false}]));
+    assert_eq!(st["rules"][0]["id"], "nft:inet:filter:input:4");
+    assert_eq!(st["rules"][0]["spec"], spec("deny", "tcp", Some((8080, 8080)), None, None));
+    assert_eq!(st["rules"][1]["spec"], Value::Null);
+    assert_eq!(st["unparsed_rules"], 1);
+
+    // Foreign rules are never deleted.
+    let resp = apply(&sb, "chg-f", json!({"op":"DeleteRule","rule_id":"nft:inet:filter:input:4","rule":spec("deny","tcp",Some((8080,8080)),None,None)}));
+    assert_eq!(error_kind(&resp), "denied");
+
+    let resp = apply(&sb, "chg-nft", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    let calls = sb.calls("nft");
+    let check = calls.iter().position(|c| c.args.first().map(String::as_str) == Some("-c")).expect("nft -c");
+    let apply_call = calls.iter().position(|c| c.args.first().map(String::as_str) == Some("-f")).expect("nft -f");
+    assert!(check < apply_call, "nft -c runs before nft -f");
+    let path = sb.state_dir().join("pending/chg-nft/apply.nft");
+    assert_eq!(calls[apply_call].args, vec!["-f".to_string(), path.display().to_string()]);
+    let text = calls[apply_call].files[&path.display().to_string()].as_str().expect("file").to_string();
+    assert!(text.starts_with("table inet crabeye_managed\ndelete table inet crabeye_managed\ntable inet crabeye_managed {\n"), "{text}");
+    for line in [
+        "type filter hook input priority filter - 1; policy accept;",
+        "iifname \"lo\" accept comment \"crabeye-preamble\"",
+        "ct state established,related accept comment \"crabeye-preamble\"",
+        "iifname \"tailscale0\" accept comment \"crabeye-preamble\"",
+        "ip saddr 100.64.0.0/10 accept comment \"crabeye-preamble\"",
+        "ip6 saddr fd7a:115c:a1e0::/48 accept comment \"crabeye-preamble\"",
+        "tcp dport { 22, 2222 } accept comment \"crabeye-preamble\"",
+        "tcp dport 8443 accept comment \"crabeye:chg-nft\"",
+    ] {
+        assert!(text.contains(line), "{line} in {text}");
+    }
+    assert!(!text.contains("inet filter") && !text.contains("ip filter"), "other tables untouched");
+    assert!(sb.state_dir().join("pending/chg-nft/nft-absent").exists(), "the table did not exist before");
+
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    let st = ok_result(&resp);
+    let managed: Vec<&Value> = st["rules"].as_array().expect("r").iter().filter(|r| r["chain"] == "nft:inet:crabeye_managed:input").collect();
+    assert_eq!(managed.len(), 2);
+    assert!(managed[0]["protected_reason"].as_str().unwrap_or_default().contains("preamble"));
+    assert_eq!(managed[0]["managed"], false);
+    assert_eq!(managed[1]["id"], "nft:inet:crabeye_managed:input:8");
+    assert_eq!(managed[1]["managed"], true);
+
+    // Rollback: the table did not exist, so the restore only deletes it.
+    let resp = sb.call(json!({"op":"FirewallRollback","change_id":"chg-nft","cause":"hub_lost"}));
+    assert_eq!(ok_result(&resp)["outcome"], "rolled_back_hub_lost", "{resp}");
+    let calls = sb.calls("nft");
+    let restore = calls.iter().rev().find(|c| c.args.first().map(String::as_str) == Some("-f")).expect("restore");
+    let text = restore.files.values().next().and_then(Value::as_str).expect("restore file");
+    assert_eq!(text, "table inet crabeye_managed\ndelete table inet crabeye_managed\n");
+    for c in sb.calls("nft") {
+        assert!(!c.args.iter().any(|a| a == "filter" || a == "flush" || a == "delete"), "{:?}", c.args);
+    }
+}

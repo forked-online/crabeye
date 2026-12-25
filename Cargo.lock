@@ -370,6 +370,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabeye-sec-helper"
+version = "0.1.0"
+dependencies = [
+ "crabeye-agent",
+ "crabeye-proto",
+ "nix",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "crabeye-sim"
 version = "0.1.0"
 dependencies = [

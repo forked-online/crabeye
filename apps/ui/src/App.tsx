@@ -79,6 +79,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [outcome, setOutcome] = useState<AuditEntry | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [dispatchError, setDispatchError] = useState<string | null>(null);
   const live = useRef<LiveConnection | null>(null);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedId;
@@ -93,7 +94,10 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   );
 
   const refreshAudit = useCallback(() => {
-    api.listAudit().then(setAudit, fail);
+    api.listAudit().then((a) => {
+      setAudit(a);
+      setError(null); // the hub answered again
+    }, fail);
   }, [api, fail]);
 
   // Initial load + live socket.
@@ -107,6 +111,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       onOpen: () => {
         setConnected(true);
         setEverConnected(true);
+        // Audit events broadcast while the socket was down were missed.
+        refreshAudit();
       },
       onClose: () => setConnected(false),
       onMessage: (msg) => {
@@ -158,6 +164,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   async function dispatch(choice: { signal: Signal; reason: string }) {
     if (!target || !node) return;
     setBusy(true);
+    setDispatchError(null);
     try {
       const entry = await api.submitAction(node.id, {
         request: { kind: "SignalProcess", pid: target.pid, start_time_ticks: target.start_time_ticks, signal: choice.signal },
@@ -173,7 +180,9 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       }
       refreshAudit();
     } catch (e) {
-      fail(e);
+      const status = (e as { status?: number }).status;
+      if (status === undefined) setDispatchError(e instanceof Error ? e.message : String(e));
+      else fail(e);
     } finally {
       setBusy(false);
     }
@@ -225,7 +234,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                       node.host_info?.tailscale_ip ?? "no Tailscale IP",
                       node.host_info ? `${node.host_info.os_name} · kernel ${node.host_info.kernel}` : null,
                       v ? `Load ${v.load_1m.toFixed(2)} · ${v.load_5m.toFixed(2)} · ${v.load_15m.toFixed(2)}` : null,
-                      stale ? "Hub disconnected: showing the last snapshot" : node.online ? "On-demand stream active (2s)" : "Node offline",
+                      stale ? "Hub disconnected: showing the last snapshot" : !everConnected ? "Waiting for the live hub connection" : node.online ? "On-demand stream active (2s)" : "Node offline",
                     ]
                       .filter(Boolean)
                       .join(" · ")}
@@ -233,7 +242,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                 </div>
               </div>
               {procs ? (
-                <ProcessPermissionsTable processes={procs.processes} visibility={procs.visibility} onStop={(p) => { setOutcome(null); setTarget(p); }} />
+                <ProcessPermissionsTable processes={procs.processes} visibility={procs.visibility} onStop={(p) => { setOutcome(null); setDispatchError(null); setTarget(p); }} />
               ) : (
                 <div className="empty">{node.online ? "Waiting for the first process snapshot from the agent…" : "This node is offline; no live process stream."}</div>
               )}
@@ -251,10 +260,12 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           process={target}
           busy={busy}
           outcome={outcome}
+          error={dispatchError}
           onConfirm={dispatch}
           onClose={() => {
             setTarget(null);
             setOutcome(null);
+            setDispatchError(null);
           }}
         />
       )}

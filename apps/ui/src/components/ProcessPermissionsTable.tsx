@@ -64,7 +64,7 @@ function haystack(p: ProcessInfo, skipCaps: string[] = []): string {
     p.group,
     cgroupLabel(p.cgroup_owner),
     p.risk_tier,
-    ...p.cap_eff.filter((c) => !skipCaps.includes(c)),
+    ...orderCaps(p.cap_eff).filter((c) => !skipCaps.includes(c)),
     ...p.listening_ports.map((l) => `${l.bind_addr}:${l.port} ${l.exposure}`),
   ]
     .join(" ")

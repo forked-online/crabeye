@@ -27,7 +27,12 @@ pub async fn handler(
     };
     let node = match st.db.authenticate_agent(token) {
         Ok(Some(n)) => n,
-        _ => return unauthorized(),
+        Ok(None) => return unauthorized(),
+        Err(e) => {
+            // A database fault is not a bad token: log it so it can be told apart.
+            tracing::error!("agent authentication failed on a database error: {e}");
+            return unauthorized();
+        }
     };
     ws.max_message_size(MAX_WS_FRAME_BYTES)
         .max_frame_size(MAX_WS_FRAME_BYTES)
@@ -75,12 +80,12 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
         }
     };
     let now = now_ms();
-    if st
-        .db
-        .record_hello(&node.id, &host_info, &capabilities, now)
-        .is_err()
-        || st.db.set_online(&node.id, true, now).is_err()
-    {
+    if let Err(e) = st.db.record_hello(&node.id, &host_info, &capabilities, now) {
+        tracing::error!(node = %node.name, "could not record Hello, closing: {e}");
+        return;
+    }
+    if let Err(e) = st.db.set_online(&node.id, true, now) {
+        tracing::error!(node = %node.name, "could not mark node online, closing: {e}");
         return;
     }
     let welcome = HubMessage::Welcome {
@@ -88,6 +93,11 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
         vitals_interval_ms: st.opts.vitals_interval_ms,
     };
     let Some(welcome) = text(&welcome) else {
+        log_db_err(
+            "mark node offline",
+            &node.name,
+            st.db.set_online(&node.id, false, now_ms()),
+        );
         return;
     };
     if sink.send(welcome).await.is_err() {

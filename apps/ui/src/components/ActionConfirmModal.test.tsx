@@ -70,6 +70,8 @@ describe("ActionConfirmModal", () => {
     const { rerender } = render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={onClose} />);
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
+    // A real backdrop click is a press and release on the backdrop.
+    fireEvent.mouseDown(screen.getByTestId("modal-backdrop"));
     fireEvent.click(screen.getByTestId("modal-backdrop"));
     expect(onClose).toHaveBeenCalledTimes(2);
     // A click inside the dialog is not a backdrop click.
@@ -77,6 +79,7 @@ describe("ActionConfirmModal", () => {
     expect(onClose).toHaveBeenCalledTimes(2);
     rerender(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={onClose} />);
     fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.mouseDown(screen.getByTestId("modal-backdrop"));
     fireEvent.click(screen.getByTestId("modal-backdrop"));
     expect(onClose).toHaveBeenCalledTimes(2);
   });

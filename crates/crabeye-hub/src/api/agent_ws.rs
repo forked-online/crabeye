@@ -20,10 +20,10 @@ pub async fn handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(token) = bearer(&headers) else {
+    let Some(token) = bearer(&headers).map(str::to_string) else {
         return unauthorized();
     };
-    let node = match st.db.authenticate_agent(token) {
+    let node = match st.db(move |db| db.authenticate_agent(&token)).await {
         Ok(Some(n)) => n,
         Ok(None) => return unauthorized(),
         // A database fault is not a bad token: 503 (logged), so the agent keeps its token and retries.
@@ -52,18 +52,24 @@ fn log_db_err<T>(what: &str, node: &str, r: Result<T, crate::db::DbError>) {
     }
 }
 
+async fn set_online(st: &AppState, node: &NodeRow, online: bool) -> Result<(), crate::db::DbError> {
+    let id = node.id.clone();
+    st.db(move |db| db.set_online(&id, online, now_ms())).await
+}
+
 async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
 
     // 1. Hello (bounded wait).
     let hello = tokio::time::timeout(st.opts.hello_timeout, stream.next()).await;
-    let (host_info, capabilities) = match hello {
+    let (host_info, capabilities, protocol_version) = match hello {
         Ok(Some(Ok(Message::Text(t)))) => match decode::<AgentMessage>(t.as_str()) {
             Ok(AgentMessage::Hello {
                 host_info,
                 capabilities,
+                protocol_version,
                 ..
-            }) => (host_info, capabilities),
+            }) => (host_info, capabilities, protocol_version),
             _ => {
                 tracing::warn!(node = %node.name, "first frame was not Hello; closing");
                 return;
@@ -74,12 +80,15 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
             return;
         }
     };
-    let now = now_ms();
-    if let Err(e) = st.db.record_hello(&node.id, &host_info, &capabilities, now) {
+    let id = node.id.clone();
+    if let Err(e) = st
+        .db(move |db| db.record_hello(&id, &host_info, &capabilities, now_ms()))
+        .await
+    {
         tracing::error!(node = %node.name, "could not record Hello, closing: {e}");
         return;
     }
-    if let Err(e) = st.db.set_online(&node.id, true, now) {
+    if let Err(e) = set_online(&st, &node, true).await {
         tracing::error!(node = %node.name, "could not mark node online, closing: {e}");
         return;
     }
@@ -88,25 +97,19 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
         vitals_interval_ms: st.opts.vitals_interval_ms,
     };
     let Some(welcome) = text(&welcome) else {
-        log_db_err(
-            "mark node offline",
-            &node.name,
-            st.db.set_online(&node.id, false, now_ms()),
-        );
+        log_db_err("mark node offline", &node.name, set_online(&st, &node, false).await);
         return;
     };
     if sink.send(welcome).await.is_err() {
-        log_db_err(
-            "mark node offline",
-            &node.name,
-            st.db.set_online(&node.id, false, now_ms()),
-        );
+        log_db_err("mark node offline", &node.name, set_online(&st, &node, false).await);
         return;
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<HubMessage>();
-    let conn_id = st.broker.register_agent(&node.id, tx);
-    st.publish_fleet();
+    let conn_id = st
+        .broker
+        .register_agent_with_protocol(&node.id, tx, protocol_version);
+    st.publish_fleet().await;
     tracing::info!(node = %node.name, "agent online");
 
     let mut shutdown = st.shutdown.clone();
@@ -150,8 +153,9 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                     Ok(AgentMessage::Vitals(v)) => {
                         if v.ts_unix_ms.saturating_sub(last_persist_ms) >= st.opts.vitals_persist_every_ms {
                             last_persist_ms = v.ts_unix_ms;
-                            log_db_err("persist vitals", &node.name, st.db.insert_vitals(&node.id, &v));
-                            log_db_err("mark node online", &node.name, st.db.set_online(&node.id, true, now_ms()));
+                            let (id, sample) = (node.id.clone(), v.clone());
+                            log_db_err("persist vitals", &node.name, st.db(move |db| db.insert_vitals(&id, &sample)).await);
+                            log_db_err("mark node online", &node.name, set_online(&st, &node, true).await);
                         }
                         st.broker.on_vitals(&node.id, v);
                     }
@@ -161,13 +165,18 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                     Ok(AgentMessage::ActionResult(r)) => {
                         st.broker.on_action_result(r);
                     }
-                    // Phase 2 frames: broker routing lands with the hub milestone.
-                    Ok(AgentMessage::CapabilitiesChanged { .. }
-                        | AgentMessage::SystemdUnits(_)
-                        | AgentMessage::DockerSnapshot(_)
-                        | AgentMessage::LogBatch(_)
-                        | AgentMessage::ContainerStats(_)
-                        | AgentMessage::StreamError { .. }) => {}
+                    Ok(AgentMessage::CapabilitiesChanged { capabilities }) => {
+                        let id = node.id.clone();
+                        log_db_err("record capabilities", &node.name, st.db(move |db| db.set_capabilities(&id, &capabilities)).await);
+                        st.publish_fleet().await;
+                    }
+                    Ok(AgentMessage::SystemdUnits(s)) => st.broker.on_units(&node.id, s),
+                    Ok(AgentMessage::DockerSnapshot(s)) => st.broker.on_docker(&node.id, s),
+                    Ok(AgentMessage::LogBatch(b)) => st.broker.on_log_batch(&node.id, b),
+                    Ok(AgentMessage::ContainerStats(s)) => st.broker.on_stats(&node.id, s),
+                    Ok(AgentMessage::StreamError { topic, message }) => {
+                        st.broker.on_stream_error(&node.id, topic, message);
+                    }
                     Err(e) => {
                         tracing::warn!(node = %node.name, "invalid agent frame: {e}");
                         break;
@@ -178,12 +187,8 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
     }
 
     if st.broker.unregister_agent(&node.id, conn_id) {
-        log_db_err(
-            "mark node offline",
-            &node.name,
-            st.db.set_online(&node.id, false, now_ms()),
-        );
-        st.publish_fleet();
+        log_db_err("mark node offline", &node.name, set_online(&st, &node, false).await);
+        st.publish_fleet().await;
         tracing::info!(node = %node.name, "agent offline");
     }
     let _ = tokio::time::timeout(Duration::from_secs(1), sink.close()).await;

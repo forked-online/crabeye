@@ -3,4 +3,6 @@
 Read this; open a record in `decisions/` only when you need the detail.
 Newest first, one line per file in `decisions/`: `- YYYY-MM-DD [slug](decisions/YYYY-MM-DD-slug.md) — the decision in one line.`
 
+- 2026-12-25 [phase2-systemd-docker-streams](decisions/2026-12-25-phase2-systemd-docker-streams.md) — systemd via zbus and Docker via an allowlisted bollard wrapper, guardrails in the agent, refcounted on-demand streams with bounded rings and drop counters, single-use WS tickets, SQLite off the async runtime.
+
 - 2026-12-25 [architecture-and-phase1](decisions/2026-12-25-architecture-and-phase1.md) — Native Rust outbound agents + 24/7 Rust Hub (SQLite) on `agent-hub` + Tauri v2 React UI, least-privilege `AmbientCapabilities`, defense-in-depth tokens over Tailscale, Phase 1 = Process/Permissions/Vitals + guarded `SignalProcess` action with audit log.

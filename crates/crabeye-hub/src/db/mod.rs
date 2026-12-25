@@ -24,6 +24,9 @@ pub enum DbError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    /// The blocking task that ran the query panicked or was cancelled.
+    #[error("database task failed: {0}")]
+    Task(String),
 }
 
 /// Ordered schema migrations; `PRAGMA user_version` records how many ran.
@@ -73,6 +76,10 @@ CREATE TABLE audit_log (
     result_message TEXT
 );
 CREATE INDEX audit_log_created ON audit_log (created_at_ms);
+"#,
+// 2: structured verdict reports (stack restarts); NULL for Phase 1 rows.
+r#"
+ALTER TABLE audit_log ADD COLUMN result_report_json TEXT;
 "#];
 
 pub struct Db {

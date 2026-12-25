@@ -166,6 +166,15 @@ impl Db {
         Ok(())
     }
 
+    /// `CapabilitiesChanged` after `Hello` (a bus or the Docker socket came or went).
+    pub fn set_capabilities(&self, id: &str, caps: &NodeCapabilities) -> Result<(), DbError> {
+        self.conn().execute(
+            "UPDATE nodes SET capabilities_json = ?2 WHERE id = ?1",
+            params![id, serde_json::to_string(caps)?],
+        )?;
+        Ok(())
+    }
+
     pub fn set_online(&self, id: &str, online: bool, now_ms: i64) -> Result<(), DbError> {
         self.conn().execute(
             "UPDATE nodes SET online = ?2, last_seen_ms = ?3 WHERE id = ?1",

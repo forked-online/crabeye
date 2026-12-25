@@ -2,6 +2,7 @@
 
 pub mod agent_ws;
 pub mod rest;
+pub mod ticket;
 pub mod ui_ws;
 
 use std::path::PathBuf;
@@ -19,9 +20,11 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crabeye_proto::NodeSummary;
 use crabeye_proto::UiServerMessage;
+use crabeye_proto::WS_TICKET_TTL_MS;
 
 use crate::broker::Broker;
-use crate::db::Db;
+use crate::db::{Db, DbError};
+use ticket::TicketStore;
 
 /// Tunables (defaults follow the Phase 1 spec).
 #[derive(Debug, Clone)]
@@ -30,6 +33,7 @@ pub struct HubOptions {
     pub heartbeat_timeout: Duration,
     pub hello_timeout: Duration,
     pub action_timeout: Duration,
+    /// Stack restarts run one container at a time (open question Q3).
     pub action_timeout_stack: Duration,
     pub ws_ticket_ttl: Duration,
     pub ws_ticket_cap: usize,
@@ -47,9 +51,8 @@ impl Default for HubOptions {
             heartbeat_timeout: Duration::from_secs(30),
             hello_timeout: Duration::from_secs(10),
             action_timeout: Duration::from_secs(10),
-            // P2-M5 red: not used yet.
-            action_timeout_stack: Duration::from_secs(10),
-            ws_ticket_ttl: Duration::from_secs(30),
+            action_timeout_stack: Duration::from_secs(60),
+            ws_ticket_ttl: Duration::from_millis(WS_TICKET_TTL_MS),
             ws_ticket_cap: 1024,
             vitals_interval_ms: 2000,
             process_interval_ms: 2000,
@@ -66,14 +69,25 @@ pub struct AppState {
     pub broker: Arc<Broker>,
     pub opts: Arc<HubOptions>,
     pub shutdown: watch::Receiver<bool>,
+    pub tickets: Arc<TicketStore>,
 }
 
 impl AppState {
+    /// Run a synchronous rusqlite call on the blocking pool, never on the
+    /// async runtime (a busy database must not stall sockets and timers).
+    pub async fn db<T, F>(&self, f: F) -> Result<T, DbError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Db) -> Result<T, DbError> + Send + 'static,
+    {
+        run_db(self.db.clone(), f).await
+    }
+
     /// Fleet rows: registered, non-revoked nodes with live vitals. A database
     /// error is returned (and logged), never turned into an empty fleet, which
     /// would tell every UI that all nodes vanished.
-    pub fn fleet(&self) -> Result<Vec<NodeSummary>, crate::db::DbError> {
-        let nodes = self.db.list_nodes().inspect_err(|e| {
+    pub async fn fleet(&self) -> Result<Vec<NodeSummary>, DbError> {
+        let nodes = self.db(|db| db.list_nodes()).await.inspect_err(|e| {
             tracing::error!("could not list nodes for the fleet view: {e}");
         })?;
         Ok(nodes
@@ -95,11 +109,22 @@ impl AppState {
     }
 
     /// Push the current fleet to every UI; skipped (already logged) on a database error.
-    pub fn publish_fleet(&self) {
-        if let Ok(nodes) = self.fleet() {
+    pub async fn publish_fleet(&self) {
+        if let Ok(nodes) = self.fleet().await {
             self.broker.publish(UiServerMessage::Fleet { nodes });
         }
     }
+}
+
+/// [`AppState::db`] without the state (startup and background tasks).
+pub async fn run_db<T, F>(db: Arc<Db>, f: F) -> Result<T, DbError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Db) -> Result<T, DbError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || f(&db))
+        .await
+        .map_err(|e| DbError::Task(e.to_string()))?
 }
 
 /// `Authorization: Bearer <token>` value, if present.
@@ -134,8 +159,8 @@ impl FromRequestParts<AppState> for UiActor {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = bearer(&parts.headers).ok_or_else(unauthorized)?;
-        match state.db.authenticate_ui(token) {
+        let token = bearer(&parts.headers).ok_or_else(unauthorized)?.to_string();
+        match state.db(move |db| db.authenticate_ui(&token)).await {
             Ok(Some(label)) => Ok(UiActor(format!("ui-token:{label}"))),
             Ok(None) => Err(unauthorized()),
             Err(e) => Err(auth_unavailable("UI", &e)),
@@ -153,6 +178,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/nodes/{id}/vitals", get(rest::node_vitals))
         .route("/api/nodes/{id}/actions", post(rest::submit_action))
         .route("/api/audit", get(rest::list_audit))
+        .route("/api/ws-ticket", post(ticket::issue))
         .route("/api/{*rest}", any(api_not_found))
         .route("/ws/agent", get(agent_ws::handler))
         .route("/ws/ui", get(ui_ws::handler));

@@ -19,10 +19,16 @@ pub async fn serve(
     opts: HubOptions,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
-    db.mark_all_offline().map_err(std::io::Error::other)?;
+    api::run_db(db.clone(), |db| db.mark_all_offline())
+        .await
+        .map_err(std::io::Error::other)?;
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let state = AppState {
         broker: Arc::new(broker::Broker::new(opts.process_interval_ms)),
+        tickets: Arc::new(api::ticket::TicketStore::new(
+            opts.ws_ticket_ttl,
+            opts.ws_ticket_cap,
+        )),
         opts: Arc::new(opts),
         db,
         shutdown: stop_rx.clone(),
@@ -37,10 +43,10 @@ pub async fn serve(
             tokio::select! {
                 _ = tick.tick() => {
                     let cutoff = db::now_ms().saturating_sub(retention_ms);
-                    if let Ok(n) = retention_db.prune_vitals(cutoff) {
-                        if n > 0 {
-                            tracing::info!("pruned {n} vitals samples");
-                        }
+                    match api::run_db(retention_db.clone(), move |db| db.prune_vitals(cutoff)).await {
+                        Ok(n) if n > 0 => tracing::info!("pruned {n} vitals samples"),
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("could not prune vitals: {e}"),
                     }
                 }
                 _ = retention_stop.changed() => break,

@@ -1,7 +1,9 @@
-//! `/ws/ui`: live fleet push + refcounted per-node process subscriptions.
+//! `/ws/ui`: live fleet push, refcounted per-node process subscriptions and
+//! Phase 2 topic subscriptions (unit lists, Docker, logs, container stats).
 //!
-//! Browsers cannot set headers on a WebSocket, so the UI token may also be
-//! passed as `?token=` (loopback/Tailscale only; never logged).
+//! Auth: a single-use `?ticket=` from `POST /api/ws-ticket` (browsers cannot
+//! set headers on a WebSocket), or an `Authorization: Bearer` header for
+//! non-browser clients. The long-lived UI token is never accepted in the URL.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,12 +14,14 @@ use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::broadcast::error::RecvError;
 
-use crabeye_proto::{decode, encode, UiClientMessage, UiServerMessage};
+use crabeye_proto::{decode, encode, StreamTopic, UiClientMessage, UiServerMessage};
 
 use super::{auth_unavailable, bearer, unauthorized, AppState};
 
 /// UI -> Hub frames are tiny; anything bigger is hostile.
 const MAX_UI_FRAME: usize = 64 * 1024;
+/// Topic subscriptions one socket may hold at once.
+pub const MAX_TOPICS_PER_SOCKET: usize = 64;
 
 pub async fn handler(
     State(st): State<AppState>,
@@ -25,15 +29,25 @@ pub async fn handler(
     Query(q): Query<HashMap<String, String>>,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let token = bearer(&headers).or_else(|| q.get("token").map(String::as_str));
-    match token.map(|t| st.db.authenticate_ui(t)) {
-        Some(Ok(Some(_))) => {}
-        Some(Err(e)) => return auth_unavailable("UI socket", &e),
-        _ => return unauthorized(),
-    }
+    let actor = if let Some(ticket) = q.get("ticket") {
+        match st.tickets.redeem(ticket) {
+            Some(actor) => actor,
+            None => return unauthorized(),
+        }
+    } else if let Some(token) = bearer(&headers) {
+        let token = token.to_string();
+        match st.db(move |db| db.authenticate_ui(&token)).await {
+            Ok(Some(label)) => format!("ui-token:{label}"),
+            Ok(None) => return unauthorized(),
+            Err(e) => return auth_unavailable("UI socket", &e),
+        }
+    } else {
+        // `?token=` (Phase 1) is gone: tokens must not appear in URLs.
+        return unauthorized();
+    };
     ws.max_message_size(MAX_UI_FRAME)
         .max_frame_size(MAX_UI_FRAME)
-        .on_upgrade(move |socket| session(st, socket))
+        .on_upgrade(move |socket| session(st, socket, actor))
 }
 
 fn frame(msg: &UiServerMessage) -> Option<Message> {
@@ -46,10 +60,33 @@ fn frame(msg: &UiServerMessage) -> Option<Message> {
     }
 }
 
-async fn session(st: AppState, socket: WebSocket) {
+/// The `(node, topic)` a frame belongs to, if it is a topic frame.
+fn topic_of(msg: &UiServerMessage) -> Option<(&str, StreamTopic)> {
+    match msg {
+        UiServerMessage::SystemdUnits { node_id, .. } => Some((node_id, StreamTopic::SystemdUnits)),
+        UiServerMessage::DockerSnapshot { node_id, .. } => Some((node_id, StreamTopic::Docker)),
+        UiServerMessage::LogBatch { node_id, batch } => Some((
+            node_id,
+            StreamTopic::Logs {
+                source: batch.source.clone(),
+            },
+        )),
+        UiServerMessage::ContainerStats { node_id, stats } => Some((
+            node_id,
+            StreamTopic::ContainerStats {
+                id: stats.id.clone(),
+            },
+        )),
+        UiServerMessage::StreamError { node_id, topic, .. } => Some((node_id, topic.clone())),
+        _ => None,
+    }
+}
+
+async fn session(st: AppState, socket: WebSocket, actor: String) {
     let (mut sink, mut stream) = socket.split();
     let mut events = st.broker.ui_events();
     let mut subs: HashSet<String> = HashSet::new();
+    let mut topics: HashSet<(String, StreamTopic)> = HashSet::new();
     let mut ticker = tokio::time::interval(st.opts.fleet_push_every);
     let mut shutdown = st.shutdown.clone();
 
@@ -57,11 +94,18 @@ async fn session(st: AppState, socket: WebSocket) {
         let out: Option<UiServerMessage> = tokio::select! {
             _ = shutdown.changed() => break,
             // A database error skips this tick (logged in fleet()) rather than sending an empty fleet.
-            _ = ticker.tick() => st.fleet().ok().map(|nodes| UiServerMessage::Fleet { nodes }),
+            _ = ticker.tick() => st.fleet().await.ok().map(|nodes| UiServerMessage::Fleet { nodes }),
             ev = events.recv() => match ev {
                 Ok(UiServerMessage::ProcessSnapshot { ref node_id, .. }) if !subs.contains(node_id) => None,
-                Ok(msg) => Some(msg),
-                Err(RecvError::Lagged(_)) => None,
+                Ok(msg) => {
+                    let wanted = topic_of(&msg).is_none_or(|(node, topic)| topics.contains(&(node.to_string(), topic)));
+                    wanted.then_some(msg)
+                }
+                Err(RecvError::Lagged(n)) => {
+                    // Lost log batches show up in the UI as a seq gap.
+                    tracing::warn!(actor = %actor, "UI socket lagged; {n} broadcast frames skipped");
+                    None
+                }
                 Err(RecvError::Closed) => break,
             },
             incoming = stream.next() => match incoming {
@@ -80,8 +124,24 @@ async fn session(st: AppState, socket: WebSocket) {
                         }
                         None
                     }
-                    // Phase 2 topics: refcounted routing lands with the hub milestone.
-                    Ok(UiClientMessage::Subscribe { .. } | UiClientMessage::Unsubscribe { .. }) => None,
+                    Ok(UiClientMessage::Subscribe { node_id, topic }) => {
+                        let key = (node_id.clone(), topic.clone());
+                        if topics.contains(&key) {
+                            None
+                        } else if topics.len() >= MAX_TOPICS_PER_SOCKET {
+                            tracing::warn!(actor = %actor, "UI socket hit {MAX_TOPICS_PER_SOCKET} topics; subscription ignored");
+                            None
+                        } else {
+                            topics.insert(key);
+                            st.broker.subscribe_topic(&node_id, &topic)
+                        }
+                    }
+                    Ok(UiClientMessage::Unsubscribe { node_id, topic }) => {
+                        if topics.remove(&(node_id.clone(), topic.clone())) {
+                            st.broker.unsubscribe_topic(&node_id, &topic);
+                        }
+                        None
+                    }
                     Err(_) => break,
                 },
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => None,
@@ -98,5 +158,8 @@ async fn session(st: AppState, socket: WebSocket) {
 
     for node_id in subs {
         st.broker.unsubscribe(&node_id);
+    }
+    for (node_id, topic) in topics {
+        st.broker.unsubscribe_topic(&node_id, &topic);
     }
 }

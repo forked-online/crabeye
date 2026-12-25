@@ -6,6 +6,13 @@
 //   node showcase-check.mjs node-info <name>            < /api/nodes JSON  -> one JSON line
 //   node showcase-check.mjs audit <node_id>             < /api/audit JSON  -> one JSON line
 //   node showcase-check.mjs ws <ws-url> <ticket> <node_id>                 -> one JSON line
+//   node showcase-check.mjs security <ws-url> <ticket> <node_id>           -> one JSON line
+//   node showcase-check.mjs row <audit_id>              < /api/audit JSON  -> that row's status
+//
+// `security` subscribes to the Security topic, waits (15 s max) for one
+// SecuritySnapshot and prints a summary (Fail2ban jails and bans, firewall
+// backend / policy / SSH ports / managed, foreign and protected rules,
+// Effective Exposure classes).
 //
 // `ws` subscribes to SystemdUnits, Docker, the nginx.service journal and the
 // blog-web-1 container log on <node_id>, waits (15 s max) for a unit snapshot,
@@ -43,6 +50,9 @@ if (mode === "node-id" || mode === "node-info") {
         systemd_system: n.capabilities?.systemd_system,
         systemd_user: n.capabilities?.systemd_user,
         docker: n.capabilities?.docker,
+        sec_helper: n.capabilities?.sec_helper ?? "Unavailable",
+        fail2ban: n.capabilities?.fail2ban,
+        firewall: n.capabilities?.firewall,
       }),
     );
   }
@@ -65,8 +75,71 @@ if (mode === "audit") {
   process.exit(0);
 }
 
-if (mode !== "ws") fail("usage: showcase-check.mjs node-id|node-info|audit|ws ...");
+if (mode === "row") {
+  const [id] = args;
+  const row = (await stdinJson()).find((r) => r.id === id);
+  console.log(row ? row.status : "missing");
+  process.exit(0);
+}
 
+if (mode === "security") {
+  const [base, ticket, nodeId] = args;
+  if (!base || !ticket || !nodeId) fail("usage: showcase-check.mjs security <ws-url> <ticket> <node_id>");
+  const ws = new WebSocket(`${base}?ticket=${encodeURIComponent(ticket)}`);
+  const timer = setTimeout(() => fail("timed out waiting for a SecuritySnapshot"), 15_000);
+  ws.onopen = () => ws.send(JSON.stringify({ type: "Subscribe", data: { node_id: nodeId, topic: { kind: "Security" } } }));
+  ws.onerror = () => fail("WebSocket refused or failed");
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(String(ev.data));
+    if (msg.data?.node_id !== nodeId) return;
+    if (msg.type === "StreamError") fail(`stream error: ${msg.data.message}`);
+    if (msg.type !== "SecuritySnapshot") return;
+    clearTimeout(timer);
+    const s = msg.data.snapshot;
+    const bans = s.fail2ban.jails.flatMap((j) => j.banned.map((b) => ({ jail: j.name, ...b })));
+    const fw = s.firewall;
+    console.log(
+      JSON.stringify({
+        helper: s.helper,
+        helper_detail: s.helper_detail,
+        f2b: {
+          state: s.fail2ban.state,
+          ban_times: s.fail2ban.ban_times,
+          jails: s.fail2ban.jails.map((j) => j.name),
+          bans: bans.map((b) => `${b.jail}:${b.ip}`),
+          with_ttl: bans.filter((b) => (b.remaining_secs ?? 0) > 0).length,
+          permanent: bans.filter((b) => b.permanent).length,
+          whitelist: s.fail2ban.whitelist.map((w) => w.cidr),
+        },
+        fw: {
+          state: fw.state,
+          backend: fw.backend,
+          active: fw.active,
+          default_incoming: fw.default_incoming,
+          ssh_ports: fw.ssh_ports,
+          ssh_port_source: fw.ssh_port_source,
+          managed: fw.rules.filter((r) => r.managed).length,
+          foreign: fw.rules.filter((r) => !r.managed).length,
+          protected: fw.rules.filter((r) => r.protected_reason).length,
+          unparsed: fw.unparsed_rules,
+          docker_chains: fw.docker_chains,
+          pending: fw.pending?.change_id ?? null,
+          warnings: fw.warnings,
+        },
+        exposure: {
+          classes: [...new Set(s.exposure.map((e) => e.class))].sort(),
+          entries: s.exposure.length,
+          uncertain_internet: s.exposure.filter((e) => e.class === "INTERNET_REACHABLE" && !e.certain).length,
+          certain_internet: s.exposure.filter((e) => e.class === "INTERNET_REACHABLE" && e.certain).length,
+        },
+      }),
+    );
+    ws.close();
+    process.exit(0);
+  };
+} else if (mode !== "ws") fail("usage: showcase-check.mjs node-id|node-info|audit|row|ws|security ...");
+
+if (mode === "ws") {
 const [base, ticket, nodeId] = args;
 if (!base || !ticket || !nodeId) fail("usage: showcase-check.mjs ws <ws-url> <ticket> <node_id>");
 
@@ -136,3 +209,4 @@ ws.onmessage = (ev) => {
   done();
 };
 ws.onerror = () => fail("WebSocket refused or failed");
+}

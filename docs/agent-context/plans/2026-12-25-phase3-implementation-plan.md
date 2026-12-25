@@ -10,8 +10,9 @@ operator-IP guard, the managed whitelist path, ROLLED_BACK, the showcase pillars
 
 Status: **P3-M1 contract locked**; **P3-M2 helper green** (`crates/crabeye-sec-helper`, 33 tests,
 `deploy/sudoers/`, sweeper units); **P3-M3 agent + hub green** (25 tests incl. a full-stack hub +
-agent + helper test). M4 (UI) and M5 (showcase + docs) are open; the matrix in section 13 says who
-owns what.
+agent + helper test); **P3-M5 showcase + docs green** (`crabeye-sim` security pillar, `demo.sh
+--showcase --check` 17 security checks, ADR `decisions/2026-12-25-phase3-security-helper.md`).
+M4 (UI, incl. the Phase 3 human tour) is open; the matrix in section 13 says who owns what.
 
 ---
 
@@ -632,6 +633,11 @@ ids, docker-proxy folding, sorting and the cap.
 - Docker: `blog-web-1` already publishes `0.0.0.0:8080` → `DOCKER_BYPASSES_UFW`; the simulated
   `postgres` binds `127.0.0.1:5432` → `LOCALHOST_ONLY`; `grafana` on the Tailscale IP → `TAILNET_ONLY`;
   a helper process listening on `0.0.0.0:9100` → `FIREWALL_BLOCKED`.
+  As built: one stand-in binary `crabeye-sim-sectool` copied under the four tool names into
+  `<sim>/sec-bin`; the simulator itself listens on `0.0.0.0:9187` (seeded foreign `deny 9187/tcp`
+  ahead of `allow in on tailscale0` → `FIREWALL_BLOCKED`; with the tailscale0 allow first it would be
+  `TAILNET_ONLY`) and `0.0.0.0:2222` (allowed → `INTERNET_REACHABLE`); prometheus on 10.0.0.5 →
+  `PRIVATE_NETWORK_ONLY`. The hub runs with `--public-ip 100.85.184.35`.
 
 `--showcase --check` gains: capabilities `sec_helper`/`fail2ban`/`firewall` Available; a Security
 snapshot with 3 jails, bans with TTLs, UFW active/deny, SSH ports 22+2222, a managed and a foreign rule
@@ -681,9 +687,9 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 
 | # | case | L | expected | owner | status / where |
 |---|---|---|---|---|---|
-| E1 | ban `127.0.0.1`, `127.9.9.9`, `::1`, `::ffff:127.0.0.1` | P,S,A,H,D | denied "loopback", nothing called | M1/M2/M3/M5 | P done `security::protected_ips_cannot_be_banned`; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs`; A done `security::agent_guards_refuse_before_the_helper_is_asked`; H done `phase3::the_hub_refuses_protected_bans_broad_whitelists_and_ssh_denies_without_dispatch` |
+| E1 | ban `127.0.0.1`, `127.9.9.9`, `::1`, `::ffff:127.0.0.1` | P,S,A,H,D | denied "loopback", nothing called | M1/M2/M3/M5 | P done `security::protected_ips_cannot_be_banned`; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs`; A done `security::agent_guards_refuse_before_the_helper_is_asked`; H done `phase3::the_hub_refuses_protected_bans_broad_whitelists_and_ssh_denies_without_dispatch`; D done `demo.sh --showcase --check` (BanIp 127.0.0.1) |
 | E2 | ban `100.64.0.1`, `100.127.255.254`, `::ffff:100.100.100.100`, `fd7a:115c:a1e0::1` | P,S,A,H | denied "Tailscale" | M1/M2/M3 | P done (same test); S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs`; A, H done (same tests) |
-| E3 | ban the hub address (also as `::ffff:` form) | P,S,A,H,D | denied "hub's address" | M1/M2/M3/M5 | P done; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs`; A done (hub address the agent sees, `::ffff:` form); H done (`--public-ip`, `::ffff:` form) |
+| E3 | ban the hub address (also as `::ffff:` form) | P,S,A,H,D | denied "hub's address" | M1/M2/M3/M5 | P done; S done `fail2ban::protected_addresses_are_never_banned_and_nothing_runs`; A done (hub address the agent sees, `::ffff:` form); H done (`--public-ip`, `::ffff:` form); D done `demo.sh --showcase --check` (BanIp of the hub `--public-ip` 100.85.184.35) |
 | E4 | ban the operator address (request peer; another open UI socket's peer) | P,H,A | denied "operator's address" | M1/M3 | P done; H done `phase3::security_actions_travel_with_the_hub_and_operator_addresses` (request peer + open UI sockets, X-Forwarded-For ignored); A done `agent_guards_refuse_before_the_helper_is_asked` |
 | E5 | ban `0.0.0.0`, `::`, `224.0.0.1`, `255.255.255.255`, `ff02::1` | P | denied "not a host/unicast" | M1 | done |
 | E6 | ban `100.128.0.1`, `100.63.255.255` (just outside CGNAT) | P | allowed | M1 | done |
@@ -709,7 +715,7 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E26 | banned list holds a non-IP token | S | skipped, counted in detail | M2 | S done (same test) |
 | E27 | protected address currently banned | S,U | `protected_reason` set, Unban allowed, UI warning | M2/M4 | S done `fail2ban::a_banned_protected_address_is_flagged`; U open (M4) |
 | E28 | `fail2ban-client` missing / server down / socket EACCES | S,A | Unavailable / Unavailable / Restricted | M2/M3 | S done `fail2ban::missing_down_and_forbidden_fail2ban_degrade`; A done `security::without_a_helper_the_snapshot_says_unavailable_and_nothing_is_spawned` |
-| E29 | deny rule on any SSH port (detected 22 and 2222), port range covering 22, every port, proto any | P,S,H,D | denied "would deny SSH" | M1/M2/M3/M5 | P done `firewall::deny_rules_never_touch_ssh_tailnet_or_loopback`; S done `firewall::lockout_changes_are_refused_before_any_change`; A done `agent_runner::the_agents_timer_rolls_a_real_helper_change_back`, `security::agent_guards_refuse_before_the_helper_is_asked`; H done `phase3::the_hub_refuses_...`, `the_security_topic_is_routed_cached_and_used_by_the_hub_guard` (cached SSH port 2222) |
+| E29 | deny rule on any SSH port (detected 22 and 2222), port range covering 22, every port, proto any | P,S,H,D | denied "would deny SSH" | M1/M2/M3/M5 | P done `firewall::deny_rules_never_touch_ssh_tailnet_or_loopback`; S done `firewall::lockout_changes_are_refused_before_any_change`; A done `agent_runner::the_agents_timer_rolls_a_real_helper_change_back`, `security::agent_guards_refuse_before_the_helper_is_asked`; H done `phase3::the_hub_refuses_...`, `the_security_topic_is_routed_cached_and_used_by_the_hub_guard` (cached SSH port 2222); D done `demo.sh --showcase --check` (deny 22/tcp, nothing reaches the simulated ufw) |
 | E30 | deny `udp 22` | P | allowed (SSH is TCP) | M1 | done `ordinary_rules_are_allowed` |
 | E31 | deny on `tailscale0` / `lo` | P,S | denied | M1/M2 | P done; S done `firewall::lockout_changes_are_refused_before_any_change` |
 | E32 | deny from `100.64.0.0/10`, `100.0.0.0/8`, a tailnet host, `127.0.0.0/8`, `::1`, `fd7a:115c:a1e0::/48`, `::ffff:100.64.0.0/106` | P | denied | M1 | done |
@@ -731,8 +737,8 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E48 | apply fails (tool exits 1) → snapshot restored, `apply_failed`, record gone | S,A,H | audit failed "previous rules restored" | M2/M3 | S done `firewall::a_failed_apply_is_restored_and_reported`; A done `security::a_failed_apply_is_a_failed_verdict_with_its_resolution` |
 | E49 | apply verify fails (rule not visible after) → restored | S | `apply_failed` | M2 | S done (same test, "not visible") |
 | E50 | restore fails → `rollback_failed`, record kept, sweeper retries | S,A | audit failed "manual check needed" | M2/M3 | S done `firewall::a_failed_restore_keeps_the_record_for_the_sweeper` (sweeper restores after the 5 s grace); A done `security::a_failing_rollback_is_retried_three_times_then_reported` |
-| E51 | confirm in time → change kept, change row succeeded, confirm row succeeded | S,A,H,D | as stated | M2/M3/M5 | S done `firewall::add_allow_then_confirm_keeps_the_change`; A done `security::a_confirmed_change_stays_and_a_second_change_waits`; H+A+S done `full_stack::firewall_changes_through_hub_agent_and_helper` |
-| E52 | no confirm → rollback at deadline (mock timer) → change row `rolled_back` | A,H,D | ROLLED_BACK, files byte-identical | M3/M5 | A done `security::an_unconfirmed_change_rolls_back_at_the_deadline_with_countdown_resyncs`, `agent_runner::the_agents_timer_rolls_a_real_helper_change_back` (byte-identical) |
+| E51 | confirm in time → change kept, change row succeeded, confirm row succeeded | S,A,H,D | as stated | M2/M3/M5 | S done `firewall::add_allow_then_confirm_keeps_the_change`; A done `security::a_confirmed_change_stays_and_a_second_change_waits`; H+A+S done `full_stack::firewall_changes_through_hub_agent_and_helper`; D done `demo.sh --showcase --check` (allow 8443 → 202 → confirm → row succeeded) |
+| E52 | no confirm → rollback at deadline (mock timer) → change row `rolled_back` | A,H,D | ROLLED_BACK, files byte-identical | M3/M5 | A done `security::an_unconfirmed_change_rolls_back_at_the_deadline_with_countdown_resyncs`, `agent_runner::the_agents_timer_rolls_a_real_helper_change_back` (byte-identical); D done `demo.sh --showcase --check` (allow 9443 unconfirmed → row rolled_back after 10 s, user.rules byte-identical) |
 | E53 | "Rollback now" → change row `rolled_back` (`rolled_back_by_operator`), rollback row succeeded | A,H,U | as stated | M3/M4 | A done `security::rollback_now_restores_and_a_later_confirm_is_too_late` |
 | E54 | hub connection drops while pending | A | immediate rollback `rolled_back_hub_lost`, resolution delivered after reconnect | M3 | A done `security::losing_the_hub_rolls_back_at_once_and_the_resolution_waits_for_an_ack`, `full_stack::firewall_changes_through_hub_agent_and_helper` (hub stopped -> files restored -> reported to the returning hub) |
 | E55 | agent restarts with an expired record / with time left | A | rollback `agent_restart` / resume with capped remaining | M3 | A done `security::an_agent_restart_rolls_back_expired_changes_and_resumes_capped_ones` |
@@ -762,7 +768,7 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E79 | UI: Delete disabled on foreign/protected rules with the reason; Add form explains a refusal before submit | U | as stated | M4 | open |
 | E80 | UI: exposure badges per class, uncertain marker, PID deep-link, Docker tab bypass badge | U | as stated | M4 | open |
 | E81 | UI: audit drawer `rolled_back` badge and firewall resolution text | U | as stated | M4 | `rolled_back` badge done in Phase 2; text open |
-| E82 | showcase: every pillar (section 10) | D | all checks pass | M5 | open |
+| E82 | showcase: every pillar (section 10) | D | all checks pass | M5 | D done `demo.sh --showcase --check` (17 security checks) + `crabeye-sim` `tests/security.rs` (4); plain `--check` adds the local Security check |
 | E83 | `describeTarget` for every Phase 3 kind | U | wording pinned | M1 | done `format.test.ts` |
 
 ## 14. Decisions taken here (to record in the Phase 3 ADR, M5)

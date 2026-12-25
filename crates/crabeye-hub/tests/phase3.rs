@@ -461,3 +461,98 @@ async fn the_security_topic_is_routed_cached_and_used_by_the_hub_guard() {
     assert_eq!(entry.status, ActionStatus::Denied);
     assert!(entry.result_message.as_deref().unwrap_or_default().contains("2222"));
 }
+
+/// Send `POST /api/nodes/{node}/actions` on a raw socket and return the socket
+/// without reading the answer: the caller drops it to walk away mid-action.
+async fn post_and_hold(hub: &Hub, request: ActionRequest) -> TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let body = serde_json::to_string(&ActionSubmission { request, reason: "walk away".into() }).expect("json");
+    let mut sock = TcpStream::connect(hub.addr).await.expect("connect");
+    let head = format!(
+        "POST /api/nodes/{}/actions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        hub.node_id,
+        hub.addr,
+        hub.ui_token,
+        body.len()
+    );
+    sock.write_all(head.as_bytes()).await.expect("head");
+    sock.write_all(body.as_bytes()).await.expect("body");
+    sock
+}
+
+/// The audit row `id` once `done` holds for it, within `wait`.
+async fn row_when(hub: &Hub, id: &str, wait: Duration, done: impl Fn(&AuditEntry) -> bool) -> Option<AuditEntry> {
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        if let Some(e) = audit_rows(hub).await.into_iter().find(|e| e.id == id) {
+            if done(&e) {
+                return Some(e);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn a_client_that_walks_away_mid_security_action_still_gets_the_verdict_audited() {
+    // Phase 2 (R3-M2) moved the pending row, dispatch, wait and finalize into
+    // a spawned task; security actions go through the same task.
+    let hub = start_hub().await;
+    let mut agent = fake_agent(&hub).await;
+    let sock = post_and_hold(&hub, ActionRequest::BanIp { jail: sshd(), ip: "203.0.113.9".parse().expect("ip") }).await;
+    let (id, request, protected) = next_security_action(&mut agent).await;
+    assert!(matches!(request, ActionRequest::BanIp { .. }));
+    assert_eq!(protected.operators, vec!["127.0.0.1".parse::<IpAddr>().expect("ip")], "the request peer still reaches the task");
+    drop(sock);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    send(&mut agent, &reply(&id, ActionStatus::Succeeded, "banned 203.0.113.9 in sshd", None)).await;
+    let e = row_when(&hub, &id, Duration::from_secs(3), |e| e.status != ActionStatus::Pending)
+        .await
+        .expect("the row is finalized, not left pending");
+    assert_eq!(e.status, ActionStatus::Succeeded, "{e:?}");
+    assert_eq!(e.result_message.as_deref(), Some("banned 203.0.113.9 in sshd"));
+}
+
+#[tokio::test]
+async fn a_client_that_walks_away_mid_firewall_apply_still_gets_the_countdown_recorded_and_the_row_finalized() {
+    // The 202 path: the agent applied the change and its timer runs. The row
+    // must carry the countdown, every UI must hear it and the hub's guard must
+    // know a change is pending, even when nobody waits for the 202 any more.
+    let hub = start_hub().await;
+    let mut agent = fake_agent(&hub).await;
+    let mut ui = ui_connect(&hub).await;
+    let sock = post_and_hold(&hub, ActionRequest::FirewallChange { change: allow(8443) }).await;
+    let (id, _, _) = next_security_action(&mut agent).await;
+    drop(sock);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Only the verdict (no separate countdown frame): the bookkeeping must come
+    // from the verdict itself, as it does for a client that stays.
+    let p = pending(&id, allow(8443), 60_000);
+    send(&mut agent, &reply(&id, ActionStatus::Pending, "applied", Some(ActionReport::FirewallPending(p.clone())))).await;
+
+    let row = row_when(&hub, &id, Duration::from_secs(3), |e| e.report.is_some()).await;
+    let row = row.expect("the pending row carries the countdown report although the client left");
+    assert_eq!(row.status, ActionStatus::Pending);
+    assert_eq!(row.report, Some(ActionReport::FirewallPending(p.clone())));
+    let got = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(3), |m| matches!(m, UiServerMessage::FirewallPending { .. })).await;
+    assert!(matches!(got, Some(UiServerMessage::FirewallPending { ref node_id, .. }) if *node_id == hub.node_id), "UIs hear the countdown");
+    let (_, second) = post(&hub, ActionRequest::FirewallChange { change: allow(9443) }, None).await.expect("join");
+    assert_eq!(second.status, ActionStatus::Denied, "the hub knows a change is pending");
+    assert!(second.result_message.as_deref().unwrap_or_default().contains("awaiting confirmation"));
+
+    // The dead-man's switch ends it: the row is finalized by the resolution.
+    let res = FirewallChangeResolution {
+        change_id: ChangeId::parse(&id).expect("id"),
+        change: allow(8443),
+        outcome: FirewallChangeOutcome::RolledBackTimeout,
+        message: "not confirmed in time; previous rules restored".into(),
+        finished_at_ms: 9_000,
+    };
+    send(&mut agent, &AgentMessage::FirewallResolved(res.clone())).await;
+    let e = row_when(&hub, &id, Duration::from_secs(3), |e| e.status != ActionStatus::Pending)
+        .await
+        .expect("the row is finalized, not left pending");
+    assert_eq!(e.status, ActionStatus::RolledBack, "{e:?}");
+    assert_eq!(e.report, Some(ActionReport::FirewallResolution(res)));
+}

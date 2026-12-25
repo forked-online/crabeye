@@ -9,4 +9,9 @@ import type { UnitRef } from "./UnitRef";
 /**
  * Extensible action request (Phases 3–4 add Fail2ban, firewall, ...).
  */
-export type ActionRequest = { "kind": "SignalProcess", pid: number, start_time_ticks: number, signal: Signal, } | { "kind": "SystemdUnit", unit: UnitRef, action: SystemdUnitAction, } | { "kind": "DockerContainer", id: ContainerId, name: string, action: DockerContainerAction, } | { "kind": "DockerStackRestart" } & DockerStackRestart;
+export type ActionRequest = { "kind": "SignalProcess", pid: number, start_time_ticks: number, signal: Signal, } | { "kind": "SystemdUnit", unit: UnitRef, action: SystemdUnitAction, } | { "kind": "DockerContainer", id: ContainerId, 
+/**
+ * Validated at decode: Docker's name charset, at most 255 characters,
+ * an optional leading '/'.
+ */
+name: string, action: DockerContainerAction, } | { "kind": "DockerStackRestart" } & DockerStackRestart;

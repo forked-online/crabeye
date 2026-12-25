@@ -41,6 +41,9 @@ pub enum ActionRequest {
     /// agent refuses when the container's current name differs.
     DockerContainer {
         id: ContainerId,
+        /// Validated at decode: Docker's name charset, at most 255 characters,
+        /// an optional leading '/'.
+        #[serde(deserialize_with = "crate::docker::de_container_name")]
         name: String,
         action: DockerContainerAction,
     },

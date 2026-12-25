@@ -17,7 +17,7 @@ pub use docker::{
     ComposeStack, ContainerId, ContainerPort, ContainerState, ContainerStats,
     DockerContainerAction, DockerContainerInfo, DockerSnapshot, DockerStackRestart,
     COMPOSE_PROJECT_LABEL, COMPOSE_PROJECT_MAX_LEN, COMPOSE_SERVICE_LABEL,
-    PROTECTED_CONTAINER_LABEL,
+    PROTECTED_CONTAINER_LABEL, CONTAINER_NAME_MAX_LEN, validate_container_name,
 };
 pub use process::{
     classify_exposure, classify_risk_tier, decode_caps, is_protected_name, CgroupOwner, Exposure,

@@ -100,6 +100,8 @@ pub enum NameError {
     BadContainerId,
     /// A compose project name must start with a letter or digit.
     BadProjectStart,
+    /// A container name must start with a letter or digit.
+    BadContainerName,
 }
 
 impl fmt::Display for NameError {
@@ -119,6 +121,9 @@ impl fmt::Display for NameError {
             }
             NameError::BadProjectStart => {
                 write!(f, "compose project name must start with a letter or digit")
+            }
+            NameError::BadContainerName => {
+                write!(f, "container name must start with a letter or digit")
             }
         }
     }

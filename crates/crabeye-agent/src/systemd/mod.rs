@@ -403,7 +403,14 @@ impl SystemdModule {
         {
             return refusal.into();
         }
-        run_job(&conn, unit, action, self.settings.job_timeout).await
+        run_job(
+            &conn,
+            unit,
+            action,
+            self.settings.call_timeout,
+            self.settings.job_timeout,
+        )
+        .await
     }
 }
 
@@ -568,39 +575,63 @@ async fn unit_info(
     }
 }
 
+/// One job: Subscribe, JobRemoved stream, the job call (each bounded by
+/// `call_timeout`), then the JobRemoved wait (bounded by `timeout`).
 async fn run_job(
     conn: &Connection,
     unit: &UnitRef,
     action: SystemdUnitAction,
+    call_timeout: Duration,
     timeout: Duration,
 ) -> Verdict {
     let verb = action.as_str();
     let name = unit.name.as_str();
-    let mgr = match ManagerProxy::new(conn).await {
-        Ok(m) => m,
-        Err(e) => return Verdict::failed(format!("{verb} {name}: {}", bus::describe(&e))),
+    let hung = |what: &str| {
+        Verdict::failed(format!(
+            "{verb} {name}: systemd did not answer {what} within {} ms (hung bus or manager); \
+             nothing was started",
+            call_timeout.as_millis()
+        ))
+    };
+    let mgr = match tokio::time::timeout(call_timeout, ManagerProxy::new(conn)).await {
+        Ok(Ok(m)) => m,
+        Ok(Err(e)) => return Verdict::failed(format!("{verb} {name}: {}", bus::describe(&e))),
+        Err(_) => return hung("the manager proxy"),
     };
     // Subscribe before the call so the job's JobRemoved cannot slip past.
-    let _ = mgr.subscribe().await;
-    let mut removed = match mgr.receive_job_removed().await {
-        Ok(s) => s,
-        Err(e) => return Verdict::failed(format!("{verb} {name}: {}", bus::describe(&e))),
+    if tokio::time::timeout(call_timeout, mgr.subscribe()).await.is_err() {
+        return hung("Subscribe");
+    }
+    let mut removed = match tokio::time::timeout(call_timeout, mgr.receive_job_removed()).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Verdict::failed(format!("{verb} {name}: {}", bus::describe(&e))),
+        Err(_) => return hung("the JobRemoved subscription"),
     };
-    let call = match action {
-        SystemdUnitAction::Start => mgr.start_unit(name, "replace").await,
-        SystemdUnitAction::Stop => mgr.stop_unit(name, "replace").await,
-        SystemdUnitAction::Restart => mgr.restart_unit(name, "replace").await,
-        SystemdUnitAction::Reload => mgr.reload_unit(name, "replace").await,
+    let call = async {
+        match action {
+            SystemdUnitAction::Start => mgr.start_unit(name, "replace").await,
+            SystemdUnitAction::Stop => mgr.stop_unit(name, "replace").await,
+            SystemdUnitAction::Restart => mgr.restart_unit(name, "replace").await,
+            SystemdUnitAction::Reload => mgr.reload_unit(name, "replace").await,
+        }
     };
-    let job = match call {
-        Ok(job) => job,
-        Err(e) if bus::is_access_denied(&e) => {
+    let job = match tokio::time::timeout(call_timeout, call).await {
+        Ok(Ok(job)) => job,
+        Ok(Err(e)) if bus::is_access_denied(&e) => {
             return Verdict::denied(format!(
                 "{verb} {unit} refused by polkit or the bus policy: {}",
                 bus::describe(&e)
             ))
         }
-        Err(e) => return Verdict::failed(format!("{verb} {unit}: {}", bus::describe(&e))),
+        Ok(Err(e)) => return Verdict::failed(format!("{verb} {unit}: {}", bus::describe(&e))),
+        // The call went out: systemd may have queued the job.
+        Err(_) => {
+            return Verdict::failed(format!(
+                "{verb} {unit}: systemd did not answer the job call within {} ms; \
+                 outcome unknown: the job may have been queued; check the unit's state",
+                call_timeout.as_millis()
+            ))
+        }
     };
     let wait = async {
         while let Some(sig) = removed.next().await {

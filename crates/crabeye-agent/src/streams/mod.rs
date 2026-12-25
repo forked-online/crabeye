@@ -65,6 +65,14 @@ pub fn too_many_log_topics_message() -> String {
     )
 }
 
+/// The message a stats topic past [`MAX_STATS_TOPICS`] gets.
+pub fn too_many_stats_topics_message() -> String {
+    format!(
+        "this agent already streams stats for {MAX_STATS_TOPICS} containers at once (its limit); \
+         collapse another container's stats and retry"
+    )
+}
+
 /// Latest-only slots for unit and Docker snapshots. A put replaces what is
 /// still waiting, so a slow hub connection holds at most one snapshot of each
 /// kind (it would otherwise queue full snapshots without bound).
@@ -269,6 +277,17 @@ impl TopicManager {
                 .count();
             if logs >= MAX_LOG_TOPICS {
                 stream_error(&self.lanes, topic, too_many_log_topics_message());
+                return;
+            }
+        }
+        if matches!(topic, StreamTopic::ContainerStats { .. }) {
+            let stats = self
+                .tasks
+                .keys()
+                .filter(|t| matches!(t, StreamTopic::ContainerStats { .. }))
+                .count();
+            if stats >= MAX_STATS_TOPICS {
+                stream_error(&self.lanes, topic, too_many_stats_topics_message());
                 return;
             }
         }

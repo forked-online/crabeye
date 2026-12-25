@@ -252,6 +252,69 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
 .connect { min-height: 100vh; display: grid; place-items: center; padding: 16px; }
 .connect-card { width: 100%; max-width: 420px; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 14px; padding: 22px; display: flex; flex-direction: column; gap: 6px; }
 
+
+/* ---- Phase 3: Security tab, Effective Exposure, dead-man's switch ---- */
+.sec-tab { gap: 14px; }
+.sec-alarm { background: var(--red-bg); border: 2px solid var(--red); color: #fecaca; border-radius: 10px; padding: 12px 16px; font-size: 13px; }
+.sec-alarm b { color: #fff; }
+.warn-list { margin: 0; padding-left: 18px; }
+.sec-chips { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.sec-chip { font-size: 11px; }
+.sec-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; align-items: start; }
+.sec-card { background: rgba(13, 20, 36, 0.55); border: 1px solid var(--border); border-radius: 12px; padding: 12px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.sec-card h4 { margin: 0; font: 700 12px var(--display); letter-spacing: 0.04em; color: var(--muted); }
+.sec-sub { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--border); padding-top: 10px; }
+.sec-form { display: flex; flex-direction: column; gap: 4px; }
+.form-row { display: flex; gap: 8px; align-items: flex-end; flex-wrap: wrap; }
+.form-row .field { margin: 0; min-width: 0; }
+.form-row .field.grow { flex: 1 1 180px; }
+.form-row .field input.narrow { width: 130px; }
+.form-btn { align-self: flex-end; }
+.field-hint.bad { color: #fca5a5; }
+.hint-fix { margin-left: 8px; }
+.sub-row td { background: var(--surface-2); padding: 6px 12px 10px; }
+.jail-toggle { font: 600 11.5px var(--mono); color: var(--accent); margin-top: 2px; }
+.ban-list, .wl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.ban-item { display: grid; grid-template-columns: minmax(150px, 1.4fr) minmax(140px, 1.2fr) minmax(90px, 0.8fr) auto; gap: 4px 12px; align-items: center; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 12px; }
+.ban-main { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; min-width: 0; }
+.ban-ip { font-weight: 600; overflow-wrap: anywhere; }
+.ban-main .prot-reason { flex-basis: 100%; margin-top: 0; }
+.wl-item { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.wl-item .btn { margin-left: auto; }
+.why { font-size: 11px; color: var(--amber); }
+.cell-actions .why { margin-top: 3px; }
+.tailnet-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; }
+.rule-text { overflow-wrap: anywhere; }
+.rule-raw { max-width: none; white-space: normal; overflow-wrap: anywhere; }
+.fam { margin-left: 6px; }
+/* Effective Exposure: one distinct style per class, most exposed first. */
+.ex-internet { background: var(--red-bg); border-color: var(--red-b); color: var(--red); }
+.ex-docker { background: rgba(249, 115, 22, 0.16); border-color: rgba(249, 115, 22, 0.55); color: #fb923c; }
+.ex-private { background: var(--violet-bg); border-color: var(--violet-b); color: var(--violet); }
+.ex-tailnet { background: var(--accent-soft); border-color: rgba(56, 189, 248, 0.4); color: var(--accent); }
+.ex-blocked { background: var(--emerald-bg); border-color: var(--emerald-b); color: var(--emerald); }
+.ex-local { background: var(--slate-bg); border-color: var(--slate-b); color: #cbd5e1; }
+.ex-unknown, .ex-uncertain { background: transparent; border: 1px dashed var(--amber-b); color: var(--amber); }
+.ex-uncertain { margin-left: 4px; }
+.chip.ex-chip { background: var(--surface); }
+.chip.ex-chip.on { box-shadow: inset 0 0 0 1px currentColor; }
+.chip.ex-internet { color: var(--red); } .chip.ex-docker { color: #fb923c; } .chip.ex-private { color: var(--violet); }
+.chip.ex-tailnet { color: var(--accent); } .chip.ex-blocked { color: var(--emerald); } .chip.ex-local { color: #cbd5e1; }
+.exp-row.ex-internet-row td:first-child, .exp-row.ex-docker-row td:first-child { box-shadow: inset 3px 0 0 currentColor; }
+.exp-row.ex-internet-row td:first-child { color: var(--red); }
+.exp-row.ex-docker-row td:first-child { color: #fb923c; }
+.cell-why { max-width: 520px; }
+.exp-explain { margin-top: 4px; font-size: 11.5px; color: #fdba74; }
+.rule-ids { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+.port-flag { margin-left: 4px; font-size: 9.5px; padding: 0 5px; }
+.fw-report { margin-top: 4px; font-size: 11.5px; color: #cbd5e1; }
+.fw-report.fw-ok span { color: var(--emerald); }
+.fw-report.fw-rolled span { color: var(--violet); }
+.fw-report.fw-bad span { color: var(--amber); }
+.fw-report.fw-pending { color: var(--accent); }
+.modal-countdown { margin: 8px 0 0; font-size: 12.5px; color: var(--amber); }
+.modal-countdown.urgent { color: var(--red); }
+
 @media (max-width: 960px) {
   .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; align-content: start; }
   aside.fleet { border-right: 0; border-bottom: 1px solid var(--border); }
@@ -259,6 +322,9 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
      before the tab's data arrives (the fleet list sits above it). */
   .shell > main { min-height: 100vh; }
   .kpis { grid-template-columns: repeat(2, 1fr); }
+}
+@media (max-width: 1200px) {
+  .sec-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Phones: keep the top bar on one tidy row and stop capability chips from
@@ -292,6 +358,14 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
   .cards-sm .cell-ports { max-width: none; }
   .cards-sm .ctr-image { max-width: none; white-space: normal; overflow-wrap: anywhere; }
   .tab kbd { display: none; }
+  .ban-item { grid-template-columns: 1fr 1fr; }
+  .ban-item .ban-main { grid-column: 1 / -1; }
+  .ban-item .btn { justify-self: start; }
+  .form-row .field, .form-row .field.grow { flex: 1 1 100%; }
+  .form-row .field input.narrow { width: 100%; }
+  .form-btn { width: 100%; }
+  .cell-why { max-width: none; }
+  .sec-card { padding: 10px; }
 }
 
 /* Touch screens: targets of at least 44 px (WCAG 2.5.5 / Apple HIG). */
@@ -301,4 +375,7 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
   .pid-link { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; padding: 0 4px; }
   .link-btn.proc-name { display: inline-flex; align-items: center; min-height: 44px; }
   .search, #reasonInput, select { min-height: 44px; }
+  .field input, .cap-more, .jail-toggle, .link-btn { min-height: 44px; }
+  .cap-more { min-width: 44px; padding: 0 10px; }
+  .link-btn, .jail-toggle { display: inline-flex; align-items: center; }
 }

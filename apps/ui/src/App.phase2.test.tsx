@@ -123,7 +123,7 @@ describe("App tab shell", () => {
     expect(tab("Processes & Permissions")).toHaveAttribute("aria-selected", "true");
   });
 
-  it("subscribes Services and Docker only while their tab is visible and follows the selected node", async () => {
+  it("subscribes Services, Docker and Security only while their tab is visible and follows the selected node", async () => {
     const api = fakeApi(NODES.map((n) => ({ ...n, online: true })));
     await boot(api);
     expect(api.topics).toEqual([]);
@@ -133,8 +133,11 @@ describe("App tab shell", () => {
     expect(api.holds("n-1", { kind: "SystemdUnits" })).toBe(false);
     expect(api.holds("n-2", { kind: "SystemdUnits" })).toBe(true);
     fireEvent.click(tab("Docker Stacks"));
-    expect(api.topics).toEqual([`n-2 {"kind":"Docker"}`]);
+    // Phase 3: the Docker tab also reads Effective Exposure (the "bypasses UFW" port badge).
+    expect([...api.topics].sort()).toEqual([`n-2 {"kind":"Docker"}`, `n-2 {"kind":"Security"}`]);
     fireEvent.click(tab("Security"));
+    expect(api.topics).toEqual([`n-2 {"kind":"Security"}`]);
+    fireEvent.click(tab("Storage & SMART"));
     expect(api.topics).toEqual([]);
   });
 

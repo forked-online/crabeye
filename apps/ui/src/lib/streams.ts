@@ -32,6 +32,8 @@ export function frameTopic(msg: UiServerMessage): { nodeId: string; topic: Strea
       return { nodeId: msg.data.node_id, topic: { kind: "Logs", source: msg.data.batch.source } };
     case "ContainerStats":
       return { nodeId: msg.data.node_id, topic: { kind: "ContainerStats", id: msg.data.stats.id } };
+    case "SecuritySnapshot":
+      return { nodeId: msg.data.node_id, topic: { kind: "Security" } };
     case "StreamError":
       return { nodeId: msg.data.node_id, topic: msg.data.topic };
     default:

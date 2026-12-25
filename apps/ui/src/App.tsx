@@ -6,6 +6,7 @@ import { ConnectScreen } from "./components/ConnectScreen";
 import { DockerTab } from "./components/DockerTab";
 import { LogPanel } from "./components/LogPanel";
 import { ServicesTab } from "./components/ServicesTab";
+import { SecurityTab } from "./components/SecurityTab";
 import { FleetOverview } from "./components/FleetOverview";
 import { ProcessPermissionsTable } from "./components/ProcessPermissionsTable";
 import type { AuditEntry } from "./types/generated/AuditEntry";
@@ -573,7 +574,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                             ? "Node offline"
                             : tab === "processes"
                               ? "On-demand stream active (2s)"
-                              : tab === "services" || tab === "docker"
+                              : tab === "services" || tab === "docker" || tab === "security"
                                 ? "Live while this tab is open"
                                 : null,
                     ]
@@ -653,16 +654,31 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                   />
                 </div>
               )}
-              {(tab === "security" || tab === "storage") && (
-                <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="tabpanel">
-                  <div className="phase-empty" data-testid={`tab-empty-${tab}`}>
-                    <h3>{tab === "security" ? "Security arrives in a later phase" : "Storage & SMART arrives in a later phase"}</h3>
-                    <p>
-                      {tab === "security"
-                        ? "Fail2ban jails and bans, firewall rules (nftables/ufw) and guarded changes with automatic rollback come in Phase 3."
-                        : "Disks, filesystems, Btrfs/ext4 usage and SMART health come in Phase 4."}
-                    </p>
-                    <p className="dim">This node reports {tab === "security" ? `fail2ban: ${node.capabilities?.fail2ban ?? "unknown"}, firewall: ${node.capabilities?.firewall ?? "unknown"}` : `storage: ${node.capabilities?.storage ?? "unknown"}`}.</p>
+              {tab === "security" && (
+                <div role="tabpanel" id="panel-security" aria-labelledby="tab-security" className="tabpanel">
+                  <SecurityTab
+                    key={node.id}
+                    nodeId={node.id}
+                    nodeName={node.name}
+                    streams={streams}
+                    actionsDisabledReason={actionsDisabledReason}
+                    unavailable={node.online ? null : "This node is offline; no live security snapshot."}
+                    pending={null}
+                    onAction={openModal}
+                    onPid={showPid}
+                    onContainer={() => {
+                      setLogs(null);
+                      selectTab("docker");
+                    }}
+                  />
+                </div>
+              )}
+              {tab === "storage" && (
+                <div role="tabpanel" id="panel-storage" aria-labelledby="tab-storage" className="tabpanel">
+                  <div className="phase-empty" data-testid="tab-empty-storage">
+                    <h3>Storage &amp; SMART arrives in a later phase</h3>
+                    <p>Disks, filesystems, Btrfs/ext4 usage and SMART health come in Phase 4.</p>
+                    <p className="dim">This node reports storage: {node.capabilities?.storage ?? "unknown"}.</p>
                   </div>
                 </div>
               )}

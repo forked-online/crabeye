@@ -3,6 +3,7 @@ import type { ActionStatus } from "../types/generated/ActionStatus";
 import type { AuditEntry } from "../types/generated/AuditEntry";
 import { clockTime, describeTarget } from "../lib/format";
 import { StackReport } from "./StackReport";
+import { FirewallReport } from "./FirewallReport";
 
 /**
  * Badge class per audit state. `rolled_back` arrives with Phase 3 (firewall
@@ -75,8 +76,9 @@ export function AuditLogDrawer({ open, blocked = false, entries, nodeNames, onCl
               <b>{a.action_type}</b> → <code>{describeTarget(a.target)}</code>
             </div>
             <div className="audit-reason">Reason: {a.reason}</div>
-            <div className="audit-msg">{a.result_message ?? "awaiting agent verdict…"}</div>
+            {(a.result_message || a.report?.kind !== "FirewallPending") && <div className="audit-msg">{a.result_message ?? "awaiting agent verdict…"}</div>}
             {a.report?.kind === "StackRestart" && <StackReport report={a.report} />}
+            <FirewallReport report={a.report} />
             <div className="audit-actor">{a.actor}</div>
           </div>
         ))}

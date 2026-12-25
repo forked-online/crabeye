@@ -399,7 +399,11 @@ fn write_resolution(ctx: &Ctx, r: &FirewallChangeResolution) -> Result<(), Helpe
 
 // ---- snapshot and restore --------------------------------------------------
 
+/// Where UFW keeps its default policies (`DEFAULT_INPUT_POLICY`).
+pub const UFW_DEFAULTS_PATH: &str = "/etc/default/ufw";
+
 const SNAP_USER: &str = "ufw-user.rules";
+const SNAP_DEFAULTS: &str = "ufw-defaults";
 const SNAP_USER6: &str = "ufw-user6.rules";
 const SNAP_SHOW: &str = "ufw-show-added.txt";
 const SNAP_NFT: &str = "nft-table.nft";
@@ -408,7 +412,11 @@ const SNAP_NFT_ABSENT: &str = "nft-absent";
 fn take_snapshot(ctx: &Ctx, backend: FirewallBackend, dir: &Path, read: &Read) -> Result<(), HelperFailure> {
     match backend {
         FirewallBackend::Ufw => {
-            for (sys, name) in [(UFW_USER_RULES_PATH, SNAP_USER), (UFW_USER6_RULES_PATH, SNAP_USER6)] {
+            for (sys, name) in [
+                (UFW_USER_RULES_PATH, SNAP_USER),
+                (UFW_USER6_RULES_PATH, SNAP_USER6),
+                (UFW_DEFAULTS_PATH, SNAP_DEFAULTS),
+            ] {
                 match std::fs::read(ctx.path(sys)) {
                     Ok(bytes) => write_synced(&dir.join(name), &bytes).map_err(io_fail("snapshot"))?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -443,10 +451,15 @@ fn rule_lines(text: &str) -> Vec<String> {
 pub fn restore(ctx: &Ctx, backend: FirewallBackend, dir: &Path) -> Result<(), String> {
     match backend {
         FirewallBackend::Ufw => {
-            for (sys, name) in [(UFW_USER_RULES_PATH, SNAP_USER), (UFW_USER6_RULES_PATH, SNAP_USER6)] {
+            for (sys, name) in [
+                (UFW_USER_RULES_PATH, SNAP_USER),
+                (UFW_USER6_RULES_PATH, SNAP_USER6),
+                (UFW_DEFAULTS_PATH, SNAP_DEFAULTS),
+            ] {
                 let target = ctx.path(sys);
+                let mode = if sys == UFW_DEFAULTS_PATH { 0o644 } else { 0o640 };
                 match std::fs::read(dir.join(name)) {
-                    Ok(bytes) => atomic_write(&target, &bytes, 0o640).map_err(|e| format!("restoring {sys}: {e}"))?,
+                    Ok(bytes) => atomic_write(&target, &bytes, mode).map_err(|e| format!("restoring {sys}: {e}"))?,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         if target.exists() {
                             std::fs::remove_file(&target).map_err(|e| format!("removing {sys}: {e}"))?;

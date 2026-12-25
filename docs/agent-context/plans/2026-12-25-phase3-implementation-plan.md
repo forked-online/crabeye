@@ -386,7 +386,9 @@ SSH ports: `sshd -T` (fixed path, needs root; lines `port N`) → `SshdT`; else 
 Order inside `FirewallApply` (all under the lock):
 1. Read fresh status; `firewall_change_refusal(change, status, protected)` → `denied`; a pending
    record already present → `denied` "another change is awaiting confirmation".
-2. Snapshot: UFW → copy `/etc/ufw/user.rules` and `/etc/ufw/user6.rules` (bytes); nftables →
+2. Snapshot: UFW → copy `/etc/ufw/user.rules`, `/etc/ufw/user6.rules` and `/etc/default/ufw`
+   (bytes; as built: the default policy lives in `/etc/default/ufw`, so a rolled-back
+   `SetDefaultIncoming` needs it, pinned by `firewall::a_default_policy_change_rolls_back_with_ufws_defaults_file`); nftables →
    `nft -j list table inet crabeye_managed` (or "absent"). Write `SEC_STATE_DIR/pending/<id>/`
    (`record.json` = `PendingFirewallChange` + backend + cause-less; snapshot files), `fsync`, before
    anything changes. Directory mode 0700 root.

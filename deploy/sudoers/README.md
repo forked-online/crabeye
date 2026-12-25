@@ -63,8 +63,9 @@ capability chip for the helper turns Available within 30 s.
   Crabeye created; one pending change at a time.
 - **Narrow writes.** Fail2ban: only `/etc/fail2ban/jail.d/99-crabeye-whitelist.local`
   (atomic, refuses a file without Crabeye's header or a symlink). UFW: rules
-  through `ufw` itself, plus `/etc/ufw/user.rules`/`user6.rules` restored
-  byte-for-byte from the snapshot on rollback. nftables: only the table
+  through `ufw` itself, plus `/etc/ufw/user.rules`/`user6.rules` and
+  `/etc/default/ufw` (the default policy) restored byte-for-byte from the
+  snapshot on rollback. nftables: only the table
   `inet crabeye_managed`. State: `/var/lib/crabeye-sec` (0700).
 - **No pickle, no socket.** Fail2ban is read with `fail2ban-client` and a
   read-only SQLite open of its database.

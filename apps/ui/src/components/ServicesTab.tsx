@@ -230,7 +230,11 @@ function UnitRow({
       <td className="cell-actions">
         <div className="row-actions">
           {VERBS.map((verb) => {
-            const isProtected = !!u.protected_reason && (verb === "stop" || verb === "restart");
+            // The agent's per-verb list (power/run-state units refuse Start too);
+            // a protected row from an older agent has no list: Stop/Restart stay off.
+            const isProtected =
+              (u.blocked_actions ?? []).includes(verb) ||
+              (!!u.protected_reason && (verb === "stop" || verb === "restart"));
             const why = disabledReason ?? (readOnly ? "read-only scope" : isProtected ? u.protected_reason : null);
             return (
               <button

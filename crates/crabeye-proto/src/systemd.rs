@@ -379,16 +379,31 @@ fn raw_stem_and_base(name: &str) -> (String, String) {
 /// [`ACTIONABLE_UNIT_TYPES`] after a non-empty stem. Case-sensitive like
 /// systemd: `nginx.SERVICE` is not a service.
 pub fn is_actionable_unit_type(name: &str) -> bool {
-    // Red: not enforced yet.
-    let _ = name;
-    true
+    ACTIONABLE_UNIT_TYPES
+        .iter()
+        .any(|t| name.len() > t.len() && name.ends_with(t))
 }
 
 /// Why `name` (raw) changes the machine's power or run state, or `None`.
 pub fn power_state_reason(name: &str) -> Option<String> {
-    // Red: not enforced yet.
-    let _ = (name, raw_stem_and_base(name));
-    None
+    let full = name.to_ascii_lowercase();
+    if let Some(p) = POWER_STATE_UNIT_PREFIXES
+        .iter()
+        .find(|p| full.starts_with(*p))
+    {
+        return Some(format!(
+            "power/run-state unit: names starting with '{p}' power off, reboot, suspend or switch the machine"
+        ));
+    }
+    let (stem, base) = raw_stem_and_base(name);
+    POWER_STATE_UNIT_STEMS
+        .iter()
+        .find(|s| stem == **s || base == **s)
+        .map(|s| {
+            format!(
+                "power/run-state unit: '{s}' powers off, reboots, suspends or switches the machine's run state"
+            )
+        })
 }
 
 /// [`unit_protection_reason`] on a raw name (an alias or dependency read from
@@ -490,9 +505,10 @@ pub const ALL_UNIT_ACTIONS: [SystemdUnitAction; 4] = [
 /// The verbs [`unit_action_refusal`] refuses for `name` (advisory for the UI
 /// in [`SystemdUnitInfo::blocked_actions`]; the agent re-checks at dispatch).
 pub fn blocked_unit_actions(name: &UnitName, extra: &[String]) -> Vec<SystemdUnitAction> {
-    // Red: not computed yet.
-    let _ = (name, extra);
-    Vec::new()
+    ALL_UNIT_ACTIONS
+        .into_iter()
+        .filter(|a| unit_action_refusal(name, *a, extra).is_some())
+        .collect()
 }
 
 #[cfg(test)]

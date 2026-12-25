@@ -336,6 +336,15 @@ if [ -n "$SHOWCASE" ]; then
   r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"sshd.service"},"action":"stop"}' 'showcase: try to stop sshd')"
   echo "  stop sshd.service -> $r"
   case "$r" in *'"status":"denied"'*'protected unit'*) check ok "SystemdUnit stop sshd.service denied by the agent" ;; *) check fail "sshd stop not denied" ;; esac
+  r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"system.slice"},"action":"stop"}' 'showcase: try to stop system.slice')"
+  echo "  stop system.slice -> $r"
+  case "$r" in *'"status":"denied"'*'only .service, .socket and .timer'*) check ok "SystemdUnit stop system.slice denied (only services, sockets and timers are actionable)" ;; *) check fail "system.slice stop not denied" ;; esac
+  r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"dbus-org.freedesktop.resolve1.service"},"action":"stop"}' 'showcase: try to stop an alias of systemd-resolved')"
+  echo "  stop dbus-org.freedesktop.resolve1.service -> $r"
+  case "$r" in *'"status":"denied"'*'alias of systemd-resolved.service'*'protected unit'*) check ok "SystemdUnit stop of the alias dbus-org.freedesktop.resolve1.service denied (resolved to protected systemd-resolved.service)" ;; *) check fail "alias stop not denied" ;; esac
+  r="$(showcase_action '{"kind":"SystemdUnit","unit":{"scope":{"kind":"System"},"name":"poweroff.target"},"action":"start"}' 'showcase: try to power off')"
+  echo "  start poweroff.target -> $r"
+  case "$r" in *'"status":"denied"'*) check ok "SystemdUnit start poweroff.target denied" ;; *) check fail "poweroff.target start not denied" ;; esac
   r="$(showcase_action '{"kind":"DockerStackRestart","project":"monitoring"}' 'showcase: restart the monitoring stack')"
   echo "  restart stack monitoring -> $r"
   case "$r" in *'"status":"succeeded"'*'monitoring-node-exporter-1'*) check ok "DockerStackRestart monitoring succeeded, protected member skipped and reported" ;; *) check fail "stack restart: $r" ;; esac
@@ -353,18 +362,18 @@ if [ -n "$SHOWCASE" ]; then
   else
     check fail "no crabeye-hub id"
   fi
-  if grep -q -e 'sshd' -e 'crabeye-hub' "$SIM/calls.log"; then
-    check fail "a protected target reached the simulator: $(cat "$SIM/calls.log")"
+  if grep -q -e 'sshd' -e 'crabeye-hub' -e 'system.slice' -e 'resolve1' -e 'systemd-resolved' -e 'poweroff' "$SIM/calls.log"; then
+    check fail "a refused target reached the simulator: $(cat "$SIM/calls.log")"
   else
-    check ok "no call for the protected unit or container reached the simulator (calls.log)"
+    check ok "no call for the protected unit, slice, alias, power target or container reached the simulator (calls.log)"
   fi
   audit="$(api "$HUB_HTTP/api/audit" | node "$ROOT/scripts/showcase-check.mjs" audit "$SHOWCASE_ID")"
   echo "  audit (vps-showcase) -> $audit"
   n_sc_ok="$(printf '%s' "$audit" | grep -o '"status":"succeeded"' | wc -l | tr -d ' ')"
   n_sc_denied="$(printf '%s' "$audit" | grep -o '"status":"denied"' | wc -l | tr -d ' ')"
   case "$audit" in *'"skipped_protected":["monitoring-node-exporter-1"]'*) report=ok ;; *) report=missing ;; esac
-  [ "$n_sc_ok" = 3 ] && [ "$n_sc_denied" = 2 ] && [ "$report" = ok ] \
-    && check ok "audit_log for vps-showcase: 3 succeeded + 2 denied, stack restart report persisted" \
+  [ "$n_sc_ok" = 3 ] && [ "$n_sc_denied" = 5 ] && [ "$report" = ok ] \
+    && check ok "audit_log for vps-showcase: 3 succeeded + 5 denied, stack restart report persisted" \
     || check fail "showcase audit counts succeeded=$n_sc_ok denied=$n_sc_denied report=$report"
 fi
 if [ "$fails" -eq 0 ]; then say "All checks passed"; else die "$fails check(s) failed"; fi

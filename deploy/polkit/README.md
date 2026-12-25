@@ -2,21 +2,60 @@
 
 `50-crabeye-systemd.rules` lets the `crabeye` system user (the agent, see
 `deploy/systemd/crabeye-agent.service`) start, stop, restart and reload systemd
-units through D-Bus without an interactive password, **except** protected
-units, which it may never stop or restart:
+units through D-Bus without an interactive password, with three exceptions:
 
-- stems (name without the type suffix, or the template base before `@`):
-  `sshd`, `ssh`, `tailscaled`, `crabeye-agent`, `crabeye-hub`, `crabeye`, `dbus`,
-  `dbus-broker`, `init`, `networkmanager`, `networking`
-- prefixes: `systemd-`, `user@`, `user-runtime-dir@`, `crabeye-`, `crabeye_`
+1. **Only `.service`, `.socket` and `.timer` units.** Slices, targets, scopes,
+   mounts, swaps, devices, paths and automounts are refused for every verb:
+   stopping `system.slice` or `user.slice` takes down everything in it (sshd,
+   tailscaled, the agent), starting a target can isolate or power off the box.
+2. **Power/run-state units are refused for every verb, start included:**
+   stems `poweroff`, `reboot`, `halt`, `kexec`, `shutdown`, `soft-reboot`,
+   `exit`, `final`, `umount`, `rescue`, `emergency`, `ctrl-alt-del`, `sleep`,
+   `suspend`, `hibernate`, `hybrid-sleep`, `suspend-then-hibernate`,
+   `system-update`, `initrd-switch-root`, and prefixes `systemd-poweroff`,
+   `systemd-reboot`, `systemd-halt`, `systemd-kexec`, `systemd-suspend`,
+   `systemd-hibernate`, `systemd-hybrid-sleep`, `systemd-soft-reboot`,
+   `systemd-exit`, `systemd-sleep`, `initrd-`.
+3. **Protected units are never stopped or restarted:**
+   - stems (name without the type suffix, or the template base before `@`):
+     `sshd`, `ssh`, `tailscaled`, `crabeye-agent`, `crabeye-hub`, `crabeye`,
+     `dbus`, `dbus-broker`, `init`, `networkmanager`, `networking`
+   - prefixes: `systemd-`, `user@`, `user-runtime-dir@`, `crabeye-`, `crabeye_`
 
-Starting or reloading a protected unit stays allowed (bringing `sshd` back up is
-the point). Everything else (`enable`, `mask`, `kill`, ...) is not granted.
+   Starting or reloading a protected unit stays allowed (bringing `sshd` back up
+   is the point). Everything else (`enable`, `mask`, `kill`, `isolate`, ...) is
+   not granted.
 
-The agent enforces the same list itself **before** any D-Bus call; this rule is
-the second layer, in case the agent is ever bypassed. A test in
-`crates/crabeye-agent/tests/systemd.rs` fails if the lists here drift from
-`crabeye-proto`.
+systemd hands polkit the unit's canonical id after alias resolution, so
+`dbus-org.freedesktop.resolve1.service` reaches this rule as
+`systemd-resolved.service` and is protected by the `systemd-` prefix.
+
+## What this rule cannot see (the agent covers it)
+
+polkit is the second, weaker layer. The agent enforces all of the above itself
+**before** any D-Bus call, and then checks things polkit never sees:
+
+- **`extra_protected_units` from the agent's config.** The rule has only the
+  built-in lists. A unit you add there is protected by the agent alone; if the
+  agent were bypassed, polkit would still let `crabeye` stop it. To make polkit
+  refuse it too, add it to `PROTECTED_STEMS` (and to the built-in list in
+  `crabeye-proto`, or the drift test fails) on your nodes.
+- **The job graph.** The agent resolves the unit (`LoadUnit`, `Id`, every
+  alias in `Names`) and refuses a start that would stop a protected unit
+  (`Conflicts=`/`ConflictedBy=`, and what requires those) or pull in a power
+  unit (`Requires=`, `Wants=`, `BindsTo=`, `Upholds=`, `Triggers=`,
+  `OnFailure=`/`OnSuccess=`, or a `FailureAction=`/`SuccessAction=`/
+  `StartLimitAction=`/`JobTimeoutAction=` other than `none`), and a stop that
+  would cascade to a protected unit (`RequiredBy=`, `BoundBy=`, `ConsistsOf=`,
+  `RequisiteOf=`, `PropagatesStopTo=`). polkit sees one unit id and one verb.
+- **User managers.** `systemctl --user` managers do not use polkit at all; for
+  user-scope units the agent's checks are the only guardrail. An agent can
+  only manage its own uid's user units.
+
+Tests: `crates/crabeye-agent/tests/systemd.rs` fails if the lists here drift
+from `crabeye-proto`, and evaluates this rule under node with a stub `polkit`
+object (`tests/support/polkit_harness.cjs`) against a table of unit/verb
+verdicts.
 
 ## Install by hand (on a node, as root)
 
@@ -25,8 +64,7 @@ install -m 0644 deploy/polkit/50-crabeye-systemd.rules /etc/polkit-1/rules.d/
 ```
 
 polkitd reloads rules on its own. Remove the file to undo. Needs systemd 226 or
-newer (polkit `unit`/`verb` details). User managers (`systemctl --user`) do not
-use polkit; an agent can only manage its own uid's user units.
+newer (polkit `unit`/`verb` details).
 
 Without this rule, the agent still lists units and reads logs (journal access
 needs the `systemd-journal` group); actions come back `denied` with the polkit

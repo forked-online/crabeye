@@ -555,7 +555,11 @@ pub fn units() -> Vec<UnitSpec> {
 
 /// systemd aliases (`Names` beyond the `Id`), like the `Alias=` the real
 /// units install. `LoadUnit` of an alias resolves to the unit.
-pub const UNIT_ALIASES: &[(SimScope, &str, &str)] = &[];
+pub const UNIT_ALIASES: &[(SimScope, &str, &str)] = &[(
+    SimScope::System,
+    "systemd-resolved.service",
+    "dbus-org.freedesktop.resolve1.service",
+)];
 
 /// The dependency properties the agent's guard reads, for one unit, shaped
 /// like systemd's default dependencies: every system service and oneshot
@@ -571,9 +575,38 @@ pub struct UnitGraph {
 }
 
 pub fn unit_graph(all: &[UnitSpec], scope: SimScope, name: &str) -> UnitGraph {
-    // Red: no graph yet.
-    let _ = (all, scope, name);
-    UnitGraph::default()
+    let mut g = UnitGraph {
+        names: std::iter::once(name.to_string())
+            .chain(
+                UNIT_ALIASES
+                    .iter()
+                    .filter(|(s, n, _)| *s == scope && *n == name)
+                    .map(|(_, _, alias)| alias.to_string()),
+            )
+            .collect(),
+        ..UnitGraph::default()
+    };
+    let Some(spec) = all.iter().find(|u| u.scope == scope && u.name == name) else {
+        return g;
+    };
+    let sliced = |u: &UnitSpec| {
+        u.scope == SimScope::System && matches!(u.kind, UnitKind::Service | UnitKind::Oneshot)
+    };
+    if sliced(spec) {
+        g.requires.push("system.slice".into());
+        g.conflicts.push("shutdown.target".into());
+    }
+    if scope == SimScope::System && name == "system.slice" {
+        g.required_by = all
+            .iter()
+            .filter(|u| sliced(u))
+            .map(|u| u.name.to_string())
+            .collect();
+    }
+    if scope == SimScope::System && name == "poweroff.target" {
+        g.requires.push("systemd-poweroff.service".into());
+    }
+    g
 }
 
 const WEB_LOG: &[LogTemplate] = &[

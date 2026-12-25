@@ -104,8 +104,14 @@ pub const SKIP_DBUS_ENV: &str = "CRABEYE_SKIP_DBUS_TESTS";
 /// The policy for a missing `dbus-daemon`: fail the test, unless the explicit
 /// opt-out [`SKIP_DBUS_ENV`]`=1` is set.
 pub fn missing_dbus_daemon(bin: &str) {
-    // Red: the old behaviour (a silent skip).
-    eprintln!("SKIP: {bin} not found; this test needs it");
+    if std::env::var(SKIP_DBUS_ENV).is_ok_and(|v| v == "1") {
+        eprintln!("SKIP: {bin} not found and {SKIP_DBUS_ENV}=1; this test needs it");
+        return;
+    }
+    panic!(
+        "{bin} not found: the D-Bus tests need it (install dbus-daemon), \
+         or set {SKIP_DBUS_ENV}=1 to skip them explicitly"
+    );
 }
 
 #[derive(Debug, Clone)]

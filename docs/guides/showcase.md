@@ -47,12 +47,15 @@ tailscale_ip = "100.88.12.34"               # must be 100.64.0.0/10 or fd7a:115c
 
 ## What the node shows
 
-**Services** (14 system + 3 user units)
+**Services** (15 system + 3 user units listed; `system.slice`, `poweroff.target`
+and `shutdown.target` are served on the bus for the guardrail's `LoadUnit` and
+dependency reads, never listed)
 
 | Unit | State | Notes |
 |---|---|---|
 | nginx, postgresql, redis-server, docker, containerd | active (running) | real helper process per MainPID, live log chatter |
 | sshd, tailscaled, crabeye-agent, systemd-journald | active (running) | **protected**: Stop/Restart refused by the agent; `crabeye-agent.service`'s MainPID is the showcase agent's own PID |
+| systemd-resolved | active (running) | **protected**; also answers to its alias `dbus-org.freedesktop.resolve1.service`, which the agent resolves (`LoadUnit` → `Id`/`Names`) and refuses to stop |
 | certbot.service | failed | starting it fails again (audit `failed`, journal shows the ACME error) |
 | apache2.service | inactive (disabled) | Start works; Reload is refused (`UnitInactive`, audit `failed`) |
 | certbot.timer, logrotate.timer | active (waiting) | timers |
@@ -94,17 +97,21 @@ container `exited`, exactly as a crash would look.
 
 ## `--showcase --check`
 
-Runs every existing demo check against `local-demo` (unchanged), then 15
+Runs every existing demo check against `local-demo` (unchanged), then 18
 showcase checks: identity and `Available` systemd_system / systemd_user /
 docker; a SystemdUnits snapshot (both scopes, sshd protected, certbot failed);
 a DockerSnapshot (both stacks, both protected containers, all four exposure
 classes); a LogBatch from the nginx journal and from blog-web-1; MainPID and
 State.Pid are real `nginx` processes; `restart nginx.service` succeeds and the
-old MainPID is gone; `stop sshd.service` is denied; `DockerStackRestart
-monitoring` succeeds and reports the skipped member; `restart blog-web-1`
-succeeds; `restart crabeye-hub` is denied; `calls.log` shows no call for either
-protected target ever reached the simulator; `audit_log` holds 3 succeeded + 2
-denied rows for the node with the stack report persisted.
+old MainPID is gone; `stop sshd.service` is denied; `stop system.slice` is
+denied (only services, sockets and timers are actionable); `stop
+dbus-org.freedesktop.resolve1.service` is denied because the agent resolves the
+alias to the protected `systemd-resolved.service`; `start poweroff.target` is
+denied; `DockerStackRestart monitoring` succeeds and reports the skipped member;
+`restart blog-web-1` succeeds; `restart crabeye-hub` is denied; `calls.log`
+shows no call for any refused target (sshd, the slice, the alias, the power
+target, crabeye-hub) ever reached the simulator; `audit_log` holds 3 succeeded +
+5 denied rows for the node with the stack report persisted.
 
 ## Safety
 

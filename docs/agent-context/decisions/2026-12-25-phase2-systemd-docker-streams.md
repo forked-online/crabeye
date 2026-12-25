@@ -89,3 +89,53 @@ shell.
 - Simulated MainPID/State.Pid values are real idle helper processes so PID
   deep-links land on real Processes rows; helpers are spawned from one
   long-lived thread because `PR_SET_PDEATHSIG` follows the spawning thread.
+
+## Addendum (2026-12-25, review round 1): unit guardrail hardening (G2-B1)
+Round 1 review found the protected-unit guardrail checked only the literal
+requested name and only Stop/Restart, while every unit type was allowed and
+Start was never checked. On a real host that let a hub user stop `system.slice`
+or `user.slice` (cascading to sshd, tailscaled and the agent), stop an alias
+(`dbus-org.freedesktop.resolve1.service` is `systemd-resolved.service`), or
+start `poweroff.target` / `systemd-reboot.service`. The polkit rule granted
+`start` on every unit and stop/restart on slices. Decisions:
+- **Type allowlist, fail closed**: only `.service`, `.socket` and `.timer` are
+  ever acted on (`ACTIONABLE_UNIT_TYPES`), for every verb, in the agent (before
+  any bus contact) and in the polkit rule. Slices, targets, scopes, mounts,
+  swaps, devices, paths and automounts are refused; a type not listed is refused.
+- **Power/run-state units refused for every verb** (`POWER_STATE_UNIT_STEMS`,
+  `POWER_STATE_UNIT_PREFIXES`): poweroff/reboot/halt/kexec/shutdown/soft-reboot/
+  exit/final/umount/rescue/emergency/ctrl-alt-del/sleep/suspend/hibernate/
+  hybrid-sleep/suspend-then-hibernate/system-update/initrd-switch-root, the
+  `systemd-{poweroff,reboot,halt,kexec,suspend*,hibernate,hybrid-sleep,
+  soft-reboot,exit,sleep}*` services and `initrd-*`. Start included.
+- **Resolve before acting** (`crabeye-agent` `systemd::guard`): `LoadUnit`,
+  then `GetAll` on the unit object. The `Id` and every `Names` entry must be
+  valid unit names, must include the requested name, and must each pass the
+  name rules; an identity that cannot be read or looks odd is refused. A
+  `NoSuchUnit` stays `failed` (the unit does not exist).
+- **Check what the job changes, not only its unit**: a start walks the units it
+  would start (`Requires`, `Requisite`, `Wants`, `BindsTo`, `Upholds`,
+  `Triggers` of units not already up) and refuses a power unit anywhere in it,
+  an `OnFailure=`/`OnSuccess=` power unit, or a `FailureAction`/
+  `SuccessAction`/`StartLimitAction`/`JobTimeoutAction` other than `none`; it
+  collects every `Conflicts`/`ConflictedBy` unit as something it would stop. A
+  stop (and the stop half of a restart) walks reverse dependencies
+  (`RequiredBy`, `RequisiteOf`, `BoundBy`, `ConsistsOf`, `PropagatesStopTo`)
+  through stopped units too, and refuses if a protected unit (built-in or
+  `extra_protected_units`) is reached. At most 256 units and 1.5 s; past either
+  the action is refused. Missing optional properties (older systemd) read as
+  empty lists; a present property of the wrong type is refused.
+- **Same rules on the user scope**, where polkit does not apply at all.
+- **Rows carry `blocked_actions`** (proto, `#[serde(default)]`): the verbs the
+  name rules refuse, so the UI disables Start on a power unit too;
+  `protected_reason` carries the power reason first. Advisory only.
+- **polkit stays the second layer**: it sees the canonical id and the verb, so
+  it enforces the type allowlist, power units and protected stop/restart; it
+  cannot see the job graph or `extra_protected_units` (documented in
+  `deploy/polkit/README.md`). A test evaluates the rule under node against a
+  verdict table, besides the list drift check.
+- **Tests cannot pass vacuously**: the D-Bus and showcase tests fail when
+  `dbus-daemon` is missing unless `CRABEYE_SKIP_DBUS_TESTS=1` is set.
+- Residual risk (KNOWN-GAPS): what a unit's own `ExecStart=` does is out of any
+  job-graph check; a `daemon-reload` between the check and the job could change
+  the graph; start-side pull-ins of already-active units are not expanded.

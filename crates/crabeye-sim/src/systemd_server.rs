@@ -11,7 +11,7 @@ use std::time::Duration;
 use zbus::Variant as Value;
 use zbus::{Connection, OwnedObjectPath};
 
-use crate::catalog::{SimScope, UnitKind};
+use crate::catalog::{unit_graph, SimScope, UnitGraph, UnitKind, UNIT_ALIASES};
 use crate::machine::{plan_unit_job, ActiveNow, JobRefusal, JobResult, Verb};
 use crate::runtime::Core;
 use crate::timefmt::now_us;
@@ -33,6 +33,14 @@ pub fn unit_path(name: &str) -> String {
         }
     }
     out
+}
+
+/// The unit an alias names (or `name` itself).
+fn canonical(scope: SimScope, name: &str) -> &str {
+    UNIT_ALIASES
+        .iter()
+        .find(|(s, _, alias)| *s == scope && *alias == name)
+        .map_or(name, |(_, unit, _)| unit)
 }
 
 fn obj(path: &str) -> OwnedObjectPath {
@@ -98,7 +106,9 @@ impl Manager {
             .collect()
     }
 
-    fn job(&self, verb: Verb, method: &str, name: &str) -> Result<OwnedObjectPath, SdError> {
+    fn job(&self, verb: Verb, method: &str, requested: &str) -> Result<OwnedObjectPath, SdError> {
+        // systemd runs a job on an alias's unit.
+        let name = canonical(self.scope, requested);
         let (kind, start_fails, now, desc) = {
             let st = self.core.state();
             let Some(u) = st
@@ -120,7 +130,7 @@ impl Manager {
             SimScope::User => "user",
         };
         self.core
-            .record_call(&format!("systemd {scope_word} {method} {name}"));
+            .record_call(&format!("systemd {scope_word} {method} {requested}"));
         let plan = plan_unit_job(kind, start_fails, now, verb).map_err(|r| match r {
             JobRefusal::UnitInactive => SdError::UnitInactive(format!(
                 "Unit {name} cannot be reloaded because it is inactive."
@@ -377,6 +387,23 @@ impl Manager {
         }
     }
 
+    /// Like systemd's: resolves an alias to its unit's path. (Real systemd
+    /// answers a `not-found` unit for an unknown name; the sim answers
+    /// NoSuchUnit, which the agent treats the same way.)
+    fn load_unit(&self, name: String) -> Result<OwnedObjectPath, SdError> {
+        let canonical = canonical(self.scope, &name);
+        let st = self.core.state();
+        if st
+            .units
+            .iter()
+            .any(|u| u.spec.scope == self.scope && u.spec.name == canonical)
+        {
+            Ok(obj(&unit_path(canonical)))
+        } else {
+            Err(SdError::NoSuchUnit(format!("Unit {name} not loaded.")))
+        }
+    }
+
     fn subscribe(&self) {}
 
     fn unsubscribe(&self) {}
@@ -434,6 +461,12 @@ struct UnitObj {
 }
 
 impl UnitObj {
+    fn graph(&self) -> UnitGraph {
+        let st = self.core.state();
+        let specs: Vec<crate::catalog::UnitSpec> = st.units.iter().map(|u| u.spec.clone()).collect();
+        unit_graph(&specs, self.scope, self.name)
+    }
+
     fn with<T: Default>(&self, f: impl FnOnce(&crate::runtime::UnitRt) -> T) -> T {
         let st = self.core.state();
         st.units
@@ -449,6 +482,61 @@ impl UnitObj {
     #[zbus(property)]
     fn id(&self) -> String {
         self.name.to_string()
+    }
+
+    #[zbus(property)]
+    fn names(&self) -> Vec<String> {
+        self.graph().names
+    }
+
+    #[zbus(property)]
+    fn requires(&self) -> Vec<String> {
+        self.graph().requires
+    }
+
+    #[zbus(property)]
+    fn conflicts(&self) -> Vec<String> {
+        self.graph().conflicts
+    }
+
+    #[zbus(property)]
+    fn required_by(&self) -> Vec<String> {
+        self.graph().required_by
+    }
+
+    #[zbus(property)]
+    fn wants(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn conflicted_by(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn bound_by(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn consists_of(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn on_failure(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn failure_action(&self) -> String {
+        "none".into()
+    }
+
+    #[zbus(property)]
+    fn success_action(&self) -> String {
+        "none".into()
     }
 
     #[zbus(property)]

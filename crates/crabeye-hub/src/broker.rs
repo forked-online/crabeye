@@ -140,6 +140,21 @@ impl Broker {
         if inner.subscribers.get(node_id).copied().unwrap_or(0) > 0 {
             let _ = tx.send(self.stream_msg(true));
         }
+        if protocol_version >= MIN_PROTOCOL_PHASE2 {
+            let mut topics: Vec<StreamTopic> = inner
+                .topic_subs
+                .iter()
+                .filter(|((n, _), c)| n == node_id && **c > 0)
+                .map(|((_, t), _)| t.clone())
+                .collect();
+            topics.sort_by_key(|t| serde_json::to_string(t).unwrap_or_default());
+            for topic in topics {
+                let _ = tx.send(HubMessage::SetStream {
+                    topic,
+                    enabled: true,
+                });
+            }
+        }
         inner.agents.insert(
             node_id.to_string(),
             AgentHandle {
@@ -152,8 +167,8 @@ impl Broker {
     }
 
     /// The protocol version the node's live connection announced.
-    pub fn agent_protocol(&self, _node_id: &str) -> Option<u32> {
-        None
+    pub fn agent_protocol(&self, node_id: &str) -> Option<u32> {
+        self.lock().agents.get(node_id).map(|a| a.protocol_version)
     }
 
     /// Remove the agent only if `conn_id` is still the live connection.
@@ -211,30 +226,162 @@ impl Broker {
         self.lock().subscribers.get(node_id).copied().unwrap_or(0)
     }
 
-    /// P2-M4 red: topic refcounting is not implemented yet.
-    pub fn subscribe_topic(&self, _node_id: &str, _topic: &StreamTopic) -> Option<UiServerMessage> {
-        None
+    /// One more UI on `(node_id, topic)`; on 0 -> 1 the agent starts it.
+    /// Returns what a late joiner gets right away: the cached snapshot or one
+    /// replay `LogBatch` (latest `seq`, current `dropped_lines`).
+    pub fn subscribe_topic(&self, node_id: &str, topic: &StreamTopic) -> Option<UiServerMessage> {
+        let mut inner = self.lock();
+        let key = (node_id.to_string(), topic.clone());
+        let count = inner.topic_subs.entry(key).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            inner.send_topic(node_id, topic, true);
+            return None;
+        }
+        match topic {
+            StreamTopic::SystemdUnits => inner.unit_cache.get(node_id).map(|s| {
+                UiServerMessage::SystemdUnits {
+                    node_id: node_id.to_string(),
+                    snapshot: s.clone(),
+                }
+            }),
+            StreamTopic::Docker => inner.docker_cache.get(node_id).map(|s| {
+                UiServerMessage::DockerSnapshot {
+                    node_id: node_id.to_string(),
+                    snapshot: s.clone(),
+                }
+            }),
+            StreamTopic::Logs { source } => inner
+                .log_replay
+                .get(&(node_id.to_string(), source.clone()))
+                .filter(|r| !r.lines.is_empty() || r.dropped > 0)
+                .map(|r| UiServerMessage::LogBatch {
+                    node_id: node_id.to_string(),
+                    batch: LogBatch {
+                        source: source.clone(),
+                        seq: r.seq,
+                        lines: r.lines.iter().cloned().collect(),
+                        dropped_lines: r.dropped,
+                    },
+                }),
+            StreamTopic::ContainerStats { .. } => None,
+        }
     }
 
-    pub fn unsubscribe_topic(&self, _node_id: &str, _topic: &StreamTopic) {}
-
-    pub fn topic_count(&self, _node_id: &str, _topic: &StreamTopic) -> usize {
-        0
+    /// One fewer UI on `(node_id, topic)`; on 1 -> 0 the agent stops it and
+    /// the caches go.
+    pub fn unsubscribe_topic(&self, node_id: &str, topic: &StreamTopic) {
+        let mut inner = self.lock();
+        let key = (node_id.to_string(), topic.clone());
+        let Some(count) = inner.topic_subs.get_mut(&key) else {
+            return;
+        };
+        if *count == 0 {
+            return;
+        }
+        *count -= 1;
+        if *count == 0 {
+            inner.topic_subs.remove(&key);
+            inner.drop_topic_cache(node_id, topic);
+            inner.send_topic(node_id, topic, false);
+        }
     }
 
+    pub fn topic_count(&self, node_id: &str, topic: &StreamTopic) -> usize {
+        self.lock()
+            .topic_subs
+            .get(&(node_id.to_string(), topic.clone()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Every `(node, topic)` with at least one subscriber.
     pub fn active_topics(&self) -> Vec<(String, StreamTopic)> {
-        Vec::new()
+        self.lock()
+            .topic_subs
+            .iter()
+            .filter(|(_, c)| **c > 0)
+            .map(|(k, _)| k.clone())
+            .collect()
     }
 
-    pub fn on_units(&self, _node_id: &str, _snapshot: SystemdUnitsSnapshot) {}
+    pub fn on_units(&self, node_id: &str, snapshot: SystemdUnitsSnapshot) {
+        {
+            let mut inner = self.lock();
+            if !inner.subscribed(node_id, &StreamTopic::SystemdUnits) {
+                return;
+            }
+            inner.unit_cache.insert(node_id.to_string(), snapshot.clone());
+        }
+        let _ = self.ui_tx.send(UiServerMessage::SystemdUnits {
+            node_id: node_id.to_string(),
+            snapshot,
+        });
+    }
 
-    pub fn on_docker(&self, _node_id: &str, _snapshot: DockerSnapshot) {}
+    pub fn on_docker(&self, node_id: &str, snapshot: DockerSnapshot) {
+        {
+            let mut inner = self.lock();
+            if !inner.subscribed(node_id, &StreamTopic::Docker) {
+                return;
+            }
+            inner.docker_cache.insert(node_id.to_string(), snapshot.clone());
+        }
+        let _ = self.ui_tx.send(UiServerMessage::DockerSnapshot {
+            node_id: node_id.to_string(),
+            snapshot,
+        });
+    }
 
-    pub fn on_log_batch(&self, _node_id: &str, _batch: LogBatch) {}
+    pub fn on_log_batch(&self, node_id: &str, batch: LogBatch) {
+        {
+            let mut inner = self.lock();
+            let topic = StreamTopic::Logs {
+                source: batch.source.clone(),
+            };
+            if !inner.subscribed(node_id, &topic) {
+                return;
+            }
+            let replay = inner
+                .log_replay
+                .entry((node_id.to_string(), batch.source.clone()))
+                .or_default();
+            replay.lines.extend(batch.lines.iter().cloned());
+            while replay.lines.len() > LOG_REPLAY_LINES {
+                replay.lines.pop_front();
+            }
+            replay.seq = batch.seq;
+            replay.dropped = batch.dropped_lines;
+        }
+        let _ = self.ui_tx.send(UiServerMessage::LogBatch {
+            node_id: node_id.to_string(),
+            batch,
+        });
+    }
 
-    pub fn on_stats(&self, _node_id: &str, _stats: ContainerStats) {}
+    pub fn on_stats(&self, node_id: &str, stats: ContainerStats) {
+        let topic = StreamTopic::ContainerStats {
+            id: stats.id.clone(),
+        };
+        if !self.lock().subscribed(node_id, &topic) {
+            return;
+        }
+        let _ = self.ui_tx.send(UiServerMessage::ContainerStats {
+            node_id: node_id.to_string(),
+            stats,
+        });
+    }
 
-    pub fn on_stream_error(&self, _node_id: &str, _topic: StreamTopic, _message: String) {}
+    pub fn on_stream_error(&self, node_id: &str, topic: StreamTopic, message: String) {
+        if !self.lock().subscribed(node_id, &topic) {
+            return;
+        }
+        let _ = self.ui_tx.send(UiServerMessage::StreamError {
+            node_id: node_id.to_string(),
+            topic,
+            message,
+        });
+    }
 
     pub fn on_vitals(&self, node_id: &str, v: HostVitals) {
         self.lock().vitals.insert(node_id.to_string(), v);

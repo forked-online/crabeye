@@ -436,7 +436,7 @@ contract tests in this commit.
 | E10 | no / unknown / wrong-case suffix (`sshd`, `.service`, `nginx.Service`) | P | `MissingUnitType` | done `rejects_missing_or_unknown_type_suffix` |
 | E11 | `\x2d`-escaped and `-.slice` units from D-Bus | A | skipped, counted in `skipped_invalid_names` | A done `tests/systemd.rs::snapshot_lists_units_with_pids_and_skips_invalid_names` (fake lists `\x2d` and `-.service` names: skipped, counted 2) |
 | E12 | journalctl argv per scope (system; user == agent uid; other uid) | A | exactly the argv in 3.3; no shell; name is one arg | A done `tests/systemd.rs::journal_argv_per_scope_is_exact_and_shell_free` |
-| E13 | journalctl missing / permission error | A | `StreamError` with group hint | A message done `journal_permission_failure_names_the_group`; missing binary at stream time with M4 streams |
+| E13 | journalctl missing / permission error | A | `StreamError` with group hint | A done `journal_permission_failure_names_the_group` (message), `tests/streams.rs::a_missing_journalctl_becomes_one_error`, `a_failing_command_reports_its_stderr`, `set_stream_starts_and_stops_topics` (StreamError on the lane) |
 | E14 | user scope uid: action on a scope the agent did not probe | A | denied "scope not managed by this agent" | A done `tests/systemd.rs::a_scope_the_agent_did_not_probe_is_denied` |
 | E15 | user bus of another uid | A | `Restricted` with both uids | A done (Q1: read-only) `another_uids_user_bus_is_read_only` (agent uid injected), `a_user_bus_that_rejects_our_credentials_is_restricted` (ANONYMOUS-only bus) |
 | E16 | system bus socket missing | A | `systemd_system` Unavailable, no error log spam | A done `tests/systemd.rs::missing_system_bus_is_unavailable` |
@@ -459,17 +459,17 @@ contract tests in this commit.
 | E33 | docker socket missing / refused / EACCES | A | Unavailable / Unavailable / Restricted | A done `tests/docker.rs::missing_and_refused_sockets_are_unavailable`, `eacces_on_the_docker_socket_is_restricted` (skips as root) |
 | E34 | allowlist: no create/exec/rm/run reachable | P,A | no such verb decodes; fake fallback route never hit; source grep | P done; A done `tests/docker.rs::only_allowlisted_docker_calls_exist_in_the_agent` (source scan) + every fake test asserts the fallback route was never hit |
 | E35 | port exposure on bindings (0.0.0.0, ::, 127.0.0.1, ::1, 100.64/10, 192.168, garbage) | P | Public/Public/Loopback/Loopback/Tailscale/PrivateLan/Public | done `binding_exposure_reuses_phase1_classifier`; A done `snapshot_maps_rows_ports_protection_and_stacks` (0.0.0.0, ::, 127.0.0.1, Tailscale, unpublished) |
-| E36 | log ring overflow | A | oldest dropped, `dropped_lines` exact, newest kept | A to do (`ring.rs`) |
-| E37 | ring byte cap with long lines | A | drops by bytes too | A to do |
+| E36 | log ring overflow | A | oldest dropped, `dropped_lines` exact, newest kept | A done `tests/streams.rs::ring_drops_oldest_past_the_line_cap_and_counts_exactly` |
+| E37 | ring byte cap with long lines | A | drops by bytes too | A done `tests/streams.rs::ring_drops_by_bytes_too` |
 | E38 | line > 8 KiB, multibyte boundary | P | cut on char boundary, `truncated` | done `truncation_*` |
-| E39 | batch frame size ≤ 64 KiB incl. worst-case escaping (`\u0001` lines) | A | every encoded frame ≤ 65536 | A to do (`batcher.rs`) |
-| E40 | batch cadence 100 ms | A | no frame sooner than 100 ms after the previous (paused time) | A to do |
-| E41 | slow consumer (bounded lane full) | A | memory bounded, drops counted | A to do |
-| E42 | initial tail 200 lines | A | argv `-n 200` / `tail=200`; first batches carry them | A to do |
-| E43 | refcount 0→1 sends SetStream true once; 2 UIs; 1→0 sends false and stops the stream | H,A | exactly one start/stop; agent kills journalctl child | H/A to do |
+| E39 | batch frame size ≤ 64 KiB incl. worst-case escaping (`\u0001` lines) | A | every encoded frame ≤ 65536 | A done `tests/streams.rs::batches_never_exceed_64_kib_even_with_worst_case_escaping` |
+| E40 | batch cadence 100 ms | A | no frame sooner than 100 ms after the previous (paused time) | A done `tests/streams.rs::batches_leave_at_most_every_100ms` (paused time) |
+| E41 | slow consumer (bounded lane full) | A | memory bounded, drops counted | A done `tests/streams.rs::a_slow_consumer_bounds_memory_and_counts_drops` (every line delivered or counted) |
+| E42 | initial tail 200 lines | A | argv `-n 200` / `tail=200`; first batches carry them | A done `journal_argv_per_scope_is_exact_and_shell_free` (`-n 200`), `the_initial_tail_of_200_lines_arrives_in_the_first_batches_in_order`, `docker_topics_stream_snapshots_logs_and_rate_limited_stats` (`tail=200`) |
+| E43 | refcount 0→1 sends SetStream true once; 2 UIs; 1→0 sends false and stops the stream | H,A | exactly one start/stop; agent kills journalctl child | H done `tests/broker.rs::topics::topic_refcount_sends_set_stream_only_on_zero_crossings`; A done `tests/streams.rs::set_stream_starts_and_stops_topics`, `dropping_a_log_stream_kills_its_child`; H e2e with M5 |
 | E44 | UI socket drops while subscribed | H | topics released (refcount back to 0) | H to do |
-| E45 | agent reconnects while topics are subscribed | H | SetStream true re-sent for each | H to do |
-| E46 | late joiner on an active log topic | H | replay batch ≤ 200 lines | H to do |
+| E45 | agent reconnects while topics are subscribed | H | SetStream true re-sent for each | H done `tests/broker.rs::topics::a_reconnecting_agent_gets_every_subscribed_topic_again` |
+| E46 | late joiner on an active log topic | H | replay batch ≤ 200 lines | H done `tests/broker.rs::topics::late_joiners_get_the_cached_snapshot_and_a_log_replay` |
 | E47 | `seq` gap | U | "lines lost in transit" notice | U to do |
 | E48 | Phase 1 agent (protocol 1) gets a Phase 2 action | H | audit pending→failed "agent too old", nothing sent, session stays up | H to do |
 | E49 | Phase 1 `capabilities_json` row decodes | P | defaults Unavailable | done `phase1_capabilities_json_still_decodes` |

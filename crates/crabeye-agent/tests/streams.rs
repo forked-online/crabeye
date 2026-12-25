@@ -201,7 +201,12 @@ async fn a_slow_consumer_bounds_memory_and_counts_drops() {
     }
     task.abort();
     let first = batch(&frames[0]);
-    assert_eq!(first.lines[0].text, "line 0");
+    assert_eq!(
+        first.lines[0].text,
+        format!("line {}", first.dropped_lines),
+        "the oldest lines were dropped, the rest kept in order"
+    );
+    assert!(first.dropped_lines >= 10_000 - 2000, "the ring held at most 2000 lines");
     let last = batch(frames.last().expect("frames"));
     let received: usize = frames.iter().map(|f| batch(f).lines.len()).sum();
     assert_eq!(

@@ -513,6 +513,9 @@ describe("ActionConfirmModal for Phase 2 targets", () => {
     };
     render(<ActionConfirmModal nodeName="vps-showcase" target={t} busy={false} outcome={null} onConfirm={onConfirm} onClose={() => {}} />);
     expect(screen.getByLabelText(/Audit reason/)).toHaveValue("Connectivity verified from the Crabeye UI");
+    // Confirm/Rollback explain the switch itself, not the protected-address guards.
+    expect(screen.getByRole("dialog")).toHaveTextContent(/If neither reaches the agent in time, the agent rolls back on its own/);
+    expect(screen.getByRole("dialog")).not.toHaveTextContent(/protected addresses/);
     expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toHaveFocus();
     expect(screen.getByTestId("modal-countdown")).toHaveTextContent("0:07");
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));

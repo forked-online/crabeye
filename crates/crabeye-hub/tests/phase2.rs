@@ -844,6 +844,105 @@ async fn an_agent_disconnecting_mid_action_is_audited_at_once() {
     assert!(started.elapsed() < Duration::from_secs(10), "not the 30 s timeout: {:?}", started.elapsed());
 }
 
+/// Send `POST /api/nodes/{node}/actions` on a raw socket and return the socket
+/// without reading the answer: the caller drops it to walk away mid-action.
+async fn post_and_hold(hub: &Hub, request: ActionRequest) -> TcpStream {
+    use tokio::io::AsyncWriteExt;
+    let body = serde_json::to_string(&ActionSubmission { request, reason: "walk away".into() }).expect("json");
+    let mut sock = TcpStream::connect(hub.addr).await.expect("connect");
+    let head = format!(
+        "POST /api/nodes/{}/actions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        hub.node_id,
+        hub.addr,
+        hub.ui_token,
+        body.len()
+    );
+    sock.write_all(head.as_bytes()).await.expect("head");
+    sock.write_all(body.as_bytes()).await.expect("body");
+    sock
+}
+
+/// The audit row `id` once it is no longer pending, within `wait`.
+async fn finalized(hub: &Hub, id: &str, wait: Duration) -> Option<AuditEntry> {
+    let until = Instant::now() + wait;
+    while Instant::now() < until {
+        if let Some(e) = audit(hub).await.into_iter().find(|e| e.id == id) {
+            if e.status != ActionStatus::Pending {
+                return Some(e);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+#[tokio::test]
+async fn a_client_that_walks_away_mid_action_still_gets_the_real_verdict_audited() {
+    // R3-M2: dropping the HTTP request used to drop the handler between
+    // dispatch and finalize, so the row stayed pending forever although the
+    // action ran (curl -m 0.15 on a stack restart).
+    let hub = start_hub_with(HubOptions {
+        action_timeout: Duration::from_secs(5),
+        ..HubOptions::default()
+    })
+    .await;
+    let mut agent = fake_agent(&hub).await;
+    let mut ui = ui_connect(&hub).await;
+    let sock = post_and_hold(
+        &hub,
+        ActionRequest::SystemdUnit { unit: unit(UnitScope::System, "nginx.service"), action: SystemdUnitAction::Restart },
+    )
+    .await;
+    let Some(HubMessage::ExecuteAction { action_id, .. }) =
+        recv_until(&mut agent, Duration::from_secs(5), |m| matches!(m, HubMessage::ExecuteAction { .. })).await
+    else {
+        panic!("no ExecuteAction")
+    };
+    drop(sock);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    send(&mut agent, &AgentMessage::ActionResult(ActionResult {
+        action_id: action_id.clone(),
+        status: ActionStatus::Succeeded,
+        message: "restarted nginx.service".into(),
+        finished_at_ms: 7,
+        report: None,
+    }))
+    .await;
+    let e = finalized(&hub, &action_id, Duration::from_secs(3)).await.expect("the row is finalized, not left pending");
+    assert_eq!(e.status, ActionStatus::Succeeded, "{e:?}");
+    assert_eq!(e.result_message.as_deref(), Some("restarted nginx.service"));
+    // Open UI sockets hear the final row too.
+    let seen = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(3), |m| {
+        matches!(m, UiServerMessage::Audit(a) if a.id == action_id && a.status == ActionStatus::Succeeded)
+    })
+    .await;
+    assert!(seen.is_some(), "final audit row broadcast");
+}
+
+#[tokio::test]
+async fn a_client_that_walks_away_from_a_silent_agent_gets_the_row_timed_out() {
+    let hub = start_hub_with(HubOptions {
+        action_timeout: Duration::from_millis(600),
+        ..HubOptions::default()
+    })
+    .await;
+    let mut agent = fake_agent(&hub).await;
+    let sock = post_and_hold(
+        &hub,
+        ActionRequest::SystemdUnit { unit: unit(UnitScope::System, "nginx.service"), action: SystemdUnitAction::Stop },
+    )
+    .await;
+    let Some(HubMessage::ExecuteAction { action_id, .. }) =
+        recv_until(&mut agent, Duration::from_secs(5), |m| matches!(m, HubMessage::ExecuteAction { .. })).await
+    else {
+        panic!("no ExecuteAction")
+    };
+    drop(sock);
+    let e = finalized(&hub, &action_id, Duration::from_secs(4)).await.expect("the row is finalized, not left pending");
+    assert_eq!(e.status, ActionStatus::Failed, "{e:?}");
+    assert!(e.result_message.as_deref().unwrap_or("").contains("timed out"), "{e:?}");
+}
+
 #[test]
 fn single_container_actions_wait_comfortably_above_dockers_stop_grace() {
     // The agent asks Docker for STOP_GRACE_SECS before SIGKILL on stop/restart;

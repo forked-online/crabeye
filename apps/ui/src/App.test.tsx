@@ -110,6 +110,14 @@ describe("App", () => {
     expect(screen.getByTestId("hub-conn")).toHaveClass("warn");
   });
 
+  it("says Connecting before the hub socket has ever opened", async () => {
+    const api = fakeApi();
+    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, close: () => {} }));
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    expect(screen.getByTestId("hub-conn")).toHaveTextContent("Connecting to hub…");
+  });
+
   it("re-subscribes when another node is selected", async () => {
     const api = fakeApi();
     render(<App api={api} />);

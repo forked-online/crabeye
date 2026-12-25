@@ -109,7 +109,7 @@ describe("ProcessPermissionsTable", () => {
     // Collapsed: 4 chips, all high-privilege, in the shared HIGH_PRIVILEGE_CAPS order.
     expect(chips()).toEqual(["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_DAC_OVERRIDE"]);
     for (const c of within(row).getAllByText(/^CAP_/)) expect(c).toHaveClass("cap", "hi");
-    const more = within(row).getByRole("button", { name: "Show 37 more capabilities" });
+    const more = within(row).getByRole("button", { name: "+37 more capabilities" });
     expect(more).toHaveTextContent("+37 more");
     expect(more).toHaveAttribute("aria-expanded", "false");
 
@@ -122,7 +122,7 @@ describe("ProcessPermissionsTable", () => {
       "CAP_SETUID", "CAP_SETGID", "CAP_SYS_RAWIO", "CAP_SYS_MODULE", "CAP_BPF",
     ]);
     expect(all[10]).toBe("CAP_CHOWN");
-    const less = within(row).getByRole("button", { name: "Show fewer capabilities" });
+    const less = within(row).getByRole("button", { name: "Show less capabilities" });
     expect(less).toHaveTextContent("Show less");
     expect(less).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(less);
@@ -143,10 +143,28 @@ describe("ProcessPermissionsTable", () => {
     const row = () => screen.getByTestId("proc-row-88");
     // Before searching, CAP_SYS_BOOT really is hidden behind the toggle.
     expect(within(row()).queryByText("CAP_SYS_BOOT")).toBeNull();
-    expect(within(row()).getByRole("button", { name: "Show 2 more capabilities" })).toBeInTheDocument();
+    expect(within(row()).getByRole("button", { name: "+2 more capabilities" })).toBeInTheDocument();
     fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_sys_boot" } });
     expect(rows()).toEqual(["proc-row-88"]);
     expect(within(row()).getByText("CAP_SYS_BOOT")).toBeInTheDocument();
+  });
+
+  it("reveals hidden chips when a multi-word search only matches across them", () => {
+    const p = proc({ pid: 87, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_CHOWN", "CAP_SYS_BOOT"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_chown cap_sys_bo" } });
+    const row = screen.getByTestId("proc-row-87");
+    expect(within(row).getByText("CAP_CHOWN")).toBeInTheDocument();
+    expect(within(row).getByText("CAP_SYS_BOOT")).toBeInTheDocument();
+  });
+
+  it("keeps the row collapsed when the search matches something already visible", () => {
+    const p = proc({ pid: 86, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_CHOWN", "CAP_SYS_BOOT"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_sys_admin" } });
+    const row = screen.getByTestId("proc-row-86");
+    expect(within(row).queryByText("CAP_SYS_BOOT")).toBeNull();
+    expect(within(row).getByRole("button", { name: "+2 more capabilities" })).toBeInTheDocument();
   });
 
   it("does not hide a single chip behind +1 more", () => {

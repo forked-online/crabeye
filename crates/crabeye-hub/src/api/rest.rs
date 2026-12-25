@@ -144,18 +144,11 @@ pub async fn submit_action(
     // request future is dropped when the client goes away, and the row must
     // still end with the agent's verdict (or "timed out") rather than stay
     // pending forever (R3-M2). The handler only awaits the task's result.
-    let run = tokio::spawn(run_action(
-        st.clone(),
-        actor,
-        node_id.clone(),
-        peer,
-        body.request,
-        reason,
-    ));
+    let run = tokio::spawn(run_action(st, actor, node_id, peer, body.request, reason));
     match run.await {
         Ok(Ok(RunOutcome::Final(entry))) => Json(*entry).into_response(),
-        Ok(Ok(RunOutcome::FirewallPending { audit_id, report })) => {
-            firewall_pending_response(&st, &node_id, &audit_id, report).await
+        Ok(Ok(RunOutcome::FirewallPending(entry))) => {
+            (StatusCode::ACCEPTED, Json(*entry)).into_response()
         }
         Ok(Err(e)) => internal(e),
         Err(e) => internal(e),
@@ -167,11 +160,8 @@ enum RunOutcome {
     /// The row is final (verdict, refusal, timeout or not dispatched).
     Final(Box<AuditEntry>),
     /// The agent applied a firewall change and its timer runs: the row stays
-    /// pending until the agent's `FirewallResolved`.
-    FirewallPending {
-        audit_id: String,
-        report: Option<ActionReport>,
-    },
+    /// pending (with the countdown report) until the agent's `FirewallResolved`.
+    FirewallPending(Box<AuditEntry>),
 }
 
 /// Write `audit_log(pending)`, dispatch, wait for the verdict and finalize,
@@ -242,10 +232,8 @@ async fn run_action(
                             && is_firewall_change
                             && matches!(res.report, Some(ActionReport::FirewallPending(_))) =>
                     {
-                        return Ok(RunOutcome::FirewallPending {
-                            audit_id: pending.id.clone(),
-                            report: res.report,
-                        });
+                        let entry = record_firewall_pending(&st, &node_id, &pending.id, res.report).await?;
+                        return Ok(RunOutcome::FirewallPending(Box::new(entry)));
                     }
                     Ok(Ok(res)) if res.status != ActionStatus::Pending => {
                         (res.status, res.message, res.finished_at_ms, res.report)
@@ -287,25 +275,25 @@ async fn run_action(
 }
 
 /// The agent applied a firewall change and its timer runs: keep the row
-/// pending with the countdown report, tell every UI, answer 202.
-async fn firewall_pending_response(
+/// pending with the countdown report, cache the countdown (the hub's guard
+/// and late UIs read it) and tell every UI. Runs in the detached task, so a
+/// client that walked away does not skip it.
+async fn record_firewall_pending(
     st: &AppState,
     node_id: &str,
     id: &str,
     report: Option<ActionReport>,
-) -> Response {
-    let Some(ActionReport::FirewallPending(p)) = report.clone() else {
-        return internal("firewall pending report missing");
-    };
-    let Some(report) = report else {
-        return internal("firewall pending report missing");
+) -> Result<AuditEntry, String> {
+    let (p, report) = match report {
+        Some(ActionReport::FirewallPending(p)) => (p.clone(), ActionReport::FirewallPending(p)),
+        _ => return Err("firewall pending report missing".to_string()),
     };
     let rid = id.to_string();
-    let entry = match st.db(move |db| db.audit_attach_report(&rid, &report)).await {
-        Ok(e) => e,
-        Err(e) => return internal(e),
-    };
+    let entry = st
+        .db(move |db| db.audit_attach_report(&rid, &report))
+        .await
+        .map_err(|e| e.to_string())?;
     st.broker.on_firewall_pending(node_id, p);
     st.broker.publish(UiServerMessage::Audit(entry.clone()));
-    (StatusCode::ACCEPTED, Json(entry)).into_response()
+    Ok(entry)
 }

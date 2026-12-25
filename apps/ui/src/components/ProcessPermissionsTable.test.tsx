@@ -250,7 +250,10 @@ describe("PID deep-link on a live list (round 3, R3-M3/R3-M4)", () => {
       y.value += o.top ?? 0;
       top.value -= o.top ?? 0;
     });
-    const siv = vi.fn();
+    // Bringing the row into view scrolls the page 3000 px down a long list.
+    const siv = vi.fn(() => {
+      y.value = 3000;
+    });
     Element.prototype.scrollIntoView = siv;
     vi.stubGlobal("scrollBy", scrollBy);
     Object.defineProperty(window, "scrollY", { configurable: true, get: () => y.value });
@@ -259,8 +262,8 @@ describe("PID deep-link on a live list (round 3, R3-M3/R3-M4)", () => {
       restoreTop();
       vi.unstubAllGlobals();
       delete (Element.prototype as Partial<Element>).scrollIntoView;
-      delete (window as Partial<Window>).scrollY;
-      delete (window as Partial<Window>).pageYOffset;
+      Reflect.deleteProperty(window, "scrollY");
+      Reflect.deleteProperty(window, "pageYOffset");
     };
     return { y, top, scrollBy, restore };
   }
@@ -294,9 +297,9 @@ describe("PID deep-link on a live list (round 3, R3-M3/R3-M4)", () => {
   });
 
   it.each([
-    ["wheel", (t: EventTarget) => fireEvent.wheel(t, { deltaY: -700 })],
-    ["touchstart", (t: EventTarget) => fireEvent.touchStart(t)],
-    ["touchmove", (t: EventTarget) => fireEvent.touchMove(t)],
+    ["wheel", (t: Element) => fireEvent.wheel(t, { deltaY: -700 })],
+    ["touchstart", (t: Element) => fireEvent.touchStart(t)],
+    ["touchmove", (t: Element) => fireEvent.touchMove(t)],
   ])("R4-M1: a %s ends the pin before the page has even moved", (_name, fire) => {
     const h = pinHarness(2310);
     try {
@@ -329,6 +332,56 @@ describe("PID deep-link on a live list (round 3, R3-M3/R3-M4)", () => {
       rerender(<ProcessPermissionsTable processes={resort(90)} visibility="Full" onStop={() => {}} deepLink={link} />);
       expect(scrolledBy(h.scrollBy)).toEqual([600, 400]);
     } finally {
+      h.restore();
+    }
+  });
+
+  it("R4-M1: the browser clamping the page (the list got shorter) is not the operator's scroll", () => {
+    const h = pinHarness(2310);
+    const max = { value: 5000 };
+    Object.defineProperty(document.documentElement, "scrollHeight", { configurable: true, get: () => max.value + window.innerHeight });
+    try {
+      const link = { pid: 2310, nonce: 14 };
+      const { rerender } = render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} deepLink={link} />);
+      expect(h.y.value).toBe(3000);
+      // Rows near the end go away: the page is now only 2800 px scrollable, so the
+      // browser pulls scrollY back to its end (and the row 200 px down the screen).
+      max.value = 2800;
+      h.y.value = 2800;
+      h.top.value = 500;
+      fireEvent.scroll(document);
+      // The pin is still on: the next snapshot's move is followed.
+      rerender(<ProcessPermissionsTable processes={resort(50)} visibility="Full" onStop={() => {}} deepLink={link} />);
+      expect(scrolledBy(h.scrollBy)).toEqual([200]);
+      // A real operator scroll after that still ends it.
+      h.y.value = 1000;
+      h.top.value = 2100;
+      fireEvent.scroll(document);
+      h.top.value = 2400;
+      rerender(<ProcessPermissionsTable processes={resort(90)} visibility="Full" onStop={() => {}} deepLink={link} />);
+      expect(scrolledBy(h.scrollBy)).toEqual([200]);
+    } finally {
+      Reflect.deleteProperty(document.documentElement, "scrollHeight");
+      h.restore();
+    }
+  });
+
+  it("R4-M1: the page's own scroll anchoring is off while the deep-link lasts, and restored after", () => {
+    const h = pinHarness(2310);
+    document.documentElement.style.overflowAnchor = "auto";
+    try {
+      const link = { pid: 2310, nonce: 15 };
+      const { rerender } = render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} deepLink={link} />);
+      expect(document.documentElement.style.overflowAnchor).toBe("none");
+      // The operator's wheel ends the pin, not the deep-link: anchoring stays off, so
+      // the page still never moves by itself while the row is highlighted.
+      fireEvent.wheel(screen.getByTestId("proc-row-2310"));
+      rerender(<ProcessPermissionsTable processes={[...PROCESSES]} visibility="Full" onStop={() => {}} deepLink={link} />);
+      expect(document.documentElement.style.overflowAnchor).toBe("none");
+      rerender(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} deepLink={null} />);
+      expect(document.documentElement.style.overflowAnchor).toBe("auto");
+    } finally {
+      document.documentElement.style.overflowAnchor = "";
       h.restore();
     }
   });

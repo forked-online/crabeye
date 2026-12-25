@@ -53,13 +53,14 @@ dependency reads, never listed)
 
 | Unit | State | Notes |
 |---|---|---|
-| nginx, postgresql, redis-server, docker, containerd | active (running) | real helper process per MainPID, live log chatter |
+| nginx, postgresql, redis-server | active (running) | real helper process per MainPID, live log chatter |
+| docker, containerd | active (running) | **protected** (container runtime): Stop/Restart refused, Start allowed; `docker.service` `Requires=docker.socket`, `Wants=containerd.service` |
 | sshd, tailscaled, crabeye-agent, systemd-journald | active (running) | **protected**: Stop/Restart refused by the agent; `crabeye-agent.service`'s MainPID is the showcase agent's own PID |
 | systemd-resolved | active (running) | **protected**; also answers to its alias `dbus-org.freedesktop.resolve1.service`, which the agent resolves (`LoadUnit` → `Id`/`Names`) and refuses to stop |
 | certbot.service | failed | starting it fails again (audit `failed`, journal shows the ACME error) |
 | apache2.service | inactive (disabled) | Start works; Reload is refused (`UnitInactive`, audit `failed`) |
 | certbot.timer, logrotate.timer | active (waiting) | timers |
-| docker.socket | active (listening) | socket unit |
+| docker.socket | active (listening) | socket unit; **protected** (container runtime, `RequiredBy=docker.service`) |
 | user: syncthing.service | active (running) | user scope, real helper PID |
 | user: restic-backup.service / .timer | inactive / waiting | user oneshot + timer |
 
@@ -97,7 +98,7 @@ container `exited`, exactly as a crash would look.
 
 ## `--showcase --check`
 
-Runs every existing demo check against `local-demo` (unchanged), then 18
+Runs every existing demo check against `local-demo` (unchanged), then 20
 showcase checks: identity and `Available` systemd_system / systemd_user /
 docker; a SystemdUnits snapshot (both scopes, sshd protected, certbot failed);
 a DockerSnapshot (both stacks, both protected containers, all four exposure
@@ -107,11 +108,12 @@ old MainPID is gone; `stop sshd.service` is denied; `stop system.slice` is
 denied (only services, sockets and timers are actionable); `stop
 dbus-org.freedesktop.resolve1.service` is denied because the agent resolves the
 alias to the protected `systemd-resolved.service`; `start poweroff.target` is
-denied; `DockerStackRestart monitoring` succeeds and reports the skipped member;
+denied; `stop docker.socket` and `restart docker.service` are denied (container
+runtime: either would stop every container, protected ones included); `DockerStackRestart monitoring` succeeds and reports the skipped member;
 `restart blog-web-1` succeeds; `restart crabeye-hub` is denied; `calls.log`
-shows no call for any refused target (sshd, the slice, the alias, the power
-target, crabeye-hub) ever reached the simulator; `audit_log` holds 3 succeeded +
-5 denied rows for the node with the stack report persisted.
+shows that no job or Engine write call for any refused target (sshd, the slice,
+the alias, the power target, the Docker runtime units, crabeye-hub) reached the
+simulator; `audit_log` holds 3 succeeded + 7 denied rows for the node with the stack report persisted.
 
 ## Safety
 

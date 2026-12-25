@@ -506,7 +506,12 @@ impl UnitObj {
 
     #[zbus(property)]
     fn wants(&self) -> Vec<String> {
-        Vec::new()
+        self.graph().wants
+    }
+
+    #[zbus(property)]
+    fn wanted_by(&self) -> Vec<String> {
+        self.graph().wanted_by
     }
 
     #[zbus(property)]

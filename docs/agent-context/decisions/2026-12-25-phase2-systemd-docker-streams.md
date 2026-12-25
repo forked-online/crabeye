@@ -21,9 +21,13 @@ shell.
   version, info, list, inspect, stats, logs, events; write = start, stop,
   restart. No create/exec/remove/kill/rename exists in the agent (a test scans
   the sources).
-- **Guardrails in the agent, before any bus or Engine call**: protected units
+- **Guardrails in the agent**: the name rules run before any bus or Engine
+  call, then a read-only bus-side guard (`LoadUnit` + `GetAll`, the job-graph
+  walk; round 1 addendum) or a fresh Engine inspect runs before any job or
+  write call. Protected units
   (spec list, stems across unit types and template bases, `systemd-`, `user@`,
-  and every `crabeye-*`/`crabeye_*` unit, Q4) refuse stop and restart; start
+  every `crabeye-*`/`crabeye_*` unit, Q4, and since round 3 the container
+  runtime units, see the round 3 addendum) refuse stop and restart; start
   and reload stay allowed. Containers named `crabeye-*`/`crabeye_*`/`crabeye`,
   labelled `crabeye.protected` (fail closed on any value but false/0/no/off) or
   in `extra_protected_containers` refuse stop/restart. A container action
@@ -35,8 +39,11 @@ shell.
   running; check the unit's state" (Q2). Docker 304 → succeeded "already ...".
   Stack restarts are sequential, skip protected members, continue after a
   failure and return a structured `StackRestartReport` persisted in
-  `audit_log.result_report_json` (migration 2) (D9). The hub waits 60 s for a
-  stack restart, 25 s for a single container start/stop/restart (above
+  `audit_log.result_report_json` (migration 2) (D9). The hub waits 25 s per
+  member a stack restart will restart (counted from its cached Docker
+  snapshot; 60 s floor, 300 s cap; 60 s when the snapshot does not know the
+  stack; the UI waits 5 s longer; amended in review round 1), 25 s for a single
+  container start/stop/restart (above
   Docker's 10 s stop grace; amended 2026-12-25, the UI waits 30 s), 10 s
   otherwise (Q3).
 - **Other users' user units are read-only** (Q1): listed if that bus lets the
@@ -50,8 +57,10 @@ shell.
   refcounts per `(node, StreamTopic)` and sends `SetStream` on 0↔1 (and again
   to a reconnecting agent). The agent keeps a ring per log stream (2000 lines /
   1 MiB, drop oldest, cumulative `dropped_lines`), sends at most one batch per
-  100 ms of at most 64 KiB, and only when a bounded lane (8 frames) has room;
-  snapshots and results keep the unbounded lane. `seq` gaps tell the UI about
+  100 ms of at most 64 KiB, and only when a bounded lane (8 frames) has room.
+  Unit and Docker snapshots go on a latest-only lane (a newer snapshot replaces
+  one still waiting; review round 1); process snapshots and action results keep
+  the unbounded lane. `seq` gaps tell the UI about
   frames lost after the agent. The hub keeps the latest snapshots and a
   200-line replay per active log topic for late joiners.
 - **Protocol 2 gate** (D8): `SetStream` and Phase 2 `ExecuteAction` only go to
@@ -61,6 +70,11 @@ shell.
   single-use ticket valid 30 s, stored as a SHA-256 hash in memory (1024
   outstanding at most); `/ws/ui?ticket=` consumes it. `?token=` is refused;
   non-browser clients may send the bearer header.
+- **Liveness** (review round 1): on a tick whose fleet read fails the hub
+  sends `UiServerMessage::Heartbeat`, so every UI socket gets a frame at least
+  every 2 s; the UI's silence watchdog shows "Hub not responding" after 8 s
+  without a frame and drops and reopens the socket after 20 s (and, since
+  round 3, gives up on a socket stuck connecting after 20 s).
 - **SQLite off the runtime**: every hub database call goes through
   `AppState::db`, which runs it on `spawn_blocking`.
 - **Empty audit reasons are not allowed** (D11): the hub answers 400; the UI
@@ -139,3 +153,27 @@ start `poweroff.target` / `systemd-reboot.service`. The polkit rule granted
 - Residual risk (KNOWN-GAPS): what a unit's own `ExecStart=` does is out of any
   job-graph check; a `daemon-reload` between the check and the job could change
   the graph; start-side pull-ins of already-active units are not expanded.
+
+## Addendum (2026-12-25, review round 3): the container runtime is protected (R3-M1)
+Round 3 found `docker.service`, `docker.socket` and `containerd.service`
+treated as ordinary units: a stop or restart succeeded while protected
+containers (`crabeye-hub`, `crabeye.protected=true`) ran. Without Docker's
+`live-restore` (off by default) that stops every container, and the packaged
+`docker.service` `Requires=docker.socket`, so a socket stop cascades.
+- `CONTAINER_RUNTIME_UNIT_STEMS` (proto) joins the protected stems for stop and
+  restart: `docker` (Docker CE, Debian/Ubuntu `docker.io`, Fedora
+  `moby-engine`, Arch, NixOS; rootless Docker's user unit has the same name),
+  `containerd`, `snap.docker.dockerd` (the snap installs no `docker.service`),
+  `docker-desktop` (Docker Desktop's user unit), `podman` and
+  `podman-restart`. Same matching (case-insensitive stem or template base);
+  the reason says "container runtime". Start and Reload stay allowed.
+- Because they are protected names, the bus-side stop walk refuses any unit
+  whose stop reaches one (`RequiredBy=`, `BoundBy=`, ...), on both scopes.
+- The polkit rule mirrors the list as `RUNTIME_STEMS` (drift-checked and
+  evaluated under node). The simulator models `docker.service`
+  `Requires=docker.socket` / `Wants=containerd.service`, and
+  `--showcase --check` proves `stop docker.socket` and `restart docker.service`
+  are denied with no job call reaching the simulator.
+- Not covered (KNOWN-GAPS): other runtimes (`k3s`, `rke2`, `crio`, `lxd`,
+  `incus`), and template units that run a compose project
+  (`docker-compose@app.service`), whose stop stops that project's containers.

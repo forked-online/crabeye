@@ -21,6 +21,11 @@ units through D-Bus without an interactive password, with three exceptions:
      `sshd`, `ssh`, `tailscaled`, `crabeye-agent`, `crabeye-hub`, `crabeye`,
      `dbus`, `dbus-broker`, `init`, `networkmanager`, `networking`
    - prefixes: `systemd-`, `user@`, `user-runtime-dir@`, `crabeye-`, `crabeye_`
+   - container runtimes (`RUNTIME_STEMS`, same matching): `docker`
+     (`docker.service`, `docker.socket`), `containerd`, `snap.docker.dockerd`,
+     `docker-desktop`, `podman`, `podman-restart`. Stopping the runtime stops
+     every container, the protected `crabeye-*` ones included, and
+     `docker.service` `Requires=docker.socket`.
 
    Starting or reloading a protected unit stays allowed (bringing `sshd` back up
    is the point). Everything else (`enable`, `mask`, `kill`, `isolate`, ...) is

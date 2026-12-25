@@ -3,7 +3,8 @@
 //   - every other unit type (slices, targets, scopes, mounts, ...): never;
 //   - power/run-state units (poweroff/reboot/halt/... targets and their
 //     systemd-* services, rescue, emergency, exit, initrd-*): never, any verb;
-//   - protected units: never stopped or restarted (start/reload allowed).
+//   - protected units and the container runtime (docker, containerd, podman):
+//     never stopped or restarted (start/reload allowed).
 //
 // SHIPPED, NOT INSTALLED. Nothing installs this file for you. To use it:
 //   sudo install -m 0644 deploy/polkit/50-crabeye-systemd.rules /etc/polkit-1/rules.d/
@@ -11,7 +12,8 @@
 //
 // Defence in depth, and the weaker of the two layers: the agent refuses the
 // same names itself before any D-Bus call (crabeye-proto ACTIONABLE_UNIT_TYPES,
-// POWER_STATE_UNIT_*, PROTECTED_UNIT_*), then resolves the unit on the bus and
+// POWER_STATE_UNIT_*, PROTECTED_UNIT_*,
+// CONTAINER_RUNTIME_UNIT_STEMS), then resolves the unit on the bus and
 // refuses aliases of protected units and jobs that would stop a protected unit
 // (Conflicts=, RequiredBy=, ...) or start a power unit (Requires=, Wants=, ...).
 // polkit only sees the unit id and the verb: it cannot see the dependency
@@ -51,6 +53,12 @@ polkit.addRule(function (action, subject) {
         ];
         var PROTECTED_PREFIXES = [
             "systemd-", "user@", "user-runtime-dir@", "crabeye-", "crabeye_"
+        ];
+        // Container runtimes (R3-M1): stopping one stops every container,
+        // protected crabeye-* ones included. Same matching, stop/restart only.
+        var RUNTIME_STEMS = [
+            "docker", "containerd", "snap.docker.dockerd", "docker-desktop", "podman",
+            "podman-restart"
         ];
         var DISRUPTIVE = ["stop", "restart", "try-restart", "reload-or-restart", "kill"];
         var ALLOWED = ["start", "stop", "restart", "reload"];
@@ -93,7 +101,8 @@ polkit.addRule(function (action, subject) {
         if (matches(POWER_STEMS, POWER_PREFIXES)) {
             return polkit.Result.NO;
         }
-        if (matches(PROTECTED_STEMS, PROTECTED_PREFIXES) && DISRUPTIVE.indexOf(verb) >= 0) {
+        if ((matches(PROTECTED_STEMS, PROTECTED_PREFIXES) || matches(RUNTIME_STEMS, []))
+            && DISRUPTIVE.indexOf(verb) >= 0) {
             return polkit.Result.NO;
         }
         if (ALLOWED.indexOf(verb) >= 0) {

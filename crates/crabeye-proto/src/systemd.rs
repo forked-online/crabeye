@@ -54,8 +54,36 @@ pub const PROTECTED_UNIT_PREFIXES: &[&str] = &[
     "crabeye_",
 ];
 
-/// Container runtime unit stems, protected for stop/restart (R3-M1). Not yet listed.
-pub const CONTAINER_RUNTIME_UNIT_STEMS: &[&str] = &[];
+/// Container runtime unit stems, protected for stop/restart like
+/// [`PROTECTED_UNIT_STEMS`] (R3-M1): stopping the runtime stops every
+/// container, the protected `crabeye-*` and `crabeye.protected=true` ones
+/// included (Docker's `live-restore` is off by default), and the agent's own
+/// Docker view goes with it. Start and Reload stay allowed.
+///
+/// - `docker`: `docker.service` and `docker.socket` from Docker CE, Debian's
+///   and Ubuntu's `docker.io`, Fedora's `moby-engine`, Arch and NixOS
+///   (`docker.service` `Requires=docker.socket`, so a socket stop cascades),
+///   and rootless Docker's user unit of the same name.
+/// - `containerd`: `containerd.service` (runs every container's shim).
+/// - `snap.docker.dockerd`: the snap's `snap.docker.dockerd.service` (the snap
+///   installs no `docker.service` alias).
+/// - `docker-desktop`: Docker Desktop for Linux's user unit (its VM holds
+///   every container).
+/// - `podman`, `podman-restart`: the Docker-compatible API socket/service the
+///   agent can be pointed at, and the unit whose stop stops containers that
+///   have a restart policy.
+///
+/// Compared case-insensitively to the stem and the template base, like
+/// [`PROTECTED_UNIT_STEMS`]; a unit whose stop cascades to one of these
+/// (`RequiredBy=`, `BoundBy=`, ...) is refused by the agent's bus-side walk.
+pub const CONTAINER_RUNTIME_UNIT_STEMS: &[&str] = &[
+    "docker",
+    "containerd",
+    "snap.docker.dockerd",
+    "docker-desktop",
+    "podman",
+    "podman-restart",
+];
 
 /// Why a name was rejected by [`UnitName::parse`], [`crate::ContainerId::parse`]
 /// or [`crate::ComposeProjectName::parse`].
@@ -433,6 +461,15 @@ pub fn name_protection_reason(name: &str, extra: &[String]) -> Option<String> {
     {
         return Some(format!(
             "protected unit: '{s}' keeps remote access, the system bus, networking or Crabeye running"
+        ));
+    }
+    if let Some(s) = CONTAINER_RUNTIME_UNIT_STEMS
+        .iter()
+        .find(|s| stem == **s || base == **s)
+    {
+        return Some(format!(
+            "protected unit: '{s}' is a container runtime; stopping it stops every container, \
+             protected ones included"
         ));
     }
     extra

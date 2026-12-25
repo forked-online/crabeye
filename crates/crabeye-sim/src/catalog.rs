@@ -565,7 +565,8 @@ pub const UNIT_ALIASES: &[(SimScope, &str, &str)] = &[(
 /// like systemd's default dependencies: every system service and oneshot
 /// `Requires=system.slice` and `Conflicts=shutdown.target`, so `system.slice`
 /// is `RequiredBy=` all of them; `poweroff.target` `Requires=` the service
-/// that powers the machine off.
+/// that powers the machine off; `docker.service` `Requires=docker.socket` and
+/// `Wants=containerd.service` like the packaged unit.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UnitGraph {
     pub names: Vec<String>,
@@ -607,6 +608,19 @@ pub fn unit_graph(all: &[UnitSpec], scope: SimScope, name: &str) -> UnitGraph {
     }
     if scope == SimScope::System && name == "poweroff.target" {
         g.requires.push("systemd-poweroff.service".into());
+    }
+    // The packaged docker.service: Requires=docker.socket (a socket stop
+    // cascades to the daemon) and Wants=containerd.service.
+    if scope == SimScope::System {
+        match name {
+            "docker.service" => {
+                g.requires.push("docker.socket".into());
+                g.wants.push("containerd.service".into());
+            }
+            "docker.socket" => g.required_by.push("docker.service".into()),
+            "containerd.service" => g.wanted_by.push("docker.service".into()),
+            _ => {}
+        }
     }
     g
 }

@@ -37,7 +37,19 @@
   - A Docker log stream that keeps ending while the container runs re-attaches every second with a new notice, and says "container stopped" when the daemon itself is down (no backoff, no "Docker unreachable" notice).
   - `pickInitial` mutates a ref inside a state updater (StrictMode double-invoke could lose a `#node=` pick); an unknown `#node=` id stays in the hash until the next pick.
   - Process snapshots still use the unbounded agent lane (Phase 1 carry-over; systemd/Docker snapshots use the latest-only lane).
-  - Phones: after a deep-link the highlighted row drifts as the live list re-sorts; the "+N more capabilities" chip is 62x17 px; the log panel subtitle can break mid-word.
-  - Desktop: the Services table clips its last action button by about 20 px at 1280x800 (fits at 1500 and 390); Docker's monitoring table scrolls 12 px at 1280 with Stats open; when the page is scrolled, a 64 px band of page content shows above the fixed log panel.
+  - Phones: the "+N more capabilities" chip is 62x17 px; the log panel subtitle can break mid-word. (The deep-link drift is fixed in round 3.)
+  - Desktop: when the page is scrolled, a 64 px band of page content shows above the fixed log panel. (The 1280 px Services/Docker clipping is fixed in round 3.)
   - Pasting a `#token=` link into the same tab after Sign out does nothing until a reload (no `hashchange` handling); Esc does not clear the process search; after a successful kill, focus lands in the process search, so the next digit shortcut types into it.
   - The showcase banner says 14 system units while the UI and `showcase.md` show 15; the simulator's restart gap is shorter than the agent's 200 ms follow check, so a container Restart never shows the re-attach notice there (Stop then Start does).
+- **Phase 2 review round 3 lows (deferred by the owner's rule; fixed in round 3: ADR text, run_job call timeouts, stats topic cap, UI connect deadline, demo wording, container name validation, modal wrap/scroll, phone port chips, 44 px chips, "1 restart")**:
+  - systemd snapshots: a `PropertiesChanged` on a unit type the agent does not list still marks the snapshot dirty, and each snapshot reads per-unit properties (churn on busy hosts; the 500 ms debounce bounds it).
+  - `journalctl`'s stderr is not drained while it follows; a child that writes a lot of stderr could block on a full pipe (rare).
+  - Docker events and systemd change streams are not re-attached when they end or when the capability comes back; the 30 s resync is the fallback.
+  - Container runtime protection (round 3) covers `docker`, `containerd`, `snap.docker.dockerd`, `docker-desktop`, `podman`, `podman-restart`. Not covered: other runtimes (`k3s`, `rke2`, `crio`, `lxd`, `incus`) and template units that run a compose project (`docker-compose@app.service`); add them via `extra_protected_units`. The polkit `RUNTIME_STEMS` list was evaluated under node only, like the rest of the rule.
+  - The PR #13 description still says "before any bus call" and "no call reached the simulator"; the code, ADR and `demo.sh` now say name rules before any bus call, then a read-only bus-side guard, and "no job or Engine write call reached the simulator". The PR text needs the same edit.
+  - Desktop below about 1100 px wide (1024x768): the fixed-column Docker/Services tables keep a 760 px minimum and scroll sideways; the tab strip clips the first tab label. Status/meta text ellipsizes (full text in the tooltip).
+  - A deep-linked row is pinned to its spot on screen until the next interaction; near the end of the page the browser clamps the scroll, so the row can sit lower than centre.
+  - 360x780: the action toast covers the modal's Close for about 3 s; the audit toast covers the last log lines for a few seconds.
+  - The log sheet of a unit with no journal entries says "Waiting for log lines…" forever (no "no entries" state). Once, autoscroll paused itself after a socket drop (not reproduced).
+  - Start stays enabled on running units/containers and Stop on exited ones (the agent answers with a no-op).
+  - Opening the Audit drawer closes an open log panel; a `#token=…&tab=…&node=…` link drops `tab` and `node` after sign-in.

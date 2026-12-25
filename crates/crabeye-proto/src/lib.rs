@@ -40,6 +40,7 @@ pub use systemd::{
     name_protection_reason, power_state_reason, unit_action_refusal, unit_protection_reason,
     NameError, SystemdScopeStatus, SystemdUnitAction, SystemdUnitInfo, SystemdUnitsSnapshot,
     UnitActiveState, UnitName, UnitRef, UnitScope, ACTIONABLE_UNIT_TYPES, ALL_UNIT_ACTIONS,
+    CONTAINER_RUNTIME_UNIT_STEMS,
     MAX_UNITS_PER_SNAPSHOT, POWER_STATE_UNIT_PREFIXES, POWER_STATE_UNIT_STEMS,
     PROTECTED_UNIT_PREFIXES, PROTECTED_UNIT_STEMS, UNIT_NAME_MAX_LEN, UNIT_TYPE_SUFFIXES,
 };

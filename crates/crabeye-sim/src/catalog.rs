@@ -572,6 +572,8 @@ pub struct UnitGraph {
     pub requires: Vec<String>,
     pub conflicts: Vec<String>,
     pub required_by: Vec<String>,
+    pub wants: Vec<String>,
+    pub wanted_by: Vec<String>,
 }
 
 pub fn unit_graph(all: &[UnitSpec], scope: SimScope, name: &str) -> UnitGraph {

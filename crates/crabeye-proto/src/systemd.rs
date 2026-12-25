@@ -54,6 +54,9 @@ pub const PROTECTED_UNIT_PREFIXES: &[&str] = &[
     "crabeye_",
 ];
 
+/// Container runtime unit stems, protected for stop/restart (R3-M1). Not yet listed.
+pub const CONTAINER_RUNTIME_UNIT_STEMS: &[&str] = &[];
+
 /// Why a name was rejected by [`UnitName::parse`], [`crate::ContainerId::parse`]
 /// or [`crate::ComposeProjectName::parse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -682,10 +685,58 @@ mod tests {
         for name in [
             "nginx.service",
             "orca.service",
-            "docker.service",
+            // Round 3 (R3-M1): docker.service is no longer ordinary; the
+            // container runtime units are protected (see the test below).
             "sshd-keygen-helper.service",
             "postgresql@16-main.service",
             "crabeyes.service",
+        ] {
+            assert!(!is_protected_unit(&unit(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn container_runtime_units_are_protected_for_stop_and_restart() {
+        // R3-M1: stopping the runtime stops every container, the protected
+        // `crabeye-*` / `crabeye.protected=true` ones included; docker.socket
+        // takes docker.service down with it (Requires=docker.socket).
+        for name in [
+            "docker.service",
+            "docker.socket",
+            "containerd.service",
+            "DOCKER.service",
+            "snap.docker.dockerd.service",
+            "docker-desktop.service",
+            "podman.service",
+            "podman.socket",
+            "podman-restart.service",
+        ] {
+            let n = unit(name);
+            for a in [SystemdUnitAction::Stop, SystemdUnitAction::Restart] {
+                let r = unit_action_refusal(&n, a, &[])
+                    .unwrap_or_else(|| panic!("{} of {name} must be refused", a.as_str()));
+                assert!(r.contains("protected unit"), "{r}");
+                assert!(r.contains("container runtime"), "{name}: {r}");
+            }
+            // Bringing the runtime (back) up stays allowed, and so does a reload.
+            assert!(unit_action_refusal(&n, SystemdUnitAction::Start, &[]).is_none(), "{name}");
+            assert!(unit_action_refusal(&n, SystemdUnitAction::Reload, &[]).is_none(), "{name}");
+            assert_eq!(
+                blocked_unit_actions(&n, &[]),
+                vec![SystemdUnitAction::Stop, SystemdUnitAction::Restart],
+                "{name}"
+            );
+        }
+        // Raw names from the bus (aliases, reverse dependencies) count too.
+        assert!(name_protection_reason("docker.service", &[]).is_some());
+        assert!(name_protection_reason("containerd.service", &[]).is_some());
+        // Lookalikes stay ordinary.
+        for name in [
+            "dockerize.service",
+            "docker-compose@blog.service",
+            "my-docker-backup.service",
+            "containerd-exporter.service",
+            "podman-auto-update.timer",
         ] {
             assert!(!is_protected_unit(&unit(name)), "{name}");
         }

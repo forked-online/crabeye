@@ -10,7 +10,7 @@ crabeye-proto = { path = "../crabeye-proto" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
-nix = { version = "0.32", features = ["signal", "process", "net", "user"] }
+nix = { version = "0.32", features = ["signal", "process", "net", "user", "fs"] }
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

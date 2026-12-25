@@ -5,6 +5,7 @@ pub mod config;
 pub mod docker;
 pub mod procfs;
 pub mod security;
+pub mod storage;
 pub mod streams;
 pub mod systemd;
 pub mod ws_client;

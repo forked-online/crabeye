@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { RiskTier } from "../types/generated/RiskTier";
 import type { SocketVisibility } from "../types/generated/SocketVisibility";
@@ -55,6 +55,10 @@ interface Props {
   onStop(p: ProcessInfo): void;
   /** Why actions are unavailable right now (node offline, hub unreachable); disables Stop. */
   actionsDisabledReason?: string | null;
+  /** A PID deep-link from Services/Docker: reveal, scroll to and highlight that row. */
+  deepLink?: { pid: number; nonce: number } | null;
+  /** The deep-link is over (next interaction, or the operator dismissed the notice). */
+  onDeepLinkDone?(): void;
 }
 
 function haystack(p: ProcessInfo, skipCaps: string[] = []): string {
@@ -73,9 +77,14 @@ function haystack(p: ProcessInfo, skipCaps: string[] = []): string {
     .toLowerCase();
 }
 
-export function ProcessPermissionsTable({ processes, visibility, onStop, actionsDisabledReason = null }: Props) {
+export function ProcessPermissionsTable({ processes, visibility, onStop, actionsDisabledReason = null, deepLink = null, onDeepLinkDone }: Props) {
   const [filter, setFilter] = useState<Filter>("All");
   const [query, setQuery] = useState("");
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const revealed = useRef<number | null>(null);
+  const scrolled = useRef<number | null>(null);
+  const doneRef = useRef(onDeepLinkDone);
+  doneRef.current = onDeepLinkDone;
 
   const sorted = useMemo(
     () => [...processes].sort((a, b) => tierRank(a.risk_tier) - tierRank(b.risk_tier) || b.cpu_percent - a.cpu_percent || a.pid - b.pid),
@@ -87,6 +96,41 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
     if (filter !== "All" && filter !== "Public" && p.risk_tier !== filter) return false;
     return !q || haystack(p).includes(q);
   });
+
+  const linked = deepLink ? processes.find((p) => p.pid === deepLink.pid) : undefined;
+  const linkedVisible = !!deepLink && rows.some((p) => p.pid === deepLink.pid);
+  const nonce = deepLink?.nonce ?? null;
+
+  // A deep-linked row hidden by the filter or search: show everything, once per link.
+  useEffect(() => {
+    if (nonce === null || !linked || linkedVisible || revealed.current === nonce) return;
+    revealed.current = nonce;
+    setFilter("All");
+    setQuery("");
+  }, [nonce, linked, linkedVisible]);
+
+  // Bring the row into view once it is rendered.
+  useEffect(() => {
+    if (nonce === null || !linkedVisible || scrolled.current === nonce || !deepLink) return;
+    scrolled.current = nonce;
+    wrapRef.current?.querySelector<HTMLElement>(`[data-testid="proc-row-${deepLink.pid}"]`)?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }, [nonce, linkedVisible, deepLink]);
+
+  // The highlight ends with the operator's next interaction.
+  const found = !!linked;
+  useEffect(() => {
+    if (nonce === null || !found) return;
+    const end = () => doneRef.current?.();
+    const t = setTimeout(() => {
+      document.addEventListener("pointerdown", end, { once: true });
+      document.addEventListener("keydown", end, { once: true });
+    }, 0);
+    return () => {
+      clearTimeout(t);
+      document.removeEventListener("pointerdown", end);
+      document.removeEventListener("keydown", end);
+    };
+  }, [nonce, found]);
 
   const publicRoot = processes.filter((p) => p.risk_tier === "PublicRoot").length;
   const privileged = processes.filter((p) => p.risk_tier === "PublicRoot" || p.risk_tier === "Root" || p.risk_tier === "ElevatedCaps").length;
@@ -128,6 +172,18 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
         </div>
       </div>
 
+      {deepLink && !linked && (
+        <div className="restricted-alert" role="status" data-testid="pid-notice">
+          <span>
+            PID {deepLink.pid} is not in the current process list. It may have exited, be a kernel thread, sit past the 2000-row cap, or run in another PID
+            namespace.
+          </span>
+          <button type="button" className="btn btn-sm" onClick={() => onDeepLinkDone?.()}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
       <div className="toolbar">
         <div className="filters">
           {FILTERS.map((f) => (
@@ -147,7 +203,7 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
         />
       </div>
 
-      <div className="tbl-wrap">
+      <div className="tbl-wrap" ref={wrapRef}>
         <table>
           <thead>
             <tr>
@@ -165,7 +221,12 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
               const cmd = commandLine(p);
               const sandboxOn = p.no_new_privs && p.seccomp !== "Disabled";
               return (
-                <tr key={`${p.pid}-${p.start_time_ticks}`} data-testid={`proc-row-${p.pid}`}>
+                <tr
+                  key={`${p.pid}-${p.start_time_ticks}`}
+                  data-testid={`proc-row-${p.pid}`}
+                  className={deepLink?.pid === p.pid ? "hl" : undefined}
+                  aria-current={deepLink?.pid === p.pid ? "true" : undefined}
+                >
                   <td>
                     <div className="proc-name">
                       {p.name} <span className="pid">#{p.pid}</span>

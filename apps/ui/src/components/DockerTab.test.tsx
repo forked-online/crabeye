@@ -91,7 +91,7 @@ describe("DockerTab", () => {
     const { push, props } = setup();
     push({ type: "DockerSnapshot", data: { node_id: "n-1", snapshot: dockerSnapshot() } });
     fireEvent.click(screen.getByRole("button", { name: "Restart stack monitoring" }));
-    const [stack, members] = props.onStackRestart.mock.calls[0]!;
+    const [stack, members] = (props.onStackRestart as ReturnType<typeof vi.fn>).mock.calls[0]!;
     expect(stack).toEqual(STACKS[1]);
     expect((members as { name: string }[]).map((m) => m.name).sort()).toEqual(["monitoring-grafana-1", "monitoring-node-exporter-1"]);
     fireEvent.click(within(crow("blog-web-1")).getByRole("button", { name: /^blog-web-1/ }));

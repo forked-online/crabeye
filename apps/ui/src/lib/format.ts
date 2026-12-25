@@ -99,3 +99,38 @@ export function describeTarget(t: ActionRequest): string {
 export function scopeLabel(scope: UnitScope): string {
   return scope.kind === "System" ? "system" : `user uid ${scope.uid}`;
 }
+
+/** 0 B, 2.0 KiB, 5.0 MiB, 256 MiB, 1.0 GiB (one decimal below 100). */
+export function formatBytes(n: number): string {
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let v = n;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i += 1;
+  }
+  if (i === 0) return `${Math.round(v)} B`;
+  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+/** "3h 12m ago" style age of a Unix ms timestamp. */
+export function sinceLabel(ms: number, now: number = Date.now()): string {
+  const s = Math.max(0, Math.floor((now - ms) / 1000));
+  if (s < 60) return `${s}s ago`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h}h ${m % 60}m ago`;
+  return `${Math.floor(h / 24)}d ${h % 24}h ago`;
+}
+
+/** Local HH:MM:SS.mmm for a log line. */
+export function logTime(ms: number): string {
+  const d = new Date(ms);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, "0")}`;
+}
+
+/** Shown form of a host IP in a port binding ("::" -> "[::]"). */
+export function hostAddr(ip: string): string {
+  return ip.includes(":") ? `[${ip}]` : ip;
+}

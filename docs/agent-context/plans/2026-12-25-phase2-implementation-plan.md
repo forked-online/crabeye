@@ -5,7 +5,7 @@ Inputs: Epic #9 (P2-M1..M4, no child issues filed yet), the Phase 2 mission spec
 PR #8 carry-overs in `KNOWN-GAPS.md`. Where Epic #9 and the mission spec differ, the mission
 spec wins (it adds the 5-tab shell, ws-ticket, spawn_blocking and the modal reason change).
 
-Status: P2-M1 contract locked; agent systemd (M2), agent Docker (M3), streams/backpressure and hub wiring + carry-overs are green (see the matrix). The UI half of M4 is open.
+Status: P2-M1 contract locked; agent systemd (M2), agent Docker (M3), streams/backpressure, hub wiring + carry-overs and the UI (tab shell, Services, Docker Stacks, log panel, PID deep-link) are green (see the matrix).
 
 ---
 
@@ -347,8 +347,11 @@ On this sandbox host: no systemd PID 1 and no dockerd, so the demo shows `Unavai
 - Tab shell in `App.tsx`: `Processes | Services | Docker | Security | Storage`, a `role="tablist"`
   with roving focus; keys `1`–`5` switch tabs, `/` focuses the active tab's search, `Esc` closes the
   topmost overlay (modal > log panel > audit drawer; existing stacking rules). Shortcuts are ignored
-  while focus is in an input/textarea/select or a modal is open. Tab state lives in React state
-  (no hash routing: `#token=` hand-off already owns the hash on first load). Security/Storage render
+  while focus is in an input/textarea/select, with Ctrl/Alt/Meta, or while the modal, audit drawer
+  or log panel is open. As built: the tab is kept in `#tab=<id>` (replaceState, no history entries)
+  so a reload keeps it; the `#token=` hand-off is read and cleared first, so it still wins and the
+  first load opens on Processes. Opening the log panel closes the audit drawer and vice versa, so
+  only one of them owns Escape. Security/Storage render
   "Coming in Phase 3" / "Coming in Phase 4".
 - Subscriptions follow visibility: Services tab subscribes `SystemdUnits`; Docker tab subscribes
   `Docker`; an open log panel subscribes `Logs{source}`; an expanded container row subscribes
@@ -428,7 +431,7 @@ contract tests in this commit.
 |---|---|---|---|---|
 | E1 | each spec unit (`sshd ssh tailscaled crabeye-agent crabeye-hub dbus .service`) | P,A | stop and restart refused; start/reload allowed | P done `systemd.rs::spec_protected_units`; A done `tests/systemd.rs::protected_units_are_refused_for_stop_and_restart_without_bus_contact` (fake records zero bus calls) |
 | E2 | `systemd-*` prefix (journald, logind, networkd, resolved, udevd.socket) | P,A | protected; `my-systemd-helper` not | done `systemd_prefix_is_protected`; A covered by `protected_units_are_refused_for_stop_and_restart_without_bus_contact` (`systemd-journald.service`) |
-| E3 | restart of protected unit | P,A,H,U | denied, audit pending→denied, Restart button disabled with reason | P done; A done `protected_units_are_refused_for_stop_and_restart_without_bus_contact`; H done `tests/phase2.rs::the_audit_row_exists_before_unit_container_and_stack_actions_are_dispatched` (pending→denied), `full_stack_units_containers_stacks_and_logs` (real agent, sshd stop denied, zero bus calls); U to do |
+| E3 | restart of protected unit | P,A,H,U | denied, audit pending→denied, Restart button disabled with reason | P done; A done `protected_units_are_refused_for_stop_and_restart_without_bus_contact`; H done `tests/phase2.rs::the_audit_row_exists_before_unit_container_and_stack_actions_are_dispatched` (pending→denied), `full_stack_units_containers_stacks_and_logs` (real agent, sshd stop denied, zero bus calls); U done `ServicesTab.test.tsx` (protected Stop/Restart disabled, reason as accessible description, Start/Reload enabled), `ActionConfirmModal.test.tsx` (protected unit refused in the modal), `App.phase2.test.tsx` |
 | E4 | `ssh.socket`, `sshd@<conn>.service`, `SSHD.service`, `user@1000.service`, `init.scope` | P | protected | done `protection_covers_sockets_instances_and_case` |
 | E5 | extra blocklist (full name, stem, case) | P,A | protected | P done `extra_blocklist_by_full_name_or_stem`; A done `tests/systemd.rs::extra_protected_units_come_from_the_config` |
 | E6 | unit name with `; space $( ) \` \| & > * ? [ / \ \n \0 ' " ü` | P,H | `InvalidChar`; hub 422, no audit row | P done `rejects_shell_metacharacters_and_whitespace`, `requests_with_invalid_targets_do_not_decode`; H done `tests/phase2.rs::invalid_targets_are_rejected_with_422_and_never_audited`; D done (demo `--check`) |
@@ -453,7 +456,7 @@ contract tests in this commit.
 | E25 | container id not 64 lowercase hex, path injection `../../containers/create` | P,H | rejected at decode; hub 422 | P done `container_id_accepts_full_lowercase_hex_only`; H done `invalid_targets_are_rejected_with_422_and_never_audited` |
 | E26 | container renamed between UI view and action | A | denied "container name changed" | A done `tests/docker.rs::a_renamed_container_is_refused` |
 | E27 | start on running (304) / stop on stopped (304) | A | succeeded "already ..." | A done `tests/docker.rs::start_stop_restart_and_not_modified` |
-| E28 | stack restart skips protected and reports which | P,A,H,U | `skipped_protected` lists them; status rule | P done; A done `stack_restart_skips_protected_members_and_reports_them`; H done `tests/phase2.rs::a_stack_restart_report_is_persisted_and_stack_restarts_get_a_longer_wait`, `full_stack_units_containers_stacks_and_logs`; U to do |
+| E28 | stack restart skips protected and reports which | P,A,H,U | `skipped_protected` lists them; status rule | P done; A done `stack_restart_skips_protected_members_and_reports_them`; H done `tests/phase2.rs::a_stack_restart_report_is_persisted_and_stack_restarts_get_a_longer_wait`, `full_stack_units_containers_stacks_and_logs`; U done `ActionConfirmModal.test.tsx` (members restarted vs skipped before confirm, report in the outcome), `AuditLogDrawer.test.tsx` (report rendered), `App.phase2.test.tsx::restarts a stack through the modal and shows the report` |
 | E29 | stack where every member is protected | P,A | denied, nothing restarted | P done; A done `tests/docker.rs::a_stack_of_only_protected_members_is_denied` |
 | E30 | stack member restart fails mid-way | A | continues, `failed` lists it, status failed | A done `tests/docker.rs::a_member_failing_mid_way_does_not_stop_the_rest` |
 | E31 | stack restart is sequential (no overlapping calls) | A | fake records strictly ordered start/finish | A done `tests/docker.rs::stack_restart_is_sequential` (60 ms per restart, strictly begin/end pairs) |
@@ -472,7 +475,7 @@ contract tests in this commit.
 | E44 | UI socket drops while subscribed | H | topics released (refcount back to 0) | H done `tests/phase2.rs::topics_are_refcounted_across_ui_sockets_and_released_on_close` (socket close → SetStream false) |
 | E45 | agent reconnects while topics are subscribed | H | SetStream true re-sent for each | H done `tests/broker.rs::topics::a_reconnecting_agent_gets_every_subscribed_topic_again`, `tests/phase2.rs::a_late_joiner_gets_a_log_replay_and_a_reconnecting_agent_gets_its_topics` |
 | E46 | late joiner on an active log topic | H | replay batch ≤ 200 lines | H done `tests/broker.rs::topics::late_joiners_get_the_cached_snapshot_and_a_log_replay`, `tests/phase2.rs::a_late_joiner_gets_a_log_replay_and_a_reconnecting_agent_gets_its_topics` |
-| E47 | `seq` gap | U | "lines lost in transit" notice | U to do |
+| E47 | `seq` gap | U | "lines lost in transit" notice | U done `LogPanel.test.tsx` (gap notice with batch count, restart notice on seq back to 0, same-seq replay ignored, latest `dropped_lines`) |
 | E48 | Phase 1 agent (protocol 1) gets a Phase 2 action | H | audit pending→failed "agent too old", nothing sent, session stays up | H done `tests/broker.rs::topics::a_phase1_agent_never_gets_set_stream`, `tests/phase2.rs::a_phase1_agent_gets_no_phase2_frames_and_phase2_actions_are_audited_failed` |
 | E49 | Phase 1 `capabilities_json` row decodes | P | defaults Unavailable | done `phase1_capabilities_json_still_decodes` |
 | E50 | Phase 1 `ActionResult` without `report` | P | decodes, re-encodes identically | done `action_result_report_is_optional_on_the_wire`; H `tests/db.rs::migration_2_adds_reports_and_keeps_phase1_rows` (Phase 1 audit rows decode, report None) |
@@ -483,12 +486,12 @@ contract tests in this commit.
 | E55 | ticket store cap | H | 1025th outstanding → 429 | H done `tests/phase2.rs::outstanding_tickets_are_capped_at_1024` |
 | E56 | audit row written before dispatch for unit/container/stack actions | H | fake agent sees ExecuteAction only after the pending row exists | H done `tests/phase2.rs::the_audit_row_exists_before_unit_container_and_stack_actions_are_dispatched` |
 | E57 | blocking DB does not stall the runtime | H | current_thread runtime test | H done `tests/phase2.rs::a_busy_database_does_not_stall_the_runtime` (current_thread runtime, SQLite write lock held) |
-| E58 | PID deep-link to an existing PID | U | Processes tab, row highlighted, in view | U to do |
-| E59 | PID deep-link to a missing PID (exited / not in snapshot / no snapshot yet) | U | notice, no crash, no stale highlight | U to do |
-| E60 | Services/Docker tab with Unavailable and Restricted states | U | banners with detail, no action buttons | U to do |
-| E61 | keyboard: `1`–`5`, `/`, `Esc`; ignored while typing or with a modal open | U | as stated | U to do |
-| E62 | modal reason empty → Confirm disabled; placeholder shows the example | U | as stated | U to do |
-| E63 | 1500x950 and 390x844 layouts | U | no page overflow; log panel full-screen on phone | U (Gate 3) to do |
+| E58 | PID deep-link to an existing PID | U | Processes tab, row highlighted, in view | U done `App.phase2.test.tsx` (MainPID and container PID: tab switch, search cleared, scrollIntoView on the row, `aria-current` + `hl`, cleared on next interaction); live on vps-showcase |
+| E59 | PID deep-link to a missing PID (exited / not in snapshot / no snapshot yet) | U | notice, no crash, no stale highlight | U done `App.phase2.test.tsx` (missing PID notice + Dismiss, nothing highlighted; no snapshot yet → "Looking for PID n" then resolves) |
+| E60 | Services/Docker tab with Unavailable and Restricted states | U | banners with detail, no action buttons | U done `ServicesTab.test.tsx` (Unavailable, Restricted, read-only banners; read-only rows fully disabled), `DockerTab.test.tsx` (Unavailable and Restricted with the docker-group hint) |
+| E61 | keyboard: `1`–`5`, `/`, `Esc`; ignored while typing or with a modal open | U | as stated | U done `App.phase2.test.tsx` (digits, modifiers, typing, drawer/modal/log panel open, `/`, arrows/Home/End, Esc closes the log panel), `LogPanel.test.tsx` (Esc respects an overlay above) |
+| E62 | modal reason empty → Confirm disabled; placeholder shows the example | U | as stated | U done `ActionConfirmModal.test.tsx::starts with an empty reason, shows the old default as a placeholder, and requires a reason` (every target kind) |
+| E63 | 1500x950 and 390x844 layouts | U | no page overflow; log panel full-screen on phone | U done live (headless Chromium on `demo.sh --showcase`, vps-showcase): every tab, log panel, stats, modal, drawer at both sizes, `scrollWidth == innerWidth`; phone rows render as cards, tab strip scrolls sideways |
 | E64 | unknown `ActiveState` / container state from a newer daemon | P | decodes as `Unknown` | done (P); A `snapshot_lists_units_with_pids_and_skips_invalid_names` maps an unknown ActiveState to `Unknown` |
 | E65 | demo `--check`: capability states reported, ticket flow, `?token=` refused, protected unit stop denied with audit, invalid unit 422 | D | PASS lines | D done: `scripts/demo.sh --check` capability states, ticket 101 then 401, `?token=` 401, Subscribe SystemdUnits snapshot (`scripts/ws-subscribe-check.mjs`), sshd stop denied + audited, invalid unit 422 with no audit row (18 checks) |
 

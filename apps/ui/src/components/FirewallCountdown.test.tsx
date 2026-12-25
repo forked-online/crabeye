@@ -67,6 +67,8 @@ describe("FirewallCountdown (E78)", () => {
     expect(live).toHaveTextContent("9 seconds left");
     tick(1_000);
     expect(live).toHaveTextContent("8 seconds left");
+    tick(7_000);
+    expect(live).toHaveTextContent(/^1 second left to confirm/);
   });
 
   it("confirms or rolls back on request; at zero it says the agent is rolling back", () => {

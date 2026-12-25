@@ -384,6 +384,29 @@ describe("PID deep-link", () => {
     expect(screen.getByTestId("log-stale")).toHaveTextContent(/Hub unreachable/);
   });
 
+  it("on phones, a PID deep-link scrolls only to the highlighted row, never back to the tab strip", async () => {
+    const mm = vi.fn((q: string) => ({ matches: q.includes("960px"), media: q, addEventListener() {}, removeEventListener() {} }));
+    vi.stubGlobal("matchMedia", mm);
+    const spy = vi.fn();
+    const orig = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = spy;
+    try {
+      const { api } = await boot();
+      api.push(processes());
+      fireEvent.click(tab("Services"));
+      api.push({ type: "SystemdUnits", data: { node_id: "n-1", snapshot: unitsSnapshot() } });
+      spy.mockClear();
+      fireEvent.click(within(screen.getByTestId("unit-row-system-nginx.service")).getByRole("button", { name: "Show PID 2310 in Processes" }));
+      const row = await screen.findByTestId("proc-row-2310");
+      await waitFor(() => expect(spy).toHaveBeenCalled());
+      // The row's own scroll is the only one: a scroll of #node-views would race it and win.
+      expect(spy.mock.contexts.every((el) => el === row)).toBe(true);
+    } finally {
+      Element.prototype.scrollIntoView = orig;
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("on phones, brings the tab content into view after a tab or node change", async () => {
     const mm = vi.fn((q: string) => ({ matches: q.includes("960px"), media: q, addEventListener() {}, removeEventListener() {} }));
     vi.stubGlobal("matchMedia", mm);

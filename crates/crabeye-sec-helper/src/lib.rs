@@ -12,6 +12,7 @@
 pub mod ctx;
 pub mod fail2ban;
 pub mod firewall;
+pub mod smart;
 pub mod tool;
 pub mod whitelist;
 
@@ -116,9 +117,13 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
     if let HelperOp::Fail2banStatus = op {
         return Ok(HelperResult::Fail2ban(fail2ban::snapshot(ctx)));
     }
+    // Read-only: never waits for (or holds) the state lock.
+    if let HelperOp::SmartRead { device } = op {
+        return smart::read(ctx, device);
+    }
     let _lock = lock(ctx)?;
     match op {
-        HelperOp::Probe | HelperOp::Fail2banStatus => unreachable_op(),
+        HelperOp::Probe | HelperOp::Fail2banStatus | HelperOp::SmartRead { .. } => unreachable_op(),
         HelperOp::Fail2banBan { jail, ip, protected } => fail2ban::ban(ctx, jail, *ip, protected),
         HelperOp::Fail2banUnban { jail, ip } => fail2ban::unban(ctx, jail, *ip),
         HelperOp::WhitelistAdd { scope, cidr } => whitelist::add(ctx, scope, cidr),
@@ -138,11 +143,6 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
         HelperOp::FirewallRollback { change_id, cause } => firewall::rollback(ctx, change_id, *cause),
         HelperOp::FirewallPendingList => Ok(firewall::pending_list(ctx)),
         HelperOp::FirewallAck { change_id } => firewall::ack(ctx, change_id),
-        // Phase 4: the smartctl runner arrives in P4-M3.
-        HelperOp::SmartRead { .. } => Err(err(
-            HelperErrorKind::Unavailable,
-            "SMART is not implemented in this helper build yet",
-        )),
     }
 }
 

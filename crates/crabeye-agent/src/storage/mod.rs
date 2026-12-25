@@ -11,6 +11,7 @@ pub mod diskstats;
 pub mod fs;
 pub mod mountinfo;
 pub mod pools;
+pub mod smart;
 pub mod statvfs;
 pub mod sysfs;
 
@@ -25,8 +26,11 @@ use tokio::time::MissedTickBehavior;
 
 use crabeye_proto::{
     byte_usage, inode_usage, AgentMessage, DiskCounters, DiskInfo, FsClass, InodeUsage,
-    ModuleState, StorageSnapshot, DISK_IO_INTERVAL_MS, STORAGE_SNAPSHOT_INTERVAL_MS,
+    ModuleState, SmartDiskHealth, StorageSnapshot, DISK_IO_INTERVAL_MS, SMART_CACHE_TTL_MS,
+    SMART_REFRESH_MIN_INTERVAL_MS, STORAGE_SNAPSHOT_INTERVAL_MS,
 };
+
+use crate::security::helper::SecHelper;
 
 use crate::actions::now_unix_ms;
 use diskstats::{parse_diskstats, DiskIoTracker};
@@ -87,6 +91,21 @@ pub struct StorageModule {
     changed: Arc<Notify>,
     /// The last snapshot had a statvfs EACCES.
     restricted: AtomicBool,
+    /// Phase 4 SMART: the helper (none = SMART Unavailable).
+    helper: Option<Arc<dyn SecHelper>>,
+    /// `(smart, detail)` from the last helper probe.
+    smart_probe: StdMutex<Option<(ModuleState, Option<String>)>>,
+    /// Latest result per disk name.
+    smart_cache: StdMutex<HashMap<String, SmartDiskHealth>>,
+    /// A reader task is running (at most one helper run at a time).
+    smart_running: Arc<AtomicBool>,
+    /// Disks of the last snapshot (what a refresh reads).
+    last_disks: StdMutex<Vec<DiskInfo>>,
+    /// `RefreshSmart` (only a running topic listens).
+    refresh: Arc<Notify>,
+    /// Cache lifetime and the "Check now" floor (shortened by tests).
+    pub smart_ttl_ms: u64,
+    pub smart_refresh_min_ms: u64,
 }
 
 impl StorageModule {
@@ -100,7 +119,46 @@ impl StorageModule {
             io_every: Duration::from_millis(DISK_IO_INTERVAL_MS),
             changed: Arc::new(Notify::new()),
             restricted: AtomicBool::new(false),
+            helper: None,
+            smart_probe: StdMutex::new(None),
+            smart_cache: StdMutex::new(HashMap::new()),
+            smart_running: Arc::new(AtomicBool::new(false)),
+            last_disks: StdMutex::new(Vec::new()),
+            refresh: Arc::new(Notify::new()),
+            smart_ttl_ms: SMART_CACHE_TTL_MS,
+            smart_refresh_min_ms: SMART_REFRESH_MIN_INTERVAL_MS,
         }
+    }
+
+    /// SMART through this helper.
+    pub fn with_helper(mut self, helper: Arc<dyn SecHelper>) -> Self {
+        self.helper = Some(helper);
+        self
+    }
+
+    /// Record the helper probe's SMART fields (the runtime re-probes every 30 s).
+    pub fn set_smart_probe(&self, state: ModuleState, detail: Option<String>) {
+        *self.smart_probe.lock().unwrap_or_else(|e| e.into_inner()) = Some((state, detail));
+    }
+
+    /// `RefreshSmart` from the hub: a running Storage topic re-reads disks
+    /// whose result is at least `smart_refresh_min_ms` old; with the topic
+    /// off it does nothing (no SMART reads while nobody looks).
+    pub fn refresh_smart(&self) {
+        self.refresh.notify_waiters();
+    }
+
+    /// A SMART reader task is running.
+    pub fn smart_reading(&self) -> bool {
+        self.smart_running.load(Ordering::SeqCst)
+    }
+
+    /// Start a background read of every disk whose result is at least
+    /// `min_age_ms` old (or missing); `false` when nothing needed reading or
+    /// a read is already running.
+    pub fn schedule_smart(self: &Arc<Self>, min_age_ms: u64) -> bool {
+        let _ = (min_age_ms, &self.smart_running, &self.last_disks, &self.smart_cache);
+        todo!("P4-M3 schedule_smart")
     }
 
     /// The real `/` with the real statvfs, or a validated simulated root
@@ -261,8 +319,9 @@ impl StorageModule {
         }
     }
 
-    /// The `smart` capability (P4-M3 reads it from the helper probe).
+    /// The `smart` capability from the helper probe.
     pub async fn smart_capability(&self) -> ModuleState {
+        // P4-M3 red: read from the helper probe in the green commit.
         ModuleState::Unavailable
     }
 

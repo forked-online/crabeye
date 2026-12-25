@@ -45,6 +45,9 @@ pub struct ProbeStates {
     pub helper_detail: Option<String>,
     pub fail2ban: ModuleState,
     pub firewall: ModuleState,
+    /// Phase 4: SMART through the helper (an older helper reads Unavailable).
+    pub smart: ModuleState,
+    pub smart_detail: Option<String>,
 }
 
 impl ProbeStates {
@@ -56,18 +59,25 @@ impl ProbeStates {
                     .then(|| p.fail2ban_detail.clone().unwrap_or_else(|| "crabeye-sec-helper is not running as root".into())),
                 fail2ban: p.fail2ban,
                 firewall: p.firewall,
+                // P4-M3 red: the probe's smart fields are read in the green commit.
+                smart: ModuleState::Unavailable,
+                smart_detail: None,
             },
             Err(CallError::Unavailable(m)) => Self {
                 helper: ModuleState::Unavailable,
                 helper_detail: Some(m),
                 fail2ban: ModuleState::Unavailable,
                 firewall: ModuleState::Unavailable,
+                smart: ModuleState::Unavailable,
+                smart_detail: None,
             },
             Err(e) => Self {
                 helper: ModuleState::Restricted,
                 helper_detail: Some(e.message()),
                 fail2ban: ModuleState::Restricted,
                 firewall: ModuleState::Restricted,
+                smart: ModuleState::Restricted,
+                smart_detail: None,
             },
         }
     }

@@ -12,7 +12,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crabeye_proto::sec_helper::{
-    HelperErrorKind, HelperTestConfig, FAIL2BAN_CLIENT_PATH, NFT_PATH, SSHD_PATH, UFW_PATH,
+    HelperErrorKind, HelperTestConfig, FAIL2BAN_CLIENT_PATH, NFT_PATH, SMARTCTL_PATH, SSHD_PATH,
+    UFW_PATH,
 };
 
 use crate::{err, HelperFailure};
@@ -28,6 +29,8 @@ pub struct Tools {
     pub ufw: Option<PathBuf>,
     pub nft: Option<PathBuf>,
     pub sshd: Option<PathBuf>,
+    /// Phase 4: `smartctl` (read-only SMART).
+    pub smartctl: Option<PathBuf>,
 }
 
 impl Tools {
@@ -37,6 +40,7 @@ impl Tools {
             ufw: Some(PathBuf::from(UFW_PATH)),
             nft: Some(PathBuf::from(NFT_PATH)),
             sshd: Some(PathBuf::from(SSHD_PATH)),
+            smartctl: Some(PathBuf::from(SMARTCTL_PATH)),
         }
     }
 }
@@ -103,6 +107,7 @@ impl Ctx {
                 ufw: cfg.ufw,
                 nft: cfg.nft,
                 sshd: cfg.sshd,
+                smartctl: cfg.smartctl,
             },
             cfg.now_unix_ms,
             cfg.assume_privileged,
@@ -188,6 +193,7 @@ pub fn validate_test_config(cfg: &HelperTestConfig, uid: u32) -> Result<(), Stri
         ("ufw", &cfg.ufw),
         ("nft", &cfg.nft),
         ("sshd", &cfg.sshd),
+        ("smartctl", &cfg.smartctl),
     ] {
         let Some(tool) = tool else { continue };
         canonical_owned(tool, uid, name)?;

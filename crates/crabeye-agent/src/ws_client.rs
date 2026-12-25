@@ -69,7 +69,7 @@ impl AgentRuntime {
         let mut streams = StreamContext::new(Some(systemd), Some(docker));
         streams.journalctl = cfg.journalctl_path.clone().into_os_string();
         streams.security = Some(security.clone());
-        let storage = Arc::new(StorageModule::for_root(cfg.storage.test_root.clone()));
+        let storage = Arc::new(StorageModule::for_root(cfg.storage.test_root.clone()).with_helper(security.helper()));
         if let Some(root) = &cfg.storage.test_root {
             tracing::warn!(
                 "storage reads a SIMULATED tree at {} ([storage] test_root, showcase only)",
@@ -141,6 +141,9 @@ impl AgentRuntime {
         let phase3 = match &self.security {
             Some(sec) => {
                 let p = sec.probe().await;
+                if let Some(st) = &self.storage {
+                    st.set_smart_probe(p.smart, p.smart_detail.clone());
+                }
                 NodeCapabilities::phase3(phase2, p.helper, p.fail2ban, p.firewall)
             }
             None => phase2,
@@ -410,8 +413,10 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                         });
                     }
                     Ok(HubMessage::Welcome { .. }) => {}
-                    // Phase 4: handled by the storage module (P4-M3).
-                    Ok(HubMessage::RefreshSmart) => tracing::debug!("RefreshSmart: no storage module yet"),
+                    Ok(HubMessage::RefreshSmart) => match &rt.storage {
+                        Some(st) => st.refresh_smart(),
+                        None => tracing::debug!("RefreshSmart: no storage module on this agent"),
+                    },
                     Ok(HubMessage::FirewallResolvedAck { change_id }) => {
                         tracing::debug!(%change_id, "firewall resolution acknowledged");
                         if let Some(sec) = rt.security.clone() {

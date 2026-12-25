@@ -498,9 +498,10 @@ pub fn smart_health_from_smartctl(
     h
 }
 
-#[cfg(test)]
-pub(crate) mod fixtures {
-    //! Trimmed but realistic smartctl 7.x `--json=c` outputs.
+#[doc(hidden)]
+pub mod fixtures {
+    //! Trimmed but realistic smartctl 7.x `--json=c` outputs, shared by the
+    //! classification tests, the helper tests and the showcase simulator.
 
     pub const NVME_HEALTHY: &str = r#"{"json_format_version":[1,0],"smartctl":{"version":[7,4],"exit_status":0},"device":{"name":"/dev/nvme0n1","info_name":"/dev/nvme0n1","type":"nvme","protocol":"NVMe"},"model_name":"Samsung SSD 980 PRO 1TB","serial_number":"S5GXNX0T123456","firmware_version":"5B2QGXA7","nvme_total_capacity":1000204886016,"user_capacity":{"blocks":1953525168,"bytes":1000204886016},"smart_support":{"available":true,"enabled":true},"smart_status":{"passed":true,"nvme":{"value":0}},"nvme_smart_health_information_log":{"critical_warning":0,"temperature":41,"available_spare":100,"available_spare_threshold":10,"percentage_used":3,"data_units_read":12345678,"data_units_written":23456789,"power_cycles":812,"power_on_hours":5321,"unsafe_shutdowns":41,"media_errors":0,"num_err_log_entries":0},"temperature":{"current":41},"power_cycle_count":812,"power_on_time":{"hours":5321}}"#;
 

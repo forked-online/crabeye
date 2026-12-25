@@ -945,6 +945,108 @@ async fn a_client_that_walks_away_from_a_silent_agent_gets_the_row_timed_out() {
     assert!(e.result_message.as_deref().unwrap_or("").contains("timed out"), "{e:?}");
 }
 
+/// A hub on a database prepared by `prep` (rows written before it starts),
+/// with the serve task's handle so a test can stop it and wait for it.
+async fn start_hub_prepared(
+    opts: HubOptions,
+    prep: impl FnOnce(&Db, &str),
+) -> (Hub, tokio::task::JoinHandle<()>) {
+    let dir = tempfile::tempdir().expect("tmp");
+    let db = Arc::new(Db::open(&dir.path().join("hub.db")).expect("db"));
+    let (node, agent_token) = db.create_node("local-demo").expect("node");
+    let (_, ui_token) = db.create_ui_token("demo-ui").expect("ui token");
+    prep(&db, &node.id);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serve_db = db.clone();
+    let served = tokio::spawn(async move {
+        crabeye_hub::serve(listener, serve_db, opts, async {
+            let _ = stopped.await;
+        })
+        .await
+        .expect("serve");
+    });
+    (
+        Hub { addr, db, agent_token, node_id: node.id, ui_token, _stop: stop, dir },
+        served,
+    )
+}
+
+#[tokio::test]
+async fn pending_rows_a_stopped_hub_left_behind_are_failed_at_startup() {
+    // R4-L1: a hub stop or crash between the pending row and the finalize left
+    // the row pending for ever (no startup sweep).
+    let restart = ActionRequest::SystemdUnit { unit: unit(UnitScope::System, "nginx.service"), action: SystemdUnitAction::Restart };
+    let mut ids = (String::new(), String::new());
+    let (hub, _served) = start_hub_prepared(HubOptions::default(), |db, node| {
+        let left = db.audit_create_pending("demo-ui", node, &restart, "left behind").expect("pending");
+        let done = db.audit_create_pending("demo-ui", node, &restart, "finished").expect("pending");
+        db.audit_finalize(&done.id, ActionStatus::Succeeded, "restarted nginx.service", 5).expect("finalize");
+        ids = (left.id, done.id);
+    })
+    .await;
+    let rows = audit(&hub).await;
+    let left = rows.iter().find(|e| e.id == ids.0).expect("left row");
+    assert_eq!(left.status, ActionStatus::Failed, "{left:?}");
+    assert_eq!(left.result_message.as_deref(), Some("hub restarted before the verdict; outcome unknown"));
+    assert!(left.finished_at_ms.is_some(), "{left:?}");
+    let done = rows.iter().find(|e| e.id == ids.1).expect("done row");
+    assert_eq!(done.status, ActionStatus::Succeeded, "finalized rows are left alone: {done:?}");
+    assert_eq!(done.result_message.as_deref(), Some("restarted nginx.service"));
+}
+
+#[tokio::test]
+async fn a_graceful_hub_stop_waits_for_detached_action_tasks() {
+    // R4-L1: an action whose client walked away runs in a detached task; a hub
+    // shutdown used to return (and the process exit) without waiting for it,
+    // so its row could stay pending.
+    let (hub, served) = start_hub_prepared(
+        HubOptions { action_timeout: Duration::from_secs(20), ..HubOptions::default() },
+        |_, _| {},
+    )
+    .await;
+    let mut agent = fake_agent(&hub).await;
+    let sock = post_and_hold(
+        &hub,
+        ActionRequest::SystemdUnit { unit: unit(UnitScope::System, "nginx.service"), action: SystemdUnitAction::Restart },
+    )
+    .await;
+    let Some(HubMessage::ExecuteAction { action_id, .. }) =
+        recv_until(&mut agent, Duration::from_secs(5), |m| matches!(m, HubMessage::ExecuteAction { .. })).await
+    else {
+        panic!("no ExecuteAction")
+    };
+    drop(sock);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Hold the SQLite write lock from another connection, so the task's
+    // finalize waits on busy_timeout (5 s) after the shutdown fails its wait.
+    let raw = rusqlite::Connection::open(hub.dir.path().join("hub.db")).expect("raw");
+    raw.execute_batch("BEGIN IMMEDIATE; UPDATE nodes SET name = name;").expect("lock");
+    let Hub { db, _stop: stop, dir: _dir, .. } = hub;
+    let _ = stop.send(());
+    let mut served = served;
+    // The task is still finalizing: serve() must not have returned yet.
+    let early = tokio::time::timeout(Duration::from_millis(800), &mut served).await;
+    assert!(early.is_err(), "serve() returned while an action task was still finalizing its row");
+    raw.execute_batch("COMMIT;").expect("unlock");
+    tokio::time::timeout(Duration::from_secs(15), served).await.expect("bounded shutdown").expect("join");
+    // serve() has returned: the row is already final, not pending.
+    let row = db.audit_get(&action_id).expect("read").expect("row");
+    assert_ne!(row.status, ActionStatus::Pending, "{row:?}");
+    assert_eq!(row.status, ActionStatus::Failed, "{row:?}");
+    drop(agent);
+}
+
+#[test]
+fn unit_actions_end_on_the_agent_before_the_hub_stops_waiting() {
+    // R4-L2: the agent's one deadline for a unit action sits below the hub's wait.
+    assert!(
+        crabeye_agent::systemd::DEFAULT_ACTION_DEADLINE + Duration::from_millis(500)
+            <= HubOptions::default().action_timeout
+    );
+}
+
 #[test]
 fn single_container_actions_wait_comfortably_above_dockers_stop_grace() {
     // The agent asks Docker for STOP_GRACE_SECS before SIGKILL on stop/restart;

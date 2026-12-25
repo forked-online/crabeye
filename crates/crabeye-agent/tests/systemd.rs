@@ -38,6 +38,7 @@ fn settings(system: PathBuf, users: Vec<PathBuf>) -> SystemdSettings {
         job_timeout: Duration::from_secs(3),
         connect_timeout: Duration::from_secs(2),
         call_timeout: Duration::from_secs(5),
+        action_deadline: Duration::from_secs(9),
     }
 }
 
@@ -335,6 +336,48 @@ async fn a_manager_that_hangs_on_the_job_calls_is_bounded() {
     // The call may have reached systemd: the outcome is unknown, not "not run".
     assert!(v.message.contains("outcome unknown"), "{v:?}");
     assert_eq!(fake.calls(), vec!["RestartUnit(nginx.service)"]);
+}
+
+#[tokio::test]
+async fn one_deadline_bounds_the_whole_unit_action_below_the_hubs_wait() {
+    // R4-L2: guard + manager proxy + Subscribe + JobRemoved subscription + the
+    // job call (each up to call_timeout) + the job wait (job_timeout) could
+    // add up to ~29.5 s while the hub waits 10 s. One deadline now covers it all.
+    assert!(
+        crabeye_agent::systemd::DEFAULT_ACTION_DEADLINE < Duration::from_secs(10),
+        "below the hub's unit-action wait"
+    );
+    let Some((bus, fake)) = fake_system().await else {
+        return;
+    };
+    let mut s = settings(bus.socket.clone(), vec![]);
+    s.call_timeout = Duration::from_millis(2000);
+    s.job_timeout = Duration::from_secs(5);
+    s.action_deadline = Duration::from_millis(1000);
+    let m = SystemdModule::new(s);
+
+    // Slow (not hung) calls, then a job that never finishes: every step is
+    // inside its own limit, the sum is not. The verdict comes at the deadline.
+    fake.set_call_delay(Duration::from_millis(300));
+    fake.set_script(JobScript::Never);
+    let started = std::time::Instant::now();
+    let v = m.execute(&sys("nginx.service"), SystemdUnitAction::Restart).await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1600), "bounded by the 1 s deadline: {took:?}");
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(v.message.contains(JOB_STILL_RUNNING), "the job went out: {v:?}");
+    assert_eq!(fake.calls(), vec!["RestartUnit(nginx.service)"]);
+
+    // A Subscribe slower than what is left of the deadline (but inside
+    // call_timeout): nothing is started, and the verdict says so.
+    fake.set_call_delay(Duration::from_millis(1500));
+    let started = std::time::Instant::now();
+    let v = m.execute(&sys("nginx.service"), SystemdUnitAction::Stop).await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_millis(1600), "bounded by the 1 s deadline: {took:?}");
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(v.message.contains("did not answer") && v.message.contains("nothing was started"), "{v:?}");
+    assert_eq!(fake.calls(), vec!["RestartUnit(nginx.service)"], "no StopUnit after a late Subscribe");
 }
 
 #[tokio::test]

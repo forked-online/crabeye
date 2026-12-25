@@ -50,10 +50,16 @@ pub struct SystemdSettings {
     /// Longest a probe or list call may wait for the bus (a hung systemd or
     /// bus must not block `Hello`, a snapshot or the next re-probe forever).
     pub call_timeout: Duration,
+    /// One deadline for a whole unit action (guard, every call and the job
+    /// wait), below the hub's 10 s wait so the verdict always reaches it
+    /// (round 4, R4-L2).
+    pub action_deadline: Duration,
 }
 
 /// Default for [`SystemdSettings::call_timeout`].
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default for [`SystemdSettings::action_deadline`]: below the hub's 10 s.
+pub const DEFAULT_ACTION_DEADLINE: Duration = Duration::from_secs(9);
 
 impl SystemdSettings {
     /// From the agent config plus `$XDG_RUNTIME_DIR/bus` when that is set.
@@ -73,6 +79,7 @@ impl SystemdSettings {
             job_timeout: DEFAULT_JOB_TIMEOUT,
             connect_timeout: Duration::from_secs(2),
             call_timeout: DEFAULT_CALL_TIMEOUT,
+            action_deadline: DEFAULT_ACTION_DEADLINE,
         }
     }
 }

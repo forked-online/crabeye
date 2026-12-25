@@ -628,6 +628,66 @@ pub fn blocking_rule_refusal(
     None
 }
 
+/// Which (family, protocol) pairs a set of allow rules reaches from
+/// anywhere: a rule with no source reaches both families, `0.0.0.0/0` only
+/// IPv4 and `::/0` only IPv6; a narrower source reaches neither.
+#[derive(Default)]
+struct Coverage {
+    v4: Vec<RuleProto>,
+    v6: Vec<RuleProto>,
+}
+
+impl Coverage {
+    fn add(&mut self, s: &FirewallRuleSpec) {
+        let protos: &[RuleProto] = match s.proto {
+            RuleProto::Any => &[RuleProto::Tcp, RuleProto::Udp],
+            RuleProto::Tcp => &[RuleProto::Tcp],
+            RuleProto::Udp => &[RuleProto::Udp],
+        };
+        let (v4, v6) = match s.source {
+            None => (true, true),
+            Some(c) if c.is_any() => (c.is_ipv4(), !c.is_ipv4()),
+            Some(_) => (false, false),
+        };
+        for p in protos {
+            if v4 {
+                self.v4.push(*p);
+            }
+            if v6 {
+                self.v6.push(*p);
+            }
+        }
+    }
+
+    /// Nothing at all reaches any of `protos`.
+    fn none(&self, protos: &[RuleProto]) -> bool {
+        !protos.iter().any(|p| self.v4.contains(p) || self.v6.contains(p))
+    }
+
+    fn missing_family(&self, protos: &[RuleProto]) -> Option<&'static str> {
+        if protos.iter().any(|p| !self.v4.contains(p)) {
+            Some("IPv4")
+        } else if protos.iter().any(|p| !self.v6.contains(p)) {
+            Some("IPv6")
+        } else {
+            None
+        }
+    }
+
+    /// The first uncovered pair, worded ("UDP over IPv6").
+    fn missing(&self, protos: &[RuleProto]) -> Option<String> {
+        for (family, have) in [("IPv4", &self.v4), ("IPv6", &self.v6)] {
+            for p in protos {
+                if !have.contains(p) {
+                    let name = if *p == RuleProto::Udp { "UDP" } else { "TCP" };
+                    return Some(format!("{name} over {family}"));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Why `change` is refused on a node whose firewall reads `status`, or `None`.
 /// Server-side lockout guard, run by the hub (early), the agent and the helper:
 /// one pending change at a time; never deny SSH, `tailscale0`, `lo`, the
@@ -676,24 +736,40 @@ pub fn firewall_change_refusal(
             if !policy.blocks() {
                 return None;
             }
-            let allows = |pred: &dyn Fn(&FirewallRuleSpec) -> bool| {
-                status
-                    .rules
-                    .iter()
-                    .filter_map(|r| r.spec.as_ref())
-                    .any(|s| !s.action.blocks() && pred(s))
+            // What the allow rules matching `pred` cover, per family and
+            // protocol (P3-M5: "from 0.0.0.0/0" is IPv4 only).
+            let covered = |pred: &dyn Fn(&FirewallRuleSpec) -> bool| {
+                let mut c = Coverage::default();
+                for s in status.rules.iter().filter_map(|r| r.spec.as_ref()) {
+                    if !s.action.blocks() && pred(s) {
+                        c.add(s);
+                    }
+                }
+                c
             };
             for p in ssh {
-                if !allows(&|s| s.covers_tcp_port(*p) && s.from_anywhere() && s.interface.is_none())
-                {
+                let c = covered(&|s| s.covers_tcp_port(*p) && s.interface.is_none());
+                if c.none(&[RuleProto::Tcp]) {
                     return Some(format!(
                         "default deny incoming needs an allow rule for SSH ({p}/tcp from anywhere) first"
                     ));
                 }
+                if let Some(family) = c.missing_family(&[RuleProto::Tcp]) {
+                    return Some(format!(
+                        "default deny incoming needs SSH ({p}/tcp) allowed from anywhere over {family} too (no source, or both 0.0.0.0/0 and ::/0)"
+                    ));
+                }
             }
-            if !allows(&|s| s.on_interface(TAILSCALE_INTERFACE) && s.port.is_none()) {
+            let both = [RuleProto::Tcp, RuleProto::Udp];
+            let c = covered(&|s| s.on_interface(TAILSCALE_INTERFACE) && s.port.is_none());
+            if c.none(&both) {
                 return Some(format!(
                     "default deny incoming needs an allow rule for all traffic on {TAILSCALE_INTERFACE} first"
+                ));
+            }
+            if let Some(missing) = c.missing(&both) {
+                return Some(format!(
+                    "default deny incoming needs all traffic on {TAILSCALE_INTERFACE} allowed for TCP and UDP from both families first ({missing} is not)"
                 ));
             }
             None

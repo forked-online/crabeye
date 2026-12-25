@@ -302,13 +302,19 @@ impl SecurityModule {
                     Err(e) => Verdict::failed(e.message()),
                     Ok(mut status) => {
                         let procs = self.processes().await;
-                        Self::union_ssh(&mut status, &Self::sshd_ports(&procs));
+                        let seen = Self::sshd_ports(&procs);
+                        Self::union_ssh(&mut status, &seen);
                         if let Some(p) = self.deadman.current().await {
                             status.pending = Some(p);
                         }
                         match firewall_change_refusal(change, &status, &protected) {
                             Some(why) => Verdict::denied(why),
-                            None => self.deadman.apply(action_id, change.clone(), protected.clone()).await,
+                            // The helper adds the ports this agent sees (P3-M2).
+                            None => {
+                                self.deadman
+                                    .apply_with_ssh(action_id, change.clone(), protected.clone(), seen)
+                                    .await
+                            }
                         }
                     }
                 }

@@ -268,13 +268,26 @@ impl DeadMan {
         action_id: &str,
         change: FirewallChange,
         protected: ProtectedIps,
-        _extra_ssh_ports: Vec<u16>,
+        extra_ssh_ports: Vec<u16>,
     ) -> Verdict {
-        self.apply(action_id, change, protected).await
+        self.apply_inner(action_id, change, protected, extra_ssh_ports).await
     }
 
     /// `FirewallChange`: apply through the helper and start the timer.
     pub async fn apply(self: &Arc<Self>, action_id: &str, change: FirewallChange, protected: ProtectedIps) -> Verdict {
+        self.apply_inner(action_id, change, protected, Vec::new()).await
+    }
+
+    async fn apply_inner(
+        self: &Arc<Self>,
+        action_id: &str,
+        change: FirewallChange,
+        protected: ProtectedIps,
+        mut extra_ssh_ports: Vec<u16>,
+    ) -> Verdict {
+        extra_ssh_ports.retain(|p| *p != 0);
+        extra_ssh_ports.dedup();
+        extra_ssh_ports.truncate(crabeye_proto::sec_helper::MAX_EXTRA_SSH_PORTS);
         let Ok(change_id) = ChangeId::parse(action_id) else {
             return Verdict::failed(format!("action id {action_id} cannot be a change id"));
         };
@@ -293,7 +306,7 @@ impl DeadMan {
                 change,
                 protected,
                 timeout_ms,
-                extra_ssh_ports: Vec::new(),
+                extra_ssh_ports,
             })
             .await;
         let verdict = match answer {

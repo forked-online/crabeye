@@ -323,13 +323,35 @@ export function defaultIncomingRefusal(policy: FirewallPolicy, status: FirewallS
   if (status.pending) return `another firewall change (${status.pending.change_id}) is awaiting confirmation`;
   if (policy === "allow") return null;
   const specs = status.rules.flatMap((r) => (r.spec ? [r.spec] : []));
-  const allows = (pred: (s: FirewallRuleSpec) => boolean) => specs.some((s) => !blocks(s.action) && pred(s));
+  // Which (family, protocol) pairs the matching allow rules reach from anywhere (P3-M5: 0.0.0.0/0 is IPv4 only).
+  const covered = (pred: (s: FirewallRuleSpec) => boolean) => {
+    const c = { v4: new Set<string>(), v6: new Set<string>() };
+    for (const s of specs) {
+      if (blocks(s.action) || !pred(s)) continue;
+      const protos = s.proto === "any" ? ["tcp", "udp"] : [s.proto];
+      const anySrc = !!s.source && /\/0$/.test(s.source);
+      const v4 = !s.source || (anySrc && !s.source.includes(":"));
+      const v6 = !s.source || (anySrc && s.source.includes(":"));
+      for (const p of protos) {
+        if (v4) c.v4.add(p);
+        if (v6) c.v6.add(p);
+      }
+    }
+    return c;
+  };
   for (const p of sshOrDefault(status.ssh_ports)) {
-    if (!allows((s) => coversTcpPort(s, p) && fromAnywhere(s) && !s.interface)) {
-      return `default deny incoming needs an allow rule for SSH (${p}/tcp from anywhere) first`;
+    const c = covered((s) => coversTcpPort(s, p) && !s.interface);
+    if (!c.v4.has("tcp") && !c.v6.has("tcp")) return `default deny incoming needs an allow rule for SSH (${p}/tcp from anywhere) first`;
+    const family = !c.v4.has("tcp") ? "IPv4" : !c.v6.has("tcp") ? "IPv6" : null;
+    if (family) return `default deny incoming needs SSH (${p}/tcp) allowed from anywhere over ${family} too (no source, or both 0.0.0.0/0 and ::/0)`;
+  }
+  const t = covered((s) => s.interface === "tailscale0" && !s.port);
+  if (t.v4.size === 0 && t.v6.size === 0) return "default deny incoming needs an allow rule for all traffic on tailscale0 first";
+  for (const [family, have] of [["IPv4", t.v4], ["IPv6", t.v6]] as const) {
+    for (const p of ["tcp", "udp"]) {
+      if (!have.has(p)) return `default deny incoming needs all traffic on tailscale0 allowed for TCP and UDP from both families first (${p.toUpperCase()} over ${family} is not)`;
     }
   }
-  if (!allows((s) => s.interface === "tailscale0" && !s.port)) return "default deny incoming needs an allow rule for all traffic on tailscale0 first";
   return null;
 }
 

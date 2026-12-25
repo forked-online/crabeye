@@ -20,8 +20,8 @@ use crabeye_proto::firewall::{
     NFT_MANAGED_FAMILY, NFT_MANAGED_TABLE, TAILSCALE_INTERFACE, UFW_MANAGED_COMMENT_PREFIX,
 };
 use crabeye_proto::sec_helper::{
-    HelperErrorKind, HelperResult, RollbackCause, SEC_STATE_DIR, UFW_USER6_RULES_PATH,
-    UFW_USER_RULES_PATH,
+    HelperErrorKind, HelperResult, RollbackCause, MAX_EXTRA_SSH_PORTS, SEC_STATE_DIR,
+    UFW_USER6_RULES_PATH, UFW_USER_RULES_PATH,
 };
 use crabeye_proto::security::{Cidr, ProtectedIps, TAILNET_RANGES};
 use crabeye_proto::ModuleState;
@@ -638,6 +638,7 @@ pub fn apply(
     change: &FirewallChange,
     protected: &ProtectedIps,
     timeout_ms: u64,
+    extra_ssh_ports: &[u16],
 ) -> Result<HelperResult, HelperFailure> {
     if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
         return Err(err(
@@ -645,12 +646,24 @@ pub fn apply(
             format!("timeout_ms must be {MIN_TIMEOUT_MS}..={MAX_TIMEOUT_MS}"),
         ));
     }
+    if extra_ssh_ports.len() > MAX_EXTRA_SSH_PORTS || extra_ssh_ports.contains(&0) {
+        return Err(err(
+            HelperErrorKind::Invalid,
+            format!("extra_ssh_ports: at most {MAX_EXTRA_SSH_PORTS} ports, none 0"),
+        ));
+    }
     if let FirewallChange::AddRule { rule } = change {
         rule.validate()
             .map_err(|e| err(HelperErrorKind::Invalid, e.to_string()))?;
     }
     ensure_state_dirs(ctx)?;
-    let r = read(ctx);
+    let mut r = read(ctx);
+    // The agent's ports only add to the helper's own (guard + nft preamble).
+    for p in extra_ssh_ports {
+        if !r.status.ssh_ports.contains(p) {
+            r.status.ssh_ports.push(*p);
+        }
+    }
     match r.status.state {
         ModuleState::Available => {}
         ModuleState::Restricted => {

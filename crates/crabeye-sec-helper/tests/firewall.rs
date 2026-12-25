@@ -524,3 +524,36 @@ fn nftables_backend_writes_only_its_own_table() {
         assert!(!c.args.iter().any(|a| a == "filter" || a == "flush" || a == "delete"), "{:?}", c.args);
     }
 }
+
+#[test]
+fn a_default_policy_change_rolls_back_with_ufws_defaults_file() {
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sshd(&mut sb);
+    std::fs::create_dir_all(sb.path("/etc/default")).expect("dir");
+    let defaults = sb.path("/etc/default/ufw");
+    let original = "IPV6=yes\nDEFAULT_INPUT_POLICY=\"ACCEPT\"\nDEFAULT_OUTPUT_POLICY=\"ACCEPT\"\n";
+    std::fs::write(&defaults, original).expect("defaults");
+    std::fs::write(sb.path("/etc/ufw/user.rules"), USER_RULES).expect("user.rules");
+    sb.fake(
+        "ufw",
+        vec![
+            then(
+                json!({"args":["default","deny","incoming"],"stdout":"Default incoming policy changed to 'deny'\n",
+                       "write":[{"path": defaults, "content": "IPV6=yes\nDEFAULT_INPUT_POLICY=\"DROP\"\nDEFAULT_OUTPUT_POLICY=\"ACCEPT\"\n"}]}),
+                "deny",
+            ),
+            in_state(rule(&["status", "verbose"], &ufw_status("deny")), "deny"),
+            rule(&["status", "verbose"], &ufw_status("allow")),
+            rule(&["show", "added"], &show_added(BASE)),
+            then(rule(&["reload"], "Firewall reloaded\n"), "initial"),
+        ],
+    );
+    let resp = apply(&sb, "chg-pol", json!({"op":"SetDefaultIncoming","policy":"deny"}));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    let resp = sb.call(json!({"op":"FirewallRollback","change_id":"chg-pol","cause":"timeout"}));
+    assert_eq!(ok_result(&resp)["outcome"], "rolled_back_timeout", "{resp}");
+    assert_eq!(std::fs::read_to_string(&defaults).expect("defaults"), original, "the default policy is restored too");
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    assert_eq!(ok_result(&resp)["default_incoming"], "allow");
+}

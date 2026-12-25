@@ -400,10 +400,28 @@ async fn slices_aliases_and_power_targets_never_reach_the_simulated_systemd() {
         .execute(&sys("redis-server.service"), SystemdUnitAction::Restart)
         .await;
     assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
+    // R4-M2: nginx and redis Conflicts=shutdown.target, which is RequiredBy=
+    // the loaded, inactive power services: starting an ordinary service runs.
+    for (name, action) in [
+        ("apache2.service", SystemdUnitAction::Start),
+        ("apache2.service", SystemdUnitAction::Restart),
+        ("apache2.service", SystemdUnitAction::Stop),
+    ] {
+        let v = sd.execute(&sys(name), action).await;
+        assert_eq!(v.status, ActionStatus::Succeeded, "{name} {action:?}: {}", v.message);
+    }
+    let log = calls(&p.calls_log);
+    assert!(
+        !log.contains("systemd-poweroff") && !log.contains("shutdown.target"),
+        "no job on a power unit: {log}"
+    );
     let snap = sd.snapshot().await;
     assert!(
         snap.units.iter().all(|u| !u.name.as_str().ends_with(".slice")
-            && !u.name.as_str().ends_with(".target")),
+            && !u.name.as_str().ends_with(".target")
+            && !u.name.as_str().starts_with("systemd-poweroff")
+            && !u.name.as_str().starts_with("systemd-reboot")
+            && !u.name.as_str().starts_with("systemd-halt")),
         "graph-only units are not listed"
     );
     let resolved = find(&snap, UnitScope::System, "systemd-resolved.service");

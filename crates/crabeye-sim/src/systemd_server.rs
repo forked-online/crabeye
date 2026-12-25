@@ -81,7 +81,7 @@ impl Manager {
         let st = self.core.state();
         st.units
             .iter()
-            .filter(|u| u.spec.scope == self.scope)
+            .filter(|u| u.spec.scope == self.scope && crate::catalog::is_listed(&u.spec))
             .filter(|u| {
                 patterns.is_empty()
                     || patterns.iter().any(|p| match p.strip_prefix('*') {

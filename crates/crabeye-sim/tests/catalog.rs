@@ -7,7 +7,7 @@ use crabeye_proto::{
     UnitName, COMPOSE_PROJECT_LABEL, COMPOSE_SERVICE_LABEL, PROTECTED_CONTAINER_LABEL,
 };
 use crabeye_sim::catalog::{
-    container_id, containers, render, unit_graph, units, Initial, SimScope, UnitKind,
+    container_id, containers, is_listed, render, unit_graph, units, Initial, SimScope, UnitKind,
     UNIT_ALIASES,
 };
 
@@ -234,4 +234,45 @@ fn the_unit_graph_models_the_docker_socket_cascade_and_containerd() {
     let containerd = unit_graph(&all, SimScope::System, "containerd.service");
     assert_eq!(containerd.wanted_by, vec!["docker.service"]);
     assert!(unit_graph(&all, SimScope::System, "nginx.service").wants.is_empty());
+}
+
+#[test]
+fn shutdown_target_is_required_by_the_loaded_power_services() {
+    // R4-M2: on real systemd the power services are loaded (inactive) and
+    // Requires=shutdown.target, so shutdown.target is RequiredBy= them. Every
+    // default-dependency service Conflicts=shutdown.target, so a start's stop
+    // walk reaches them; the sim must show that shape.
+    let all = units();
+    let power = [
+        "systemd-poweroff.service",
+        "systemd-reboot.service",
+        "systemd-halt.service",
+    ];
+    let shutdown = unit_graph(&all, SimScope::System, "shutdown.target");
+    assert_eq!(shutdown.required_by, power);
+    for n in power {
+        let u = all
+            .iter()
+            .find(|u| u.scope == SimScope::System && u.name == n)
+            .unwrap_or_else(|| panic!("{n} is loaded"));
+        assert_eq!(u.initial, Initial::Inactive, "{n}");
+        assert!(u.process.is_none(), "{n}");
+        assert!(!is_listed(u), "{n} is graph-only, like the targets and the slice");
+        let g = unit_graph(&all, SimScope::System, n);
+        // DefaultDependencies=no: no system.slice, no Conflicts=shutdown.target.
+        assert_eq!(g.requires, vec!["shutdown.target"], "{n}");
+        assert!(g.conflicts.is_empty(), "{n}");
+    }
+    for u in &all {
+        assert_eq!(
+            is_listed(u),
+            !matches!(u.kind, UnitKind::Target | UnitKind::Slice) && !power.contains(&u.name),
+            "{}",
+            u.name
+        );
+    }
+    let slice = unit_graph(&all, SimScope::System, "system.slice");
+    for n in power {
+        assert!(!slice.required_by.iter().any(|r| r == n), "{n} has no default deps");
+    }
 }

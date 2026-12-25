@@ -869,6 +869,234 @@ async fn a_job_graph_too_large_to_check_is_refused() {
     assert!(fake.calls().is_empty());
 }
 
+// ---- round 4 (R4-M2): the stop walk judges protected units by their state --
+
+/// `chronyd.service` as Arch, Fedora and RHEL ship it, with the two units it
+/// conflicts with in the given states (`None`: not installed, NoSuchUnit).
+fn chrony_units(timesyncd: Option<FakeUnit>, ntpd: Option<FakeUnit>) -> Vec<FakeUnit> {
+    let mut units = vec![unit("chronyd.service", "active", 640)
+        .dep("Conflicts", &["ntpd.service", "systemd-timesyncd.service"])];
+    units.extend(timesyncd);
+    units.extend(ntpd);
+    units
+}
+
+#[tokio::test]
+async fn a_start_that_conflicts_with_a_stopped_or_missing_protected_unit_runs() {
+    // R4-M2: chronyd Conflicts=systemd-timesyncd.service (protected by the
+    // systemd- prefix). While timesyncd is down or not installed, the job
+    // stops nothing protected, so Start/Restart of chronyd must run.
+    for user in [false, true] {
+        for (label, timesyncd, ntpd) in [
+            ("timesyncd inactive", Some(unit("systemd-timesyncd.service", "inactive", 0)), None),
+            ("timesyncd failed", Some(unit("systemd-timesyncd.service", "failed", 0)), None),
+            (
+                "timesyncd not-found",
+                Some(unit("systemd-timesyncd.service", "inactive", 0).load("not-found")),
+                Some(unit("ntpd.service", "inactive", 0).load("not-found")),
+            ),
+            ("both unknown to the bus", None, None),
+        ] {
+            let Some((_bus, fake, m, scope)) = guard_bus(chrony_units(timesyncd, ntpd), user).await
+            else {
+                return;
+            };
+            for action in [SystemdUnitAction::Start, SystemdUnitAction::Restart] {
+                let v = m.execute(&uref(scope, "chronyd.service"), action).await;
+                assert_eq!(v.status, ActionStatus::Succeeded, "{label} {scope} {action:?}: {v:?}");
+            }
+            assert_eq!(
+                fake.calls(),
+                vec!["StartUnit(chronyd.service)", "RestartUnit(chronyd.service)"],
+                "{label}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_would_stop_a_protected_unit_that_is_up_or_unreadable_is_refused() {
+    // The same conflict is refused whenever the protected unit is not down:
+    // any state but inactive/failed (an unknown one too), a unit whose file
+    // is gone while it still runs (not-found + active), or a state the
+    // guardrail cannot read (fail closed).
+    for user in [false, true] {
+        let mut cases: Vec<(String, FakeUnit)> = [
+            "active",
+            "activating",
+            "deactivating",
+            "reloading",
+            "refreshing",
+            "maintenance",
+            "some-future-state",
+        ]
+        .into_iter()
+        .map(|st| (st.to_string(), unit("systemd-timesyncd.service", st, 0)))
+        .collect();
+        cases.push((
+            "not-found but still running".into(),
+            unit("systemd-timesyncd.service", "active", 77).load("not-found"),
+        ));
+        let mut hidden = unit("systemd-timesyncd.service", "active", 0);
+        hidden.hide_object = true;
+        cases.push(("unreadable".into(), hidden));
+        for (label, timesyncd) in cases {
+            let Some((_bus, fake, m, scope)) =
+                guard_bus(chrony_units(Some(timesyncd), None), user).await
+            else {
+                return;
+            };
+            for action in [SystemdUnitAction::Start, SystemdUnitAction::Restart] {
+                let v = m.execute(&uref(scope, "chronyd.service"), action).await;
+                assert_eq!(v.status, ActionStatus::Denied, "{label} {scope} {action:?}: {v:?}");
+                assert!(
+                    v.message.contains("Conflicts=systemd-timesyncd.service"),
+                    "{label}: {v:?}"
+                );
+                assert!(v.message.contains("protected unit"), "{label}: {v:?}");
+            }
+            assert!(fake.calls().is_empty(), "{label}: {:?}", fake.calls());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_cascade_through_down_units_to_an_up_protected_unit_is_still_refused() {
+    // Down units are still expanded: systemd propagates a stop job through a
+    // stopped unit to what requires it. A down protected unit on the way
+    // does not refuse the job, but the up one behind it does.
+    for user in [false, true] {
+        let Some((_bus, fake, m, scope)) = guard_bus(
+            vec![
+                unit("sshd.service", "active", 812),
+                unit("tailscaled.service", "inactive", 0),
+                unit("via-down.service", "inactive", 0)
+                    .dep("Conflicts", &["middle.service"]),
+                unit("middle.service", "inactive", 0).dep("RequiredBy", &["sshd.service"]),
+                unit("via-protected.service", "inactive", 0)
+                    .dep("Conflicts", &["systemd-timesyncd.service"]),
+                unit("systemd-timesyncd.service", "inactive", 0)
+                    .dep("RequiredBy", &["sshd.service"]),
+                unit("via-missing.service", "inactive", 0)
+                    .dep("Conflicts", &["gone.service"]),
+                unit("gone.service", "inactive", 0)
+                    .load("not-found")
+                    .dep("RequiredBy", &["sshd.service"]),
+                unit("only-down.service", "inactive", 0)
+                    .dep("Conflicts", &["systemd-timesyncd2.service"]),
+                unit("systemd-timesyncd2.service", "inactive", 0)
+                    .dep("RequiredBy", &["tailscaled.service"]),
+                unit("helper.service", "active", 30).dep("RequiredBy", &["tailscaled.service"]),
+            ],
+            user,
+        )
+        .await
+        else {
+            return;
+        };
+        for (name, via) in [
+            ("via-down.service", "Conflicts=middle.service"),
+            ("via-protected.service", "Conflicts=systemd-timesyncd.service"),
+            ("via-missing.service", "Conflicts=gone.service"),
+        ] {
+            for action in [SystemdUnitAction::Start, SystemdUnitAction::Restart] {
+                let v = m.execute(&uref(scope, name), action).await;
+                assert_eq!(v.status, ActionStatus::Denied, "{name} {action:?}: {v:?}");
+                assert!(v.message.contains(via), "{name}: {v:?}");
+                assert!(v.message.contains("RequiredBy=sshd.service"), "{name}: {v:?}");
+                assert!(v.message.contains("protected unit"), "{name}: {v:?}");
+            }
+        }
+        assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+        // Only down protected units on the whole walk: the job runs. A stop
+        // whose cascade reaches only a stopped protected unit runs too.
+        let v = m.execute(&uref(scope, "only-down.service"), SystemdUnitAction::Start).await;
+        assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+        let v = m.execute(&uref(scope, "helper.service"), SystemdUnitAction::Stop).await;
+        assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+        assert_eq!(
+            fake.calls(),
+            vec!["StartUnit(only-down.service)", "StopUnit(helper.service)"]
+        );
+    }
+}
+
+/// systemd's default dependencies, as on a real host: every service
+/// `Conflicts=shutdown.target`, and `shutdown.target` is `RequiredBy=` the
+/// (loaded, inactive) power services.
+fn default_dependency_units() -> Vec<FakeUnit> {
+    vec![
+        unit("nginx.service", "active", 4242)
+            .dep("Requires", &["system.slice"])
+            .dep("Conflicts", &["shutdown.target"]),
+        unit("apache2.service", "inactive", 0)
+            .dep("Requires", &["system.slice"])
+            .dep("Conflicts", &["shutdown.target"]),
+        unit("system.slice", "active", 0)
+            .dep("RequiredBy", &["nginx.service", "apache2.service"]),
+        unit("shutdown.target", "inactive", 0).dep(
+            "RequiredBy",
+            &[
+                "systemd-poweroff.service",
+                "systemd-reboot.service",
+                "systemd-halt.service",
+            ],
+        ),
+        unit("systemd-poweroff.service", "inactive", 0).dep("Requires", &["shutdown.target"]),
+        unit("systemd-reboot.service", "inactive", 0).dep("Requires", &["shutdown.target"]),
+        unit("systemd-halt.service", "inactive", 0).dep("Requires", &["shutdown.target"]),
+        unit("pulls-poweroff.service", "inactive", 0)
+            .dep("Conflicts", &["shutdown.target"])
+            .dep("Wants", &["systemd-poweroff.service"]),
+        unit("pulls-shutdown.service", "inactive", 0).dep("Requires", &["shutdown.target"]),
+    ]
+}
+
+#[tokio::test]
+async fn a_default_dependency_service_starts_while_the_power_services_are_loaded() {
+    // R4-M2: nginx Conflicts=shutdown.target, and shutdown.target is
+    // RequiredBy=systemd-poweroff.service (loaded, inactive) on real systemd.
+    // Every start of an ordinary service went through that; it must run.
+    for user in [false, true] {
+        let Some((_bus, fake, m, scope)) = guard_bus(default_dependency_units(), user).await
+        else {
+            return;
+        };
+        for (name, action) in [
+            ("nginx.service", SystemdUnitAction::Restart),
+            ("nginx.service", SystemdUnitAction::Start),
+            ("apache2.service", SystemdUnitAction::Start),
+            ("apache2.service", SystemdUnitAction::Restart),
+            ("nginx.service", SystemdUnitAction::Stop),
+        ] {
+            let v = m.execute(&uref(scope, name), action).await;
+            assert_eq!(v.status, ActionStatus::Succeeded, "{scope} {name} {action:?}: {v:?}");
+        }
+        // Power pull-ins on start are still refused, by name, wherever they sit.
+        for (name, why) in [
+            ("pulls-poweroff.service", "Wants=systemd-poweroff.service"),
+            ("pulls-shutdown.service", "shutdown.target"),
+        ] {
+            for action in [SystemdUnitAction::Start, SystemdUnitAction::Restart] {
+                let v = m.execute(&uref(scope, name), action).await;
+                assert_eq!(v.status, ActionStatus::Denied, "{name} {action:?}: {v:?}");
+                assert!(v.message.contains(why), "{name}: {v:?}");
+                assert!(v.message.contains("power/run-state"), "{name}: {v:?}");
+            }
+        }
+        assert_eq!(
+            fake.calls(),
+            vec![
+                "RestartUnit(nginx.service)",
+                "StartUnit(nginx.service)",
+                "StartUnit(apache2.service)",
+                "RestartUnit(apache2.service)",
+                "StopUnit(nginx.service)",
+            ]
+        );
+    }
+}
+
 #[tokio::test]
 async fn unit_rows_carry_the_blocked_actions() {
     let Some((_bus, _fake)) = fake_system().await else {

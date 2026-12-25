@@ -135,6 +135,9 @@ pub struct FakeUnit {
     pub actions: HashMap<String, String>,
     /// Register the unit with LoadUnit but serve no object at its path.
     pub hide_object: bool,
+    /// `LoadState` (default `loaded`); `not-found` models what real systemd
+    /// answers `LoadUnit` with for a name no unit file provides.
+    pub load_state: String,
 }
 
 pub fn unit(name: &str, active: &str, main_pid: u32) -> FakeUnit {
@@ -152,6 +155,7 @@ pub fn unit(name: &str, active: &str, main_pid: u32) -> FakeUnit {
         deps: HashMap::new(),
         actions: HashMap::new(),
         hide_object: false,
+        load_state: "loaded".into(),
     }
 }
 
@@ -167,6 +171,12 @@ impl FakeUnit {
 
     pub fn alias(mut self, name: &str) -> Self {
         self.aliases.push(name.to_string());
+        self
+    }
+
+    /// Set `LoadState` (`not-found`, `masked`, ...).
+    pub fn load(mut self, state: &str) -> Self {
+        self.load_state = state.to_string();
         self
     }
 
@@ -444,6 +454,7 @@ struct FakeUnitIface {
     id: String,
     names: Vec<String>,
     active: String,
+    load_state: String,
     deps: HashMap<String, Vec<String>>,
     actions: HashMap<String, String>,
 }
@@ -482,7 +493,7 @@ impl FakeUnitIface {
 
     #[zbus(property)]
     fn load_state(&self) -> String {
-        "loaded".into()
+        self.load_state.clone()
     }
 
     #[zbus(property)]
@@ -645,6 +656,7 @@ impl FakeSystemd {
                     id: u.id.clone().unwrap_or_else(|| u.name.clone()),
                     names: u.all_names(),
                     active: u.active.clone(),
+                    load_state: u.load_state.clone(),
                     deps: u.deps.clone(),
                     actions: u.actions.clone(),
                 },

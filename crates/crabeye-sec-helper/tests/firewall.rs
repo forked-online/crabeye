@@ -695,3 +695,250 @@ fn the_agent_may_add_ssh_ports_but_never_remove_any() {
     let resp = call("chg-x5", add(spec("allow", "tcp", Some((8445, 8445)), None, None)), json!(many));
     assert_eq!(error_kind(&resp), "invalid", "at most 16 extra ports: {resp}");
 }
+
+// ---- crash points, damaged state, the agent's sandbox (P3-M3, P3-B2) -------
+
+/// UFW sandbox whose `allow 8443/tcp` rewrites user.rules (as ufw would).
+fn ufw_8443() -> Sandbox {
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sshd(&mut sb);
+    let user = sb.path("/etc/ufw/user.rules");
+    std::fs::write(&user, USER_RULES).expect("user.rules");
+    std::fs::write(sb.path("/etc/ufw/user6.rules"), USER6_RULES).expect("user6.rules");
+    sb.fake(
+        "ufw",
+        vec![
+            json!({"args":["allow","proto","tcp","from","any","to","any","port","8443","comment","crabeye:chg-crash"],
+                   "stdout":"Rule added\n","next":"a8443","write":[{"path": user, "content": "with 8443\n"}]}),
+            rule(&["status", "verbose"], &ufw_status("deny")),
+            in_state(rule(&["show", "added"], &with_line("allow 8443/tcp comment 'crabeye:chg-crash'")), "a8443"),
+            rule(&["show", "added"], &show_added(BASE)),
+            then(rule(&["reload"], "Firewall reloaded\n"), "initial"),
+        ],
+    );
+    sb
+}
+
+fn pending_entries(sb: &Sandbox) -> Vec<String> {
+    std::fs::read_dir(sb.state_dir().join("pending"))
+        .map(|rd| rd.filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default()
+}
+
+fn sweep_later(sb: &mut Sandbox) -> Value {
+    sb.now_ms = Some(NOW + 600_000);
+    let (code, resp) = sb.run_raw(b"", &["--sweep"]);
+    assert_eq!(code, 0, "{resp}");
+    resp
+}
+
+#[test]
+fn every_crash_point_of_an_apply_ends_restored_by_the_next_run() {
+    // P3-M3: the record was rewritten in place after the apply (File::create
+    // truncates first), so a crash there left an empty record.json: the
+    // applied change was invisible to the agent and the sweeper and stayed
+    // for ever. Whatever step a crash (or a power loss) interrupts, the next
+    // run must end with the previous rules and no pending directory.
+    let applied_before = ["apply:record", "apply:changed", "apply:verified", "record2:write"];
+    for step in ["apply:dir", "apply:snapshot", "record1:write", "apply:record", "apply:changed", "apply:verified", "record2:write"] {
+        let mut sb = ufw_8443();
+        sb.crash_at = Some(step.to_string());
+        let (code, out) = sb.call_crashing(json!({
+            "op":"FirewallApply","change_id":"chg-crash","change":add(spec("allow","tcp",Some((8443,8443)),None,None)),
+            "protected":{"hub":[],"operators":[]},"timeout_ms":60000
+        }));
+        assert_eq!(code, 86, "{step}: the run crashed there ({out})");
+        sb.crash_at = None;
+        let resp = sweep_later(&mut sb);
+        let r = ok_result(&resp);
+        assert_eq!(r["pending"], json!([]), "{step}: {resp}");
+        assert_eq!(files(&sb).0, USER_RULES, "{step}: the previous rules are back");
+        assert!(pending_entries(&sb).is_empty(), "{step}: no pending directory is left: {:?}", pending_entries(&sb));
+        if applied_before.contains(&step) {
+            assert_eq!(r["resolved"][0]["change_id"], "chg-crash", "{step}: {resp}");
+            assert_eq!(r["resolved"][0]["outcome"], "rolled_back_by_sweeper", "{step}: {resp}");
+        }
+    }
+}
+
+#[test]
+fn every_crash_point_of_a_rollback_ends_restored_by_the_next_run() {
+    for step in ["restore:files", "restore:reloaded", "rollback:resolved"] {
+        let mut sb = ufw_8443();
+        let resp = apply(&sb, "chg-crash", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+        assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+        sb.crash_at = Some(step.to_string());
+        let (code, out) = sb.call_crashing(json!({"op":"FirewallRollback","change_id":"chg-crash","cause":"operator"}));
+        assert_eq!(code, 86, "{step}: {out}");
+        sb.crash_at = None;
+        let resp = sweep_later(&mut sb);
+        let r = ok_result(&resp);
+        assert_eq!(r["pending"], json!([]), "{step}: {resp}");
+        assert_eq!(files(&sb).0, USER_RULES, "{step}");
+        assert!(pending_entries(&sb).is_empty(), "{step}: {:?}", pending_entries(&sb));
+        assert_eq!(r["resolved"][0]["change_id"], "chg-crash", "{step}: {resp}");
+    }
+}
+
+#[test]
+fn an_unreadable_pending_record_is_pending_and_rolled_back_from_its_snapshot() {
+    // P3-M3: an unreadable record was skipped (applied change invisible, never
+    // rolled back). Fail closed: it is a pending change whose time is up, it
+    // blocks new changes, and a rollback restores its snapshot.
+    let sb = ufw_8443();
+    let resp = apply(&sb, "chg-crash", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    assert_eq!(files(&sb).0, "with 8443\n");
+    std::fs::write(sb.state_dir().join("pending/chg-crash/record.json"), "{\"change_id\": \"chg-cr").expect("damage");
+    let resp = sb.call(json!({"op":"FirewallPendingList"}));
+    let r = ok_result(&resp);
+    assert_eq!(r["pending"][0]["change_id"], "chg-crash", "{resp}");
+    assert_eq!(r["pending"][0]["remaining_ms"], 0, "{resp}");
+    assert_eq!(r["pending"][0]["backend"], "Ufw", "{resp}");
+    let resp = sb.call(json!({"op":"FirewallStatus"}));
+    assert_eq!(ok_result(&resp)["pending"]["change_id"], "chg-crash", "{resp}");
+    let resp = apply(&sb, "chg-next", add(spec("allow", "tcp", Some((9443, 9443)), None, None)));
+    assert_eq!(error_kind(&resp), "denied", "{resp}");
+    assert!(error_message(&resp).contains("chg-crash"), "{resp}");
+    let resp = sb.call(json!({"op":"FirewallConfirm","change_id":"chg-crash"}));
+    assert_eq!(error_kind(&resp), "expired", "a damaged change is never kept: {resp}");
+    let resp = sb.call(json!({"op":"FirewallRollback","change_id":"chg-crash","cause":"agent_restart"}));
+    let r = ok_result(&resp);
+    assert_eq!(r["outcome"], "rolled_back_agent_restart", "{resp}");
+    assert!(r["message"].as_str().unwrap_or_default().contains("unreadable"), "{resp}");
+    assert_eq!(files(&sb).0, USER_RULES);
+    assert!(pending_entries(&sb).is_empty());
+}
+
+#[test]
+fn a_lost_snapshot_file_is_never_taken_for_a_file_that_did_not_exist() {
+    // A snapshot file that is missing used to mean "the file did not exist":
+    // the restore deleted /etc/ufw/user6.rules. Only an explicit marker says
+    // that; a lost file makes the rollback fail and keeps everything.
+    let sb = ufw_8443();
+    let resp = apply(&sb, "chg-crash", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    std::fs::remove_file(sb.state_dir().join("pending/chg-crash/ufw-user6.rules")).expect("lose it");
+    let resp = sb.call(json!({"op":"FirewallRollback","change_id":"chg-crash","cause":"operator"}));
+    assert_eq!(error_kind(&resp), "failed", "{resp}");
+    assert!(error_message(&resp).contains("snapshot"), "{resp}");
+    assert_eq!(files(&sb).1, USER6_RULES, "user6.rules is never deleted");
+    assert!(sb.state_dir().join("pending/chg-crash/record.json").is_file(), "the record stays for a manual check");
+}
+
+#[test]
+fn restore_works_when_the_parent_directory_is_not_writable() {
+    // P3-B2: in the agent's sandbox (ProtectSystem=strict) /etc/default is
+    // read-only and only /etc/default/ufw is bind-mounted writable; the
+    // restore made a temp file in /etc/default (EROFS), so every UFW rollback
+    // failed and the change stayed. Simulated with a read-only directory.
+    use std::os::unix::fs::PermissionsExt;
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sshd(&mut sb);
+    std::fs::create_dir_all(sb.path("/etc/default")).expect("dir");
+    let defaults = sb.path("/etc/default/ufw");
+    let original = "IPV6=yes\nDEFAULT_INPUT_POLICY=\"ACCEPT\"\nDEFAULT_OUTPUT_POLICY=\"ACCEPT\"\n";
+    std::fs::write(&defaults, original).expect("defaults");
+    std::fs::write(sb.path("/etc/ufw/user.rules"), USER_RULES).expect("user.rules");
+    sb.fake(
+        "ufw",
+        vec![
+            then(
+                json!({"args":["default","deny","incoming"],"stdout":"Default incoming policy changed to 'deny'\n",
+                       "write":[{"path": defaults, "content": "IPV6=yes\nDEFAULT_INPUT_POLICY=\"DROP\"\nDEFAULT_OUTPUT_POLICY=\"ACCEPT\"\n"}]}),
+                "deny",
+            ),
+            in_state(rule(&["status", "verbose"], &ufw_status("deny")), "deny"),
+            rule(&["status", "verbose"], &ufw_status("allow")),
+            rule(&["show", "added"], &show_added(BASE)),
+            then(rule(&["reload"], "Firewall reloaded\n"), "initial"),
+        ],
+    );
+    let dir = sb.path("/etc/default");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("ro dir");
+    let resp = apply(&sb, "chg-ro", json!({"op":"SetDefaultIncoming","policy":"deny"}));
+    let applied = ok_result(&resp)["kind"].clone();
+    let resp2 = sb.call(json!({"op":"FirewallRollback","change_id":"chg-ro","cause":"timeout"}));
+    let restored = std::fs::read_to_string(&defaults).expect("defaults");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("rw again");
+    assert_eq!(applied, "Applied", "{resp}");
+    assert_eq!(ok_result(&resp2)["outcome"], "rolled_back_timeout", "{resp2}");
+    assert_eq!(restored, original, "the default policy is restored in place");
+}
+
+#[test]
+fn a_rollback_writes_only_the_files_that_changed() {
+    // Unchanged files are left alone: a rule rollback needs no write access to
+    // /etc/default/ufw at all (it is not even writable here).
+    use std::os::unix::fs::PermissionsExt;
+    let sb = ufw_8443();
+    std::fs::create_dir_all(sb.path("/etc/default")).expect("dir");
+    let defaults = sb.path("/etc/default/ufw");
+    std::fs::write(&defaults, "DEFAULT_INPUT_POLICY=\"DROP\"\n").expect("defaults");
+    std::fs::set_permissions(&defaults, std::fs::Permissions::from_mode(0o444)).expect("ro file");
+    let dir = sb.path("/etc/default");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).expect("ro dir");
+    let resp = apply(&sb, "chg-crash", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    let resp2 = sb.call(json!({"op":"FirewallRollback","change_id":"chg-crash","cause":"operator"}));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("rw again");
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    assert_eq!(ok_result(&resp2)["outcome"], "rolled_back_by_operator", "{resp2}");
+    assert_eq!(files(&sb).0, USER_RULES);
+}
+
+#[test]
+fn a_restore_that_does_not_bring_the_default_policy_back_fails() {
+    // The restore checked UFW's rules but not the default policy it had
+    // rewritten: a reload that kept "deny" passed as restored.
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sshd(&mut sb);
+    std::fs::create_dir_all(sb.path("/etc/default")).expect("dir");
+    let defaults = sb.path("/etc/default/ufw");
+    std::fs::write(&defaults, "DEFAULT_INPUT_POLICY=\"ACCEPT\"\n").expect("defaults");
+    std::fs::write(sb.path("/etc/ufw/user.rules"), USER_RULES).expect("user.rules");
+    sb.fake(
+        "ufw",
+        vec![
+            then(
+                json!({"args":["default","deny","incoming"],"stdout":"ok\n",
+                       "write":[{"path": defaults, "content": "DEFAULT_INPUT_POLICY=\"DROP\"\n"}]}),
+                "deny",
+            ),
+            // A broken reload: the live policy stays deny.
+            rule(&["status", "verbose"], &ufw_status("deny")),
+            rule(&["show", "added"], &show_added(BASE)),
+            rule(&["reload"], "Firewall reloaded\n"),
+        ],
+    );
+    let resp = sb.call(json!({
+        "op":"FirewallApply","change_id":"chg-pol2","change":{"op":"SetDefaultIncoming","policy":"deny"},
+        "protected":{"hub":[],"operators":[]},"timeout_ms":60000
+    }));
+    // The status says deny before and after; the verify of the apply passes.
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    let resp = sb.call(json!({"op":"FirewallRollback","change_id":"chg-pol2","cause":"operator"}));
+    assert_eq!(error_kind(&resp), "failed", "{resp}");
+    assert!(error_message(&resp).contains("policy"), "{resp}");
+}
+
+#[test]
+fn a_state_directory_others_can_write_is_refused() {
+    // The helper restores snapshots from /var/lib/crabeye-sec as root: a
+    // state directory another user can write (for instance one created by
+    // StateDirectory= for the crabeye user) could hold forged snapshots.
+    use std::os::unix::fs::PermissionsExt;
+    let sb = ufw_8443();
+    let state = sb.state_dir();
+    std::fs::create_dir_all(&state).expect("state");
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o777)).expect("world-writable");
+    let resp = apply(&sb, "chg-crash", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    assert_eq!(error_kind(&resp), "failed", "{resp}");
+    assert!(error_message(&resp).contains("state directory"), "{resp}");
+    assert!(mutating_ufw_calls(&sb).is_empty(), "nothing changed");
+    let (code, resp) = sb.run_raw(b"", &["--sweep"]);
+    assert_eq!(code, 1, "{resp}");
+    assert!(error_message(&resp).contains("state directory"), "{resp}");
+}

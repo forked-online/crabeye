@@ -468,10 +468,12 @@ pub fn restore(ctx: &Ctx, backend: FirewallBackend, dir: &Path) -> Result<(), St
                     Err(e) => return Err(format!("reading the snapshot of {sys}: {e}")),
                 }
             }
+            ctx.crash_point("restore:files");
             let o = ufw(ctx, &tool::argv(["reload"])).map_err(|e| e.to_string())?;
             if !o.ok() {
                 return Err(format!("ufw reload failed: {}", o.why()));
             }
+            ctx.crash_point("restore:reloaded");
             let saved = std::fs::read_to_string(dir.join(SNAP_SHOW)).unwrap_or_default();
             let now = ufw(ctx, &tool::argv(["show", "added"])).map_err(|e| e.to_string())?;
             if !now.ok() || rule_lines(&now.stdout) != rule_lines(&saved) {
@@ -488,10 +490,12 @@ pub fn restore(ctx: &Ctx, backend: FirewallBackend, dir: &Path) -> Result<(), St
             write_synced(&file, nft::restore_text(saved.as_deref()).as_bytes())
                 .map_err(|e| format!("writing restore.nft: {e}"))?;
             let path = file.to_string_lossy().into_owned();
+            ctx.crash_point("restore:files");
             let o = nft(ctx, &tool::argv(["-f", path.as_str()])).map_err(|e| e.to_string())?;
             if !o.ok() {
                 return Err(format!("nft -f restore.nft failed: {}", o.why()));
             }
+            ctx.crash_point("restore:reloaded");
             let now = nft(ctx, &tool::argv(["list", "table", NFT_MANAGED_FAMILY, NFT_MANAGED_TABLE]))
                 .map_err(|e| e.to_string())?;
             let same = match &saved {
@@ -687,10 +691,12 @@ pub fn apply(
         return Err(err(HelperErrorKind::Invalid, format!("change id {id} was already used")));
     }
     mkdir_private(&dir).map_err(io_fail("pending directory"))?;
+    ctx.crash_point("apply:dir");
     if let Err(e) = take_snapshot(ctx, r.status.backend, &dir, &r) {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
     }
+    ctx.crash_point("apply:snapshot");
     let now = ctx.now_ms();
     let timeout = i64::try_from(timeout_ms).unwrap_or(i64::MAX);
     let mut record = PendingFirewallChange {
@@ -702,24 +708,31 @@ pub fn apply(
         timeout_ms,
         remaining_ms: timeout_ms,
     };
-    let write_record = |rec: &PendingFirewallChange| -> Result<(), HelperFailure> {
+    let write_record = |rec: &PendingFirewallChange, step: &str| -> Result<(), HelperFailure> {
         let text = serde_json::to_vec(rec).map_err(|e| err(HelperErrorKind::Failed, e.to_string()))?;
-        write_synced(&dir.join("record.json"), &text).map_err(io_fail("pending record"))?;
+        let mut f = std::fs::File::create(dir.join("record.json")).map_err(io_fail("pending record"))?;
+        ctx.crash_point(step);
+        f.write_all(&text).and_then(|()| f.sync_all()).map_err(io_fail("pending record"))?;
         fsync_dir(&dir).map_err(io_fail("pending record"))
     };
-    if let Err(e) = write_record(&record) {
+    if let Err(e) = write_record(&record, "record1:write") {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(e);
     }
     let _ = fsync_dir(&pending_dir(ctx));
+    ctx.crash_point("apply:record");
 
-    let applied = apply_change(ctx, &r, change, id, &dir).and_then(|()| verify(ctx, &r, change, id));
+    let applied = apply_change(ctx, &r, change, id, &dir).and_then(|()| {
+        ctx.crash_point("apply:changed");
+        verify(ctx, &r, change, id)
+    });
     match applied {
         Ok(()) => {
+            ctx.crash_point("apply:verified");
             let now = ctx.now_ms();
             record.applied_at_unix_ms = now;
             record.deadline_unix_ms = now.saturating_add(timeout);
-            write_record(&record)?;
+            write_record(&record, "record2:write")?;
             Ok(HelperResult::Applied(record))
         }
         Err(why) => match restore(ctx, r.status.backend, &dir) {
@@ -798,6 +811,7 @@ fn roll_back(ctx: &Ctx, rec: &PendingFirewallChange, outcome: FirewallChangeOutc
         ctx.now_ms(),
     );
     write_resolution(ctx, &res)?;
+    ctx.crash_point("rollback:resolved");
     let _ = std::fs::remove_dir_all(&dir);
     Ok(res)
 }

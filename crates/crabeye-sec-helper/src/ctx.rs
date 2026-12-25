@@ -52,6 +52,8 @@ pub struct Ctx {
     /// May run operations at all (root, or test mode).
     pub can_act: bool,
     fixed_now_ms: Option<i64>,
+    /// Test mode only: the step at which the run "crashes" (exit 86).
+    crash_at: Option<String>,
 }
 
 impl Ctx {
@@ -64,6 +66,7 @@ impl Ctx {
             privileged: euid == 0,
             can_act: euid == 0,
             fixed_now_ms: None,
+            crash_at: None,
         }
     }
 
@@ -76,6 +79,7 @@ impl Ctx {
             privileged: assume_privileged,
             can_act: true,
             fixed_now_ms: now_ms,
+            crash_at: None,
         }
     }
 
@@ -96,7 +100,7 @@ impl Ctx {
             .map_err(|m| err(HelperErrorKind::Invalid, format!("test config: {m}")))?;
         validate_test_config(&cfg, uid)
             .map_err(|m| err(HelperErrorKind::Invalid, format!("test config: {m}")))?;
-        Ok(Self::test(
+        let mut ctx = Self::test(
             cfg.root,
             Tools {
                 fail2ban_client: cfg.fail2ban_client,
@@ -106,7 +110,9 @@ impl Ctx {
             },
             cfg.now_unix_ms,
             cfg.assume_privileged,
-        ))
+        );
+        ctx.crash_at = cfg.crash_at;
+        Ok(ctx)
     }
 
     /// A system path (`/etc/...`) resolved under the test root.
@@ -114,6 +120,14 @@ impl Ctx {
         match &self.root {
             None => PathBuf::from(system),
             Some(root) => root.join(system.trim_start_matches('/')),
+        }
+    }
+
+    /// Tests only (a test config is refused as root): stop the process here,
+    /// with no answer and no cleanup, when the config names this step.
+    pub fn crash_point(&self, step: &str) {
+        if self.test_mode && self.crash_at.as_deref() == Some(step) {
+            std::process::exit(86);
         }
     }
 

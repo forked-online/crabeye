@@ -20,6 +20,8 @@ pub struct Sandbox {
     pub tools: serde_json::Map<String, Value>,
     pub now_ms: Option<i64>,
     pub assume_privileged: bool,
+    /// The step at which the helper "crashes" (test config `crash_at`).
+    pub crash_at: Option<String>,
 }
 
 /// One recorded tool call.
@@ -69,6 +71,7 @@ impl Sandbox {
             tools: serde_json::Map::new(),
             now_ms: None,
             assume_privileged: false,
+            crash_at: None,
         }
     }
 
@@ -143,6 +146,9 @@ impl Sandbox {
         if self.assume_privileged {
             cfg.insert("assume_privileged".into(), json!(true));
         }
+        if let Some(step) = &self.crash_at {
+            cfg.insert("crash_at".into(), json!(step));
+        }
         Value::Object(cfg)
     }
 
@@ -165,6 +171,23 @@ impl Sandbox {
         let expect = if resp["status"] == "ok" { 0 } else { 1 };
         assert_eq!(code, expect, "exit code matches status: {resp}");
         resp
+    }
+
+    /// One call that is expected to crash at `crash_at`: the exit code and
+    /// stdout (no JSON answer).
+    pub fn call_crashing(&self, op: Value) -> (i32, String) {
+        let req = json!({ "v": 1, "call": op });
+        let cfg = self.write_config(&self.config_value());
+        let mut cmd = Command::new(HELPER);
+        cmd.env_clear()
+            .env("CRABEYE_SEC_HELPER_TEST_CONFIG", &cfg)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn helper");
+        child.stdin.take().expect("stdin").write_all(req.to_string().as_bytes()).ok();
+        let out = child.wait_with_output().expect("helper output");
+        (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
     pub fn path(&self, sys: &str) -> PathBuf {

@@ -75,6 +75,10 @@ pub struct HelperTestConfig {
     /// Report `privileged: true` so states read Available (showcase).
     #[serde(default)]
     pub assume_privileged: bool,
+    /// Tests only: exit at once (code 86, no answer, no cleanup) when the run
+    /// reaches this named step, as a crash or power loss would.
+    #[serde(default)]
+    pub crash_at: Option<String>,
 }
 
 /// Why the agent asks for a rollback.

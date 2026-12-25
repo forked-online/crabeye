@@ -158,13 +158,73 @@ describe("App", () => {
     fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop the demo target" } });
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
-    expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent("Could not reach the hub: Failed to fetch");
+    expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent("No reply from the hub (Failed to fetch). The signal may or may not have been sent; check the audit log before retrying.");
+    // The audit log is re-read so the operator can see whether it went through.
+    await waitFor(() => expect((api.listAudit as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(1));
     // Retry once the hub is back: the dialog error and any page banner go away.
     api.submitAction = ok;
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
     await screen.findByTestId("modal-outcome");
     expect(within(screen.getByRole("dialog")).queryByRole("alert")).toBeNull();
     expect(screen.queryByText("Failed to fetch")).toBeNull();
+  });
+
+  it("keeps focus where the user put it while the drawer is open and snapshots stream in", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    fireEvent.click(screen.getByRole("button", { name: /Audit Log/ }));
+    const search = screen.getByPlaceholderText(/Filter PID, name/);
+    search.focus();
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 2, socket_visibility: "Full", processes: PROCESSES } });
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 3, socket_visibility: "Full", processes: PROCESSES } });
+    expect(document.activeElement).toBe(search);
+  });
+
+  it("shows hub HTTP errors from a dispatch inside the modal", async () => {
+    const api = fakeApi();
+    api.submitAction = vi.fn(async () => {
+      throw Object.assign(new Error("HTTP 500: audit finalize failed"), { status: 500 });
+    });
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop it" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+    expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent("The hub answered with an error (HTTP 500: audit finalize failed). Check the audit log before retrying.");
+  });
+
+  it("clears a failed audit load once the audit log loads again, but not a node-list error", async () => {
+    const api = fakeApi();
+    const realAudit = api.listAudit;
+    api.listAudit = vi.fn(async () => {
+      throw new Error("audit down");
+    });
+    api.listNodes = vi.fn(async () => {
+      throw new Error("nodes down");
+    });
+    render(<App api={api} />);
+    expect(await screen.findByText(/audit down/)).toBeInTheDocument();
+    expect(screen.getByText(/nodes down/)).toBeInTheDocument();
+    api.listAudit = realAudit;
+    api.push({ type: "Audit", data: audit({ id: "x", created_at_ms: 9 }) } as UiServerMessage);
+    await waitFor(() => expect(screen.queryByText(/audit down/)).toBeNull());
+    expect(screen.getByText(/nodes down/)).toBeInTheDocument();
+  });
+
+  it("returns to the connect screen when the hub starts rejecting the token while the socket is down", async () => {
+    const api = fakeApi();
+    localStorage.setItem("crabeye.uiToken", "ce_ui_old");
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    api.listNodes = vi.fn(async () => {
+      throw Object.assign(new Error("HTTP 401"), { status: 401 });
+    });
+    api.drop();
+    expect(await screen.findByLabelText("UI bearer token")).toBeInTheDocument();
+    expect(screen.getByText(/rejected this UI token/)).toBeInTheDocument();
   });
 
   it("re-subscribes when another node is selected", async () => {

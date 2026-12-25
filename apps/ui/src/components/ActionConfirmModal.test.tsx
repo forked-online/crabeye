@@ -138,9 +138,52 @@ describe("ActionConfirmModal", () => {
     opener.remove();
   });
 
-  it("shows a dispatch error inside the dialog and lets the operator retry", () => {
-    render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} error="Failed to fetch" onConfirm={() => {}} onClose={() => {}} />);
-    expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Could not reach the hub: Failed to fetch. Nothing was sent; you can retry.");
+  it("shows the dispatch error it is given inside the dialog and lets the operator retry", () => {
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} error="No reply from the hub (Failed to fetch)." onConfirm={() => {}} onClose={() => {}} />);
+    expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("No reply from the hub (Failed to fetch).");
     expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeEnabled();
+  });
+
+  it("does not close when a press starts on the backdrop but is released inside the dialog", () => {
+    const onClose = vi.fn();
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={onClose} />);
+    const backdrop = screen.getByTestId("modal-backdrop");
+    fireEvent.mouseDown(backdrop);
+    fireEvent.mouseUp(screen.getByRole("dialog"));
+    fireEvent.click(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("ignores Escape that is part of IME composition", () => {
+    const onClose = vi.fn();
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={onClose} />);
+    fireEvent.keyDown(document, { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("moves focus to Close when the outcome arrives and announces it", () => {
+    const { rerender } = render(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    rerender(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={audit({ status: "succeeded", result_message: "SIGTERM delivered" })} onConfirm={() => {}} onClose={() => {}} />);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByTestId("modal-outcome")).toHaveAttribute("role", "status");
+  });
+
+  it("puts focus back on Confirm after a failed dispatch so the operator can retry", () => {
+    const { rerender } = render(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    (document.activeElement as HTMLElement | null)?.blur();
+    rerender(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} error="No reply" onConfirm={() => {}} onClose={() => {}} />);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+  });
+
+  it("falls back to the given element when the opener is gone after close", () => {
+    const opener = document.createElement("button");
+    const fallback = document.createElement("input");
+    document.body.append(opener, fallback);
+    opener.focus();
+    const { unmount } = render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} focusFallback={() => fallback} onConfirm={() => {}} onClose={() => {}} />);
+    opener.remove(); // the stopped process's row (and its Stop button) left the table
+    unmount();
+    expect(document.activeElement).toBe(fallback);
+    fallback.remove();
   });
 });

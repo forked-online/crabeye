@@ -25,7 +25,7 @@ describe("App tab shell", () => {
     vi.restoreAllMocks();
   });
 
-  it("shows five accessible tabs; Processes is selected first; Security and Storage arrive in a later phase", async () => {
+  it("shows five accessible tabs; Processes is selected first; Security is live and Storage arrives in a later phase", async () => {
     await boot();
     const list = screen.getByRole("tablist", { name: "Node views" });
     const tabs = within(list).getAllByRole("tab");
@@ -37,8 +37,7 @@ describe("App tab shell", () => {
     const panel = screen.getByRole("tabpanel");
     expect(panel).toHaveAttribute("aria-labelledby", tab("Processes & Permissions").id);
     fireEvent.click(tab("Security"));
-    expect(screen.getByRole("tabpanel")).toHaveTextContent(/arrives in a later phase/);
-    expect(screen.getByRole("tabpanel")).toHaveTextContent(/Phase 3/);
+    expect(screen.getByRole("tabpanel")).toHaveTextContent(/Waiting for the security snapshot/);
     fireEvent.click(tab("Storage & SMART"));
     expect(screen.getByRole("tabpanel")).toHaveTextContent(/arrives in a later phase/);
     expect(screen.getByRole("tabpanel")).toHaveTextContent(/Phase 4/);

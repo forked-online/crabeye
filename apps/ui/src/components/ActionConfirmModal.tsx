@@ -4,6 +4,7 @@ import type { AuditEntry } from "../types/generated/AuditEntry";
 import type { ComposeStack } from "../types/generated/ComposeStack";
 import type { DockerContainerAction } from "../types/generated/DockerContainerAction";
 import type { DockerContainerInfo } from "../types/generated/DockerContainerInfo";
+import type { PendingFirewallChange } from "../types/generated/PendingFirewallChange";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { Signal } from "../types/generated/Signal";
 import type { SystemdUnitAction } from "../types/generated/SystemdUnitAction";
@@ -24,7 +25,23 @@ export type ConfirmTarget =
       readOnly?: string | null;
     }
   | { kind: "container"; container: DockerContainerInfo; action: DockerContainerAction }
-  | { kind: "stack"; stack: ComposeStack; members: DockerContainerInfo[] };
+  | { kind: "stack"; stack: ComposeStack; members: DockerContainerInfo[] }
+  | {
+      /** Phase 3: Fail2ban and firewall actions, built by the Security tab and the countdown bar. */
+      kind: "security";
+      request: ActionRequest;
+      title: string;
+      meta: string[];
+      placeholder: string;
+      /** A firewall change: it rolls back automatically unless confirmed. */
+      firewall?: boolean;
+      /** Why the guard would refuse it (Confirm disabled). */
+      blocked?: string | null;
+      /** Confirm connectivity / Rollback now: speed matters, the reason starts filled in (still editable, still required). */
+      prefillReason?: string;
+      /** The change's live countdown, shown in the dialog. */
+      countdown?: { pending: PendingFirewallChange; receivedAt: number };
+    };
 
 interface Props {
   nodeName: string;
@@ -137,6 +154,9 @@ function view(target: ConfirmTarget, nodeName: string): View {
         extra: skipped.length ? `${skipped.length} protected container${skipped.length === 1 ? "" : "s"} will be skipped and listed in the report.` : undefined,
       };
     }
+    case "security":
+      // Skeleton: wired in the green commit.
+      return { title: "Confirm", note: null, meta: [], blocked: null, placeholder: "" };
   }
 }
 
@@ -150,6 +170,8 @@ function request(target: ConfirmTarget, signal: Signal): ActionRequest {
       return { kind: "DockerContainer", id: target.container.id, name: target.container.name, action: target.action };
     case "stack":
       return { kind: "DockerStackRestart", project: target.stack.project };
+    case "security":
+      return target.request;
   }
 }
 

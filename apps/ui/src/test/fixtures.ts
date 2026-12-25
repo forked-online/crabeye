@@ -6,6 +6,12 @@ import type { DockerSnapshot } from "../types/generated/DockerSnapshot";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { SystemdUnitInfo } from "../types/generated/SystemdUnitInfo";
 import type { SystemdUnitsSnapshot } from "../types/generated/SystemdUnitsSnapshot";
+import type { BannedIp } from "../types/generated/BannedIp";
+import type { ExposureEntry } from "../types/generated/ExposureEntry";
+import type { FirewallRule } from "../types/generated/FirewallRule";
+import type { FirewallStatus } from "../types/generated/FirewallStatus";
+import type { PendingFirewallChange } from "../types/generated/PendingFirewallChange";
+import type { SecuritySnapshot } from "../types/generated/SecuritySnapshot";
 
 export function proc(over: Partial<ProcessInfo>): ProcessInfo {
   return {
@@ -218,4 +224,137 @@ export const STACKS: ComposeStack[] = [
 
 export function dockerSnapshot(over: Partial<DockerSnapshot> = {}): DockerSnapshot {
   return { ts_unix_ms: 1, state: "Available", detail: null, engine_version: "27.3.1", containers: CONTAINERS, stacks: STACKS, ...over };
+}
+
+/* ---- Phase 3: a Security snapshot shaped like the showcase node ---- */
+
+export const SEC_NOW = 1_798_229_400_000;
+
+export function banned(over: Partial<BannedIp>): BannedIp {
+  return {
+    ip: "203.0.113.7",
+    banned_at_unix_ms: SEC_NOW - 60_000,
+    ban_secs: 600,
+    expires_at_unix_ms: SEC_NOW + 540_000,
+    remaining_secs: 540,
+    permanent: false,
+    ban_count: 3,
+    protected_reason: null,
+    ...over,
+  };
+}
+
+export function fwRule(id: string, over: Partial<FirewallRule>): FirewallRule {
+  return { id, chain: "ufw", position: Number(id.split(":")[1] ?? 0), spec: null, family: "Both", raw: "", managed: false, protected_reason: null, ...over };
+}
+
+export const FW_RULES: FirewallRule[] = [
+  fwRule("ufw:1", { spec: { action: "deny", proto: "tcp", port: { start: 9187, end: 9187 }, source: null, interface: null }, raw: "deny 9187/tcp" }),
+  fwRule("ufw:2", { spec: { action: "allow", proto: "tcp", port: { start: 22, end: 22 }, source: null, interface: null }, raw: "allow 22/tcp", protected_reason: "keeps SSH reachable (port 22/tcp)" }),
+  fwRule("ufw:3", { spec: { action: "allow", proto: "tcp", port: { start: 2222, end: 2222 }, source: null, interface: null }, raw: "allow 2222/tcp", protected_reason: "keeps SSH reachable (port 2222/tcp)" }),
+  fwRule("ufw:4", { spec: { action: "allow", proto: "any", port: null, source: null, interface: "tailscale0" }, raw: "allow in on tailscale0", protected_reason: "keeps tailnet access (tailscale0)" }),
+  fwRule("ufw:5", { spec: null, raw: "allow 80,443/tcp" }),
+  fwRule("ufw:6", {
+    spec: { action: "allow", proto: "tcp", port: { start: 5432, end: 5432 }, source: "10.0.0.0/8", interface: null },
+    family: "V4",
+    raw: "allow proto tcp from 10.0.0.0/8 to any port 5432 comment 'crabeye:earlier-session'",
+    managed: true,
+  }),
+];
+
+export function firewallStatus(over: Partial<FirewallStatus> = {}): FirewallStatus {
+  return {
+    state: "Available",
+    detail: null,
+    backend: "Ufw",
+    active: true,
+    default_incoming: "deny",
+    chains: [{ id: "ufw", policy: "deny", managed: false }],
+    rules: FW_RULES,
+    unparsed_rules: 1,
+    ssh_ports: [22, 2222],
+    ssh_port_source: "SshdT",
+    nft_tables: ["ip filter", "ip nat"],
+    docker_chains: true,
+    pending: null,
+    warnings: ["Docker-published ports go through Docker's own iptables rules (DNAT, FORWARD), past the input rules"],
+    ...over,
+  };
+}
+
+export const EXPOSURE: ExposureEntry[] = [
+  { subject: { kind: "Process", pid: 14467, start_time_ticks: 3581064, name: "crabeye-sim" }, proto: "Tcp", bind_addr: "0.0.0.0", port: 2222, class: "INTERNET_REACHABLE", reason: "2222/tcp: allowed from anywhere by 'allow 2222/tcp'", certain: false, rule_ids: ["ufw:3"] },
+  { subject: { kind: "Container", id: cid(4), name: "monitoring-grafana-1", container_port: 3000 }, proto: "Tcp", bind_addr: "100.88.12.34", port: 3000, class: "TAILNET_ONLY", reason: "3000/tcp is bound to a tailnet address", certain: true, rule_ids: [] },
+  { subject: { kind: "Container", id: cid(2), name: "blog-db-1", container_port: 5432 }, proto: "Tcp", bind_addr: "127.0.0.1", port: 5432, class: "LOCALHOST_ONLY", reason: "5432/tcp is bound to loopback", certain: true, rule_ids: [] },
+  { subject: { kind: "Container", id: cid(1), name: "blog-web-1", container_port: 80 }, proto: "Tcp", bind_addr: "0.0.0.0", port: 8080, class: "DOCKER_BYPASSES_UFW", reason: "Docker publishes 8080/tcp through its own iptables rules (DNAT, FORWARD), past UFW", certain: false, rule_ids: ["ufw:4"] },
+  { subject: { kind: "Container", id: cid(7), name: "monitoring-prometheus-1", container_port: 9090 }, proto: "Tcp", bind_addr: "10.0.0.5", port: 9090, class: "PRIVATE_NETWORK_ONLY", reason: "9090/tcp is bound to a private address", certain: true, rule_ids: [] },
+  { subject: { kind: "Process", pid: 14467, start_time_ticks: 3581064, name: "crabeye-sim" }, proto: "Tcp", bind_addr: "0.0.0.0", port: 9187, class: "FIREWALL_BLOCKED", reason: "9187/tcp: blocked by 'deny 9187/tcp'", certain: false, rule_ids: ["ufw:1"] },
+];
+
+export function securitySnapshot(over: Partial<SecuritySnapshot> = {}): SecuritySnapshot {
+  return {
+    ts_unix_ms: SEC_NOW,
+    helper: "Available",
+    helper_detail: null,
+    fail2ban: {
+      state: "Available",
+      detail: null,
+      version: "Fail2Ban v1.0.2",
+      ban_times: "Bips",
+      jails: [
+        {
+          name: "sshd",
+          currently_failed: 4,
+          total_failed: 231,
+          currently_banned: 3,
+          total_banned: 42,
+          bantime_secs: 600,
+          findtime_secs: 600,
+          maxretry: 5,
+          banned: [
+            banned({}),
+            banned({ ip: "2001:db8::bad", ban_count: 1, remaining_secs: 0 }),
+            banned({ ip: "100.101.102.103", ban_count: 1, protected_reason: "protected address: 100.101.102.103 is Tailscale (100.64.0.0/10)" }),
+          ],
+          banned_truncated: 0,
+          ignore_ips: ["127.0.0.1/8", "::1"],
+        },
+        {
+          name: "recidive",
+          currently_failed: 0,
+          total_failed: 6,
+          currently_banned: 1,
+          total_banned: 1,
+          bantime_secs: 604800,
+          findtime_secs: 86400,
+          maxretry: 5,
+          banned: [banned({ ip: "198.51.100.66", ban_secs: null, expires_at_unix_ms: null, remaining_secs: null, permanent: true, ban_count: 5 })],
+          banned_truncated: 0,
+          ignore_ips: ["127.0.0.1/8", "::1"],
+        },
+      ],
+      jails_truncated: 0,
+      whitelist: [
+        { scope: { kind: "Global" }, cidr: "198.51.100.0/24" },
+        { scope: { kind: "Jail", jail: "sshd" }, cidr: "127.0.0.1/32" },
+      ],
+    },
+    firewall: firewallStatus(),
+    exposure: EXPOSURE,
+    exposure_truncated: 0,
+    ...over,
+  };
+}
+
+export function pendingChange(over: Partial<PendingFirewallChange> = {}): PendingFirewallChange {
+  return {
+    change_id: "0b1c3f9e-2a44-4c2e-9d6a-1f2e3d4c5b6a",
+    change: { op: "AddRule", rule: { action: "allow", proto: "tcp", port: { start: 8443, end: 8443 }, source: null, interface: null } },
+    backend: "Ufw",
+    applied_at_unix_ms: SEC_NOW,
+    deadline_unix_ms: SEC_NOW + 10_000,
+    timeout_ms: 10_000,
+    remaining_ms: 10_000,
+    ...over,
+  };
 }

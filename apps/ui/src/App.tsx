@@ -152,6 +152,8 @@ function targetKey(t: ConfirmTarget): string {
       return `c-${t.container.id}-${t.action}`;
     case "stack":
       return `s-${t.stack.project}`;
+    case "security":
+      return `sec-${JSON.stringify(t.request)}`;
   }
 }
 

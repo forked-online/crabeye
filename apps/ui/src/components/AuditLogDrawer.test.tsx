@@ -121,4 +121,37 @@ describe("AuditLogDrawer", () => {
     const badge = within(screen.getByTestId("audit-entry-rb")).getByText("ROLLED_BACK");
     expect(badge).toHaveClass("badge", "st-rolled_back");
   });
+
+  it("shows ROLLED_BACK with the firewall resolution in plain words, and a pending change's countdown report (E81)", () => {
+    const change = { op: "AddRule" as const, rule: { action: "allow" as const, proto: "tcp" as const, port: { start: 9443, end: 9443 }, source: null, interface: null } };
+    const entries = [
+      audit({
+        id: "rb",
+        created_at_ms: 10,
+        status: "rolled_back",
+        action_type: "Firewall(add-rule)",
+        target: { kind: "FirewallChange", change },
+        result_message: "rolled back: no confirmation within 10 s",
+        report: { kind: "FirewallResolution", change_id: "rb", change, outcome: "rolled_back_timeout", message: "rolled back: no confirmation within 10 s", finished_at_ms: 20 },
+      }),
+      audit({
+        id: "pd",
+        created_at_ms: 30,
+        status: "pending",
+        finished_at_ms: null,
+        result_message: null,
+        action_type: "Firewall(add-rule)",
+        target: { kind: "FirewallChange", change },
+        report: { kind: "FirewallPending", change_id: "pd", change, backend: "Ufw", applied_at_unix_ms: 1, deadline_unix_ms: 10_001, timeout_ms: 10_000, remaining_ms: 9_000 },
+      }),
+    ];
+    render(<AuditLogDrawer open entries={entries} nodeNames={{}} onClose={() => {}} />);
+    const rb = screen.getByTestId("audit-entry-rb");
+    expect(within(rb).getByText("ROLLED_BACK")).toHaveClass("badge", "st-rolled_back");
+    expect(within(rb).getByTestId("fw-report")).toHaveTextContent(/Rolled back: no confirmation arrived in time/);
+    expect(within(rb).getByTestId("fw-report")).toHaveTextContent("rolled_back_timeout");
+    const pd = screen.getByTestId("audit-entry-pd");
+    expect(within(pd).getByTestId("fw-report")).toHaveTextContent(/Applied; rolls back unless confirmed within 10 s/);
+    expect(within(pd).queryByText("awaiting agent verdict…")).toBeNull();
+  });
 });

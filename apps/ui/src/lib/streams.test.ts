@@ -39,6 +39,10 @@ describe("frameTopic", () => {
     const stats = { id: CID, ts_unix_ms: 1, cpu_pct: 0, mem_used_bytes: 0, mem_limit_bytes: 0, net_rx_bytes: 0, net_tx_bytes: 0, blk_read_bytes: 0, blk_write_bytes: 0, pids: 0 };
     expect(frameTopic({ type: "ContainerStats", data: { node_id: "n", stats } })).toEqual({ nodeId: "n", topic: { kind: "ContainerStats", id: CID } });
     expect(frameTopic({ type: "StreamError", data: { node_id: "n", topic: { kind: "Docker" }, message: "x" } })).toEqual({ nodeId: "n", topic: { kind: "Docker" } });
+    expect(frameTopic({ type: "SecuritySnapshot", data: { node_id: "n", snapshot: {} as never } })).toEqual({ nodeId: "n", topic: { kind: "Security" } });
+    // The dead-man's switch frames go to every socket, not to a topic.
+    expect(frameTopic({ type: "FirewallPending", data: { node_id: "n", pending: {} as never } })).toBeNull();
+    expect(frameTopic({ type: "FirewallResolved", data: { node_id: "n", resolution: {} as never } })).toBeNull();
     expect(frameTopic({ type: "Fleet", data: { nodes: [] } })).toBeNull();
   });
 });

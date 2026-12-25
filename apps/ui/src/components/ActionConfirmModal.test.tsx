@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { audit, cid, CONTAINERS, PROCESSES, STACKS, UNITS } from "../test/fixtures";
+import { audit, cid, CONTAINERS, pendingChange, PROCESSES, STACKS, UNITS } from "../test/fixtures";
 import { ActionConfirmModal, type ConfirmTarget } from "./ActionConfirmModal";
 
 const sleep = PROCESSES.find((p) => p.pid === 6819)!;
@@ -461,5 +461,78 @@ describe("ActionConfirmModal for Phase 2 targets", () => {
     expect(ph().length).toBeLessThanOrEqual(36);
     rerender(<ActionConfirmModal nodeName="vps" target={{ kind: "stack", stack: STACKS[0]!, members: [] }} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
     expect(ph()).toMatch(/^Why restart the \S+ stack\?$/);
+  });
+
+  it("confirms a security action from its own target: meta, required reason, the request as given", () => {
+    const onConfirm = vi.fn();
+    const t: ConfirmTarget = {
+      kind: "security",
+      title: "Confirm Ban",
+      request: { kind: "BanIp", jail: "sshd", ip: "203.0.113.9" },
+      meta: ["Jail: sshd", "Address: 203.0.113.9"],
+      placeholder: "Why ban 203.0.113.9?",
+    };
+    render(<ActionConfirmModal nodeName="vps-showcase" target={t} busy={false} outcome={null} onConfirm={onConfirm} onClose={() => {}} />);
+    expect(screen.getByRole("dialog")).toHaveAccessibleName("Confirm Ban");
+    expect(screen.getByTestId("modal-meta")).toHaveTextContent("Node: vps-showcase");
+    expect(screen.getByTestId("modal-meta")).toHaveTextContent("Address: 203.0.113.9");
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
+    fillReason("brute force from this address");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+    expect(onConfirm).toHaveBeenCalledWith({ request: { kind: "BanIp", jail: "sshd", ip: "203.0.113.9" }, reason: "brute force from this address" });
+  });
+
+  it("warns that a firewall change rolls back unless confirmed, and refuses a blocked one", () => {
+    const t: ConfirmTarget = {
+      kind: "security",
+      firewall: true,
+      title: "Confirm Firewall Change",
+      request: { kind: "FirewallChange", change: { op: "SetDefaultIncoming", policy: "deny" } },
+      meta: ["Change: default incoming deny"],
+      placeholder: "Why?",
+      blocked: "default deny incoming needs an allow rule for SSH (22/tcp from anywhere) first",
+    };
+    render(<ActionConfirmModal nodeName="vps-showcase" target={t} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    expect(screen.getByRole("dialog")).toHaveTextContent(/rolls back automatically unless you confirm connectivity/);
+    expect(screen.getByRole("dialog")).toHaveTextContent(/needs an allow rule for SSH/);
+    fillReason("tighten");
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
+  });
+
+  it("prefills the reason for Confirm connectivity, focuses Confirm, and shows the time left live", () => {
+    const onConfirm = vi.fn();
+    const pending = pendingChange({ remaining_ms: 7_000 });
+    const t: ConfirmTarget = {
+      kind: "security",
+      title: "Confirm Connectivity",
+      request: { kind: "ConfirmFirewallChange", change_id: pending.change_id },
+      meta: ["Change: add 'allow proto tcp from any to any port 8443'"],
+      placeholder: "Why keep it?",
+      prefillReason: "Connectivity verified from the Crabeye UI",
+      countdown: { pending, receivedAt: Date.now() },
+    };
+    render(<ActionConfirmModal nodeName="vps-showcase" target={t} busy={false} outcome={null} onConfirm={onConfirm} onClose={() => {}} />);
+    expect(screen.getByLabelText(/Audit reason/)).toHaveValue("Connectivity verified from the Crabeye UI");
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toHaveFocus();
+    expect(screen.getByTestId("modal-countdown")).toHaveTextContent("0:07");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+    expect(onConfirm).toHaveBeenCalledWith({ request: { kind: "ConfirmFirewallChange", change_id: pending.change_id }, reason: "Connectivity verified from the Crabeye UI" });
+  });
+
+  it("renders a firewall resolution report in the outcome", () => {
+    const change = { op: "AddRule" as const, rule: { action: "allow" as const, proto: "tcp" as const, port: { start: 8443, end: 8443 }, source: null, interface: null } };
+    const t: ConfirmTarget = { kind: "security", title: "Confirm Rollback", request: { kind: "RollbackFirewallChange", change_id: "c" }, meta: [], placeholder: "" };
+    render(
+      <ActionConfirmModal
+        nodeName="n"
+        target={t}
+        busy={false}
+        outcome={audit({ status: "failed", result_message: "too late: the change was already confirmed", report: { kind: "FirewallResolution", change_id: "c", change, outcome: "confirmed", message: "confirmed", finished_at_ms: 1 } })}
+        onConfirm={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.getByTestId("modal-outcome")).toHaveTextContent("too late: the change was already confirmed");
+    expect(screen.getByTestId("fw-report")).toHaveTextContent(/Confirmed: the change stays/);
   });
 });

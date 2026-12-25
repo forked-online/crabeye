@@ -18,6 +18,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync",
 tokio-tungstenite = "0.29"
 toml = "0.9"
 serde_json = "1"
+bollard = { version = "=0.22.0", default-features = false, features = ["pipe"] }
 zbus = { version = "=6.8.0", default-features = false, features = ["tokio", "proxy"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

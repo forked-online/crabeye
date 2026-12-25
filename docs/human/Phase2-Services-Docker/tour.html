@@ -118,13 +118,13 @@ $ ./scripts/demo.sh --showcase --check                     # ==&gt; All checks p
 <figure><img src="img/01-services.webp" alt="Services tab of vps-showcase with the System scope table"><figcaption>Services tab: tab strip with shortcut hints, state filter and search, units with state, enabled state, MainPID link and uptime.</figcaption></figure>
 <figure><img src="img/02-sshd-protected-row.webp" alt="sshd.service row with Stop and Restart disabled"><figcaption>sshd.service is protected: the reason is on the row, Stop and Restart are disabled, Start and Reload stay available.</figcaption></figure>
 <div class="pair">
-  <figure><img src="img/03-unit-modal-empty-reason.webp" alt="Confirm Unit Restart modal with an empty reason"><figcaption>The reason starts empty; the example is a placeholder and Confirm waits for a reason.</figcaption></figure>
-  <figure><img src="img/04-log-panel.webp" alt="Log panel streaming nginx.service journal lines"><figcaption>Log panel for nginx.service: journal lines with timestamps, warnings in amber.</figcaption></figure>
+  <figure><img src="img/03-unit-modal-empty-reason.webp" alt="Confirm Unit Restart modal with an empty reason"><figcaption>The reason starts empty; the short prompt is a placeholder and Confirm waits for a reason.</figcaption></figure>
+  <figure><img src="img/04-log-panel.webp" alt="Log panel streaming nginx.service journal lines"><figcaption>Log panel for nginx.service: journal lines with timestamps, warnings in amber. It opens below the top bar, so Audit Log and Sign out stay reachable.</figcaption></figure>
 </div>
 <figure><img src="img/05-deeplink-row.webp" alt="Highlighted nginx process row on the Processes tab"><figcaption>Clicking nginx's MainPID lands on its (helper) process row, highlighted.</figcaption></figure>
 
 <h3>Docker Stacks</h3>
-<figure><img src="img/06-docker-stacks.webp" alt="Docker Stacks tab with blog and monitoring stacks"><figcaption>Compose stacks with running/total, services and protected count; ports coloured by exposure.</figcaption></figure>
+<figure><img src="img/06-docker-stacks.webp" alt="Docker Stacks tab with blog and monitoring stacks"><figcaption>Compose stacks with running/total, services and protected count; the image sits under each container's name, ports are coloured by exposure, and the actions wrap so every table fits the card.</figcaption></figure>
 <figure><img src="img/07-container-stats.webp" alt="blog stack with live stats for blog-web-1"><figcaption>Expanded stats for blog-web-1 (streamed only while open).</figcaption></figure>
 <div class="pair">
   <figure><img src="img/08-stack-restart-modal.webp" alt="Confirm Stack Restart modal listing skipped members"><figcaption>Before confirming: who restarts and who is skipped as protected.</figcaption></figure>

@@ -160,9 +160,40 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
       const send = (msg: UiClientMessage) => {
         if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
       };
-      // Red: no silence watchdog yet.
-      const heard = () => {};
-      const watchdog = setInterval(() => {}, 60_000);
+      // Silence watchdog: any frame proves the hub is alive.
+      let lastFrame = Date.now();
+      let silent = false;
+      const heard = () => {
+        lastFrame = Date.now();
+        if (silent) {
+          silent = false;
+          handlers.onSilence?.(false);
+        }
+      };
+      const watchdog = setInterval(() => {
+        const sock = ws;
+        if (closed || !sock || sock.readyState !== WebSocket.OPEN) return;
+        const quiet = Date.now() - lastFrame;
+        if (!silent && quiet >= HUB_SILENT_AFTER_MS) {
+          silent = true;
+          handlers.onSilence?.(true);
+        }
+        if (quiet >= HUB_RECONNECT_AFTER_MS) {
+          // A hung peer may never finish the close handshake: forget the
+          // socket now and take the ordinary reconnect path.
+          sock.onopen = sock.onmessage = sock.onclose = null;
+          try {
+            sock.close();
+          } catch {
+            /* already closing */
+          }
+          ws = null;
+          silent = false;
+          handlers.onSilence?.(false);
+          handlers.onClose?.();
+          reconnect();
+        }
+      }, 1000);
       const reconnect = () => {
         if (!closed) retry = setTimeout(() => void open(), 2000);
       };

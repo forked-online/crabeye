@@ -21,7 +21,7 @@ interface Props {
   subtitle?: string;
   /** The confirm modal is open on top: no focus, no clicks, no Escape. */
   blocked?: boolean;
-  /** Red: accepted, not shown yet. */
+  /** Set while the hub is unreachable or not responding: no new lines can arrive. */
   staleReason?: string | null;
   onClose(): void;
 }
@@ -38,7 +38,7 @@ function lineClass(l: LogLine): string {
   return "";
 }
 
-export function LogPanel({ nodeId, streams, source, title, subtitle, blocked = false, onClose }: Props) {
+export function LogPanel({ nodeId, streams, source, title, subtitle, blocked = false, staleReason = null, onClose }: Props) {
   const [rows, setRows] = useState<Row[]>([]);
   const [trimmed, setTrimmed] = useState(0);
   const [dropped, setDropped] = useState(0);
@@ -175,6 +175,11 @@ export function LogPanel({ nodeId, streams, source, title, subtitle, blocked = f
           </>
         )}
       </div>
+      {staleReason && (
+        <div className="restricted-alert lp-alert" role="status" data-testid="log-stale">
+          {staleReason}: no new lines arrive until it answers; the lines below are what came before.
+        </div>
+      )}
       {error && (
         <div className="restricted-alert error lp-alert" role="alert">
           {error}

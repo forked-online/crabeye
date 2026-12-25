@@ -93,8 +93,13 @@ async fn session(st: AppState, socket: WebSocket, actor: String) {
     loop {
         let out: Option<UiServerMessage> = tokio::select! {
             _ = shutdown.changed() => break,
-            // A database error skips this tick (logged in fleet()) rather than sending an empty fleet.
-            _ = ticker.tick() => st.fleet().await.ok().map(|nodes| UiServerMessage::Fleet { nodes }),
+            // A database error never sends an empty fleet (logged in fleet()); a
+            // heartbeat goes instead, so the UI's silence watchdog only fires
+            // for a hub that really stopped answering.
+            _ = ticker.tick() => Some(match st.fleet().await {
+                Ok(nodes) => UiServerMessage::Fleet { nodes },
+                Err(_) => UiServerMessage::Heartbeat { ts_unix_ms: crate::db::now_ms() },
+            }),
             ev = events.recv() => match ev {
                 Ok(UiServerMessage::ProcessSnapshot { ref node_id, .. }) if !subs.contains(node_id) => None,
                 Ok(msg) => {

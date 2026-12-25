@@ -18,7 +18,7 @@ interface Props {
   streams: StreamHub;
   /** Node offline or hub unreachable: every action is disabled. */
   actionsDisabledReason: string | null;
-  /** Red: accepted, not shown yet. */
+  /** Why no Docker snapshot can come (node offline, Docker unavailable or an older agent): shown instead of waiting. */
   unavailable?: string | null;
   onAction(container: DockerContainerInfo, action: DockerContainerAction): void;
   onStackRestart(stack: ComposeStack, members: DockerContainerInfo[]): void;
@@ -32,7 +32,7 @@ function portLabel(p: ContainerPort): string {
   return `${hostAddr(p.host_ip ?? "0.0.0.0")}:${p.host_port}→${p.container_port}/${proto} · ${p.exposure ?? "Public"}`;
 }
 
-export function DockerTab({ nodeId, streams, actionsDisabledReason, onAction, onStackRestart, onOpenLogs, onPid }: Props) {
+export function DockerTab({ nodeId, streams, actionsDisabledReason, unavailable = null, onAction, onStackRestart, onOpenLogs, onPid }: Props) {
   const [snap, setSnap] = useState<DockerSnapshot | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -67,7 +67,6 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, onAction, on
         <thead>
           <tr>
             <th>Container</th>
-            <th>Image</th>
             <th>State</th>
             <th>Ports</th>
             <th>PID</th>
@@ -88,7 +87,7 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, onAction, on
               />
               {expanded.has(c.id) && (
                 <tr className="stats-row">
-                  <td colSpan={6}>
+                  <td colSpan={5}>
                     <StatsPanel nodeId={nodeId} streams={streams} id={c.id} />
                   </td>
                 </tr>
@@ -107,7 +106,7 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, onAction, on
           Docker stream error from the agent: {streamError}
         </div>
       )}
-      <div className="toolbar">
+      <div className="toolbar" hidden={!!snap && snap.state !== "Available" && snap.containers.length === 0}>
         <div className="note-line">
           {snap?.state === "Available"
             ? `Docker Engine ${snap.engine_version ?? "(version unknown)"} · ${snap.containers.length} containers · ${snap.stacks.length} Compose stacks`
@@ -117,7 +116,7 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, onAction, on
           id="container-search"
           type="search"
           className="search"
-          placeholder="Filter container, image, stack…"
+          placeholder="Filter containers…"
           aria-label="Search containers"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -125,7 +124,9 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, onAction, on
       </div>
 
       {!snap ? (
-        <div className="empty">Waiting for the Docker snapshot from the agent…</div>
+        <div className="empty" data-testid="docker-waiting">
+          {unavailable ?? "Waiting for the Docker snapshot from the agent…"}
+        </div>
       ) : (
         <>
           {snap.state !== "Available" && (
@@ -180,6 +181,11 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, onAction, on
             </section>
           )}
           {snap.state === "Available" && snap.containers.length === 0 && <div className="empty">No containers on this node.</div>}
+          {q && snap.containers.length > 0 && !snap.containers.some(matches) && (
+            <div className="empty" data-testid="docker-no-match">
+              No containers match “{query.trim()}”.
+            </div>
+          )}
         </>
       )}
     </div>
@@ -211,6 +217,10 @@ function ContainerRow({
           {c.name}
           <span className="sr-only"> (open logs)</span>
         </button>
+        {/* The image sits under the name (no column of its own) so the row fits at 1280 px. */}
+        <div className="ctr-image mono" title={c.image}>
+          {c.image}
+        </div>
         <div className="proc-cmd">
           {c.compose_service ? `service ${c.compose_service} · ` : ""}
           {c.id.slice(0, 12)}
@@ -222,7 +232,6 @@ function ContainerRow({
           </div>
         )}
       </td>
-      <td className="mono" data-label="Image">{c.image}</td>
       <td data-label="State">
         <div className="state-cell">
           <span className={`badge cs-${c.state}`}>{c.state}</span>
@@ -230,7 +239,7 @@ function ContainerRow({
         </div>
         <div className="proc-cmd">{c.status}</div>
       </td>
-      <td data-label="Ports">
+      <td data-label="Ports" className="cell-ports">
         {c.ports.length ? (
           c.ports.map((p) => (
             <span key={`${p.proto}-${p.container_port}-${p.host_ip}-${p.host_port}`} className={`port ${p.host_port == null ? "p-none" : `p-${p.exposure ?? "Public"}`}`}>
@@ -251,7 +260,7 @@ function ContainerRow({
         )}
       </td>
       <td className="cell-actions">
-        <div className="row-actions">
+        <div className="row-actions row-actions-grid">
           {VERBS.map((verb) => {
             const isProtected = !!c.protected_reason && verb !== "start";
             const why = disabledReason ?? (isProtected ? c.protected_reason : null);

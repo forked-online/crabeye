@@ -193,6 +193,11 @@ tr:hover td { background: rgba(56, 189, 248, 0.04); }
 .prot-reason { margin-top: 4px; font-size: 11px; color: var(--amber); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .prot-reason .prot-pill { padding: 1px 6px; font-size: 10px; }
 .row-actions { display: flex; gap: 4px; flex-wrap: nowrap; }
+/* Container rows: Start/Stop/Restart/Stats wrap into two rows instead of
+   pushing the table past the card edge. */
+.row-actions-grid { display: grid; grid-template-columns: repeat(2, max-content); }
+.ctr-image { font-size: 11.5px; color: var(--muted); margin-top: 2px; max-width: 290px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cell-ports { max-width: 230px; }
 .btn-sm { font-size: 11.5px; padding: 4px 9px; border-radius: 7px; }
 .state-cell { display: flex; gap: 4px; flex-wrap: wrap; }
 /* Unit ActiveState */
@@ -221,7 +226,9 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
 .phase-empty h3 { margin: 0 0 6px; font: 700 16px var(--display); }
 .phase-empty p { margin: 4px 0; color: var(--muted); }
 
-.log-panel { position: fixed; top: 0; right: 0; bottom: 0; width: min(640px, 96vw); z-index: 45; background: var(--surface); border-left: 1px solid var(--border-strong); box-shadow: -18px 0 40px rgba(0, 0, 0, 0.45); display: flex; flex-direction: column; }
+/* Starts below the top bar (its height is published as --topbar-h) so Audit
+   Log and Sign out stay reachable; a full-screen sheet on phones (below). */
+.log-panel { position: fixed; top: var(--topbar-h, 0px); right: 0; bottom: 0; width: min(640px, 96vw); z-index: 45; background: var(--surface); border-left: 1px solid var(--border-strong); box-shadow: -18px 0 40px rgba(0, 0, 0, 0.45); display: flex; flex-direction: column; }
 .lp-hdr { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 14px 16px 10px; border-bottom: 1px solid var(--border); }
 .lp-title { min-width: 0; }
 .lp-hdr h3 { margin: 0; font: 700 15px var(--display); word-break: break-all; }
@@ -230,6 +237,7 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
 .lp-pill { padding: 2px 8px; border-radius: 99px; border: 1px solid var(--border-strong); color: var(--muted); }
 .lp-pill.warn { border-color: var(--amber-b); color: var(--amber); background: var(--amber-bg); }
 .lp-alert { margin: 8px 16px 0; }
+.outcome-hint { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; font-size: 12px; color: var(--muted); }
 .lp-notice { margin: 8px 16px 0; padding: 6px 10px; border-radius: 8px; font-size: 12px; color: #fde68a; background: var(--amber-bg); border: 1px solid var(--amber-b); }
 .lp-body { flex: 1; overflow: auto; padding: 8px 0; font: 12px/1.55 var(--mono); background: var(--bg); margin-top: 8px; }
 .lp-line { display: flex; gap: 10px; padding: 0 16px; white-space: pre-wrap; word-break: break-word; color: #cbd5e1; }
@@ -247,6 +255,9 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
 @media (max-width: 960px) {
   .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; align-content: start; }
   aside.fleet { border-right: 0; border-bottom: 1px solid var(--border); }
+  /* Room to scroll the tab strip to the top after a tab or node change, even
+     before the tab's data arrives (the fleet list sits above it). */
+  .shell > main { min-height: 100vh; }
   .kpis { grid-template-columns: repeat(2, 1fr); }
 }
 
@@ -264,7 +275,7 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
   .toolbar { align-items: stretch; }
   .node-hdr h2 { font-size: 17px; }
   /* The log panel becomes a full-screen sheet. */
-  .log-panel { width: 100vw; left: 0; border-left: 0; }
+  .log-panel { width: 100vw; left: 0; border-left: 0; top: 0; }
   .lp-line { flex-direction: column; gap: 0; }
   /* Unit and container tables become one card per row. */
   .cards-sm table, .cards-sm tbody { display: block; }
@@ -277,12 +288,17 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
   .cards-sm td[data-label]::before { content: attr(data-label); display: block; font: 700 9.5px var(--display); letter-spacing: 0.08em; text-transform: uppercase; color: var(--dim); margin-bottom: 2px; }
   .cards-sm .proc-cmd { max-width: none; white-space: normal; }
   .cards-sm .row-actions { flex-wrap: wrap; }
+  .cards-sm .row-actions-grid { display: flex; }
+  .cards-sm .cell-ports { max-width: none; }
+  .cards-sm .ctr-image { max-width: none; white-space: normal; overflow-wrap: anywhere; }
   .tab kbd { display: none; }
 }
 
-/* Touch screens: reasonable targets. */
+/* Touch screens: targets of at least 44 px (WCAG 2.5.5 / Apple HIG). */
 @media (pointer: coarse) {
-  .btn, .chip, .tab { min-height: 36px; }
-  .btn-sm { min-height: 34px; padding: 6px 11px; }
-  .pid-link { padding: 6px 0; }
+  .btn, .chip, .tab, .btn-sm { min-height: 44px; }
+  .btn-sm { padding: 8px 12px; }
+  .pid-link { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; padding: 0 4px; }
+  .link-btn.proc-name { display: inline-flex; align-items: center; min-height: 44px; }
+  .search, #reasonInput, select { min-height: 44px; }
 }

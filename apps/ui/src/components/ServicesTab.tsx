@@ -19,7 +19,7 @@ interface Props {
   streams: StreamHub;
   /** Node offline or hub unreachable: every action is disabled. */
   actionsDisabledReason: string | null;
-  /** Red: accepted, not shown yet. */
+  /** Why no unit list can come (node offline, systemd unavailable or an older agent): shown instead of waiting. */
   unavailable?: string | null;
   onAction(unit: SystemdUnitInfo, action: SystemdUnitAction, readOnly: string | null): void;
   onOpenLogs(unit: SystemdUnitInfo): void;
@@ -68,7 +68,7 @@ function ScopeBanner({ status }: { status: SystemdScopeStatus }) {
   );
 }
 
-export function ServicesTab({ nodeId, streams, actionsDisabledReason, onAction, onOpenLogs, onPid }: Props) {
+export function ServicesTab({ nodeId, streams, actionsDisabledReason, unavailable = null, onAction, onOpenLogs, onPid }: Props) {
   const [snap, setSnap] = useState<SystemdUnitsSnapshot | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -92,6 +92,9 @@ export function ServicesTab({ nodeId, streams, actionsDisabledReason, onAction, 
     if (!scopes.some((s) => scopeId(s.scope) === scopeId(u.scope))) scopes.push({ scope: u.scope, state: "Available", detail: null });
   }
 
+  // Nothing to filter on a node where systemd cannot be used at all.
+  const nothingToFilter = !!snap && snap.units.length === 0 && snap.scopes.every((s) => s.state !== "Available");
+
   return (
     <div className="tab-body">
       {streamError && (
@@ -99,7 +102,7 @@ export function ServicesTab({ nodeId, streams, actionsDisabledReason, onAction, 
           Unit stream error from the agent: {streamError}
         </div>
       )}
-      <div className="toolbar">
+      <div className="toolbar" hidden={nothingToFilter}>
         <div className="filters">
           {STATE_FILTERS.map((f) => (
             <button key={f} type="button" className={`chip ${stateFilter === f ? "on" : ""}`} aria-pressed={stateFilter === f} onClick={() => setStateFilter(f)}>
@@ -111,7 +114,7 @@ export function ServicesTab({ nodeId, streams, actionsDisabledReason, onAction, 
           id="unit-search"
           type="search"
           className="search"
-          placeholder="Filter unit name or description…"
+          placeholder="Filter units…"
           aria-label="Search units"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -119,7 +122,9 @@ export function ServicesTab({ nodeId, streams, actionsDisabledReason, onAction, 
       </div>
 
       {!snap ? (
-        <div className="empty">Waiting for the unit list from the agent…</div>
+        <div className="empty" data-testid="services-waiting">
+          {unavailable ?? "Waiting for the unit list from the agent…"}
+        </div>
       ) : (
         <>
           {(snap.skipped_invalid_names > 0 || snap.truncated > 0) && (

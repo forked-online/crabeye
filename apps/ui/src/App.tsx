@@ -78,10 +78,56 @@ export const TABS: { id: TabId; label: string; title: string; searchId?: string 
   { id: "storage", label: "Storage & SMART", title: "Storage & SMART" },
 ];
 
-/** `#tab=<id>` keeps the tab across a reload. `#token=` (hand-off) is taken before this runs. */
+/**
+ * `#tab=<id>&node=<node id>` keeps the tab and the selected node across a
+ * reload. `#token=` (hand-off) is taken before this runs.
+ */
+function hashParams(): URLSearchParams {
+  return new URLSearchParams(window.location.hash.replace(/^#/, ""));
+}
+
 function tabFromHash(): TabId {
-  const m = /^#tab=([a-z]+)$/.exec(window.location.hash);
-  return TABS.find((t) => t.id === m?.[1])?.id ?? "processes";
+  const t = hashParams().get("tab");
+  return TABS.find((x) => x.id === t)?.id ?? "processes";
+}
+
+function nodeFromHash(): string | null {
+  const n = hashParams().get("node");
+  return n && /^[A-Za-z0-9_-]{1,128}$/.test(n) ? n : null;
+}
+
+function writeHash(tab: TabId, nodeId: string | null) {
+  const p = new URLSearchParams({ tab });
+  if (nodeId) p.set("node", nodeId);
+  window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${p.toString()}`);
+}
+
+/** Phones (one column): the tab content sits below the fleet list. */
+function isPhoneLayout(): boolean {
+  return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 960px)").matches;
+}
+
+/**
+ * Phones: after the operator picks a tab or a node, bring the tab strip and
+ * its content into view (they sit below the fleet list). Never on page load.
+ */
+function revealTabs() {
+  if (!isPhoneLayout()) return;
+  document.getElementById("node-views")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+}
+
+/** The node's own reason a Phase 2 tab can show nothing, or null. */
+function phase2Unavailable(node: NodeSummary, which: "systemd" | "docker"): string | null {
+  if (!node.online) return `This node is offline; no live ${which === "systemd" ? "unit list" : "Docker snapshot"}.`;
+  const c = node.capabilities;
+  if (!c) return null;
+  if (which === "systemd" && c.systemd_system === "Unavailable" && c.systemd_user === "Unavailable") {
+    return "systemd is not available to this node's agent (no usable system or user bus, or an agent older than Phase 2).";
+  }
+  if (which === "docker" && c.docker === "Unavailable") {
+    return "Docker is not available to this node's agent (no usable Docker socket, or an agent older than Phase 2).";
+  }
+  return null;
 }
 
 function isTyping(el: EventTarget | null): boolean {
@@ -122,6 +168,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [connected, setConnected] = useState(false);
   const [everConnected, setEverConnected] = useState(false);
+  // The socket is open but the hub has sent nothing for 8 s (hung hub, half-open connection).
+  const [silent, setSilent] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
   const [target, setTarget] = useState<ConfirmTarget | null>(null);
@@ -147,7 +195,15 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
 
   const selectTab = useCallback((id: TabId) => {
     setTab(id);
-    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#tab=${id}`);
+    writeHash(id, selectedRef.current);
+    revealTabs();
+  }, []);
+  // The selected node lives in the hash too (a reload keeps it).
+  const hashNode = useRef<string | null>(nodeFromHash());
+  const pickInitial = useCallback((ns: NodeSummary[]) => {
+    const wanted = hashNode.current;
+    hashNode.current = null;
+    return (wanted ? ns.find((n) => n.id === wanted) : undefined)?.id ?? (ns.find((n) => n.online) ?? ns[0])?.id ?? null;
   }, []);
   // Shortcuts wait while an overlay (modal, audit drawer, log panel) is open.
   const overlayOpen = useRef(false);
@@ -196,18 +252,21 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     api.listNodes().then((ns) => {
       setNodes(ns);
       setErr("nodes", null);
-      setSelectedId((cur) => cur ?? (ns.find((n) => n.online) ?? ns[0])?.id ?? null);
+      setSelectedId((cur) => cur ?? pickInitial(ns));
     }, fail("nodes"));
     refreshAudit();
     const conn = api.connect({
       onOpen: () => {
         setConnected(true);
         setEverConnected(true);
+        setSilent(false);
         // Audit events broadcast while the socket was down were missed.
         refreshAudit();
       },
+      onSilence: (s) => setSilent(s),
       onClose: () => {
         setConnected(false);
+        setSilent(false);
         // Browsers hide why a WebSocket upgrade failed; ask REST whether the token is still valid.
         api.listNodes().then(
           () => setErr("nodes", null),
@@ -223,7 +282,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           case "Fleet":
             setNodes(msg.data.nodes);
             setErr("nodes", null);
-            setSelectedId((cur) => cur ?? (msg.data.nodes.find((n) => n.online) ?? msg.data.nodes[0])?.id ?? null);
+            setSelectedId((cur) => cur ?? pickInitial(msg.data.nodes));
             break;
           case "ProcessSnapshot":
             if (msg.data.node_id === selectedRef.current) {
@@ -243,7 +302,18 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       conn.close();
       live.current = null;
     };
-  }, [api, fail, refreshAudit, setErr, signOutIf401, streams]);
+  }, [api, fail, refreshAudit, setErr, signOutIf401, streams, pickInitial]);
+
+  // The log panel starts below the top bar on wide screens: publish its height.
+  useEffect(() => {
+    const set = () => {
+      const h = document.querySelector("header.topbar")?.getBoundingClientRect().height ?? 0;
+      document.documentElement.style.setProperty("--topbar-h", `${Math.round(h)}px`);
+    };
+    set();
+    window.addEventListener("resize", set);
+    return () => window.removeEventListener("resize", set);
+  }, []);
 
   // Keyboard: 1-5 pick a tab, / focuses the tab's search (never while typing or under an overlay).
   useEffect(() => {
@@ -297,12 +367,14 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
 
   const node = nodes.find((n) => n.id === selectedId) ?? null;
   const online = nodes.filter((n) => n.online).length;
-  // Once the socket has dropped, everything below is the last snapshot, not live state.
-  const stale = everConnected && !connected;
+  // Once the socket has dropped, or the hub stopped answering on an open
+  // socket, everything below is the last snapshot, not live state.
+  const stale = everConnected && (!connected || silent);
+  const hubDownReason = silent && connected ? "Hub not responding" : "Hub unreachable";
   const nodeNames = Object.fromEntries(nodes.map((n) => [n.id, n.name]));
   const procs = snapshot && snapshot.nodeId === selectedId ? snapshot : null;
   const modalNodeLive = targetNode ? nodes.find((n) => n.id === targetNode.id) : undefined;
-  const modalUnavailable = stale ? "Hub unreachable" : !modalNodeLive ? "Node removed from the fleet" : modalNodeLive.online ? null : "Node offline";
+  const modalUnavailable = stale ? hubDownReason : !modalNodeLive ? "Node removed from the fleet" : modalNodeLive.online ? null : "Node offline";
 
   async function dispatch(choice: { request: ActionRequest; reason: string }) {
     if (!target || !targetNode) return;
@@ -345,6 +417,13 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     }
   }
 
+  /** The operator picked a node: it goes into the hash with the tab (a reload keeps both). */
+  function selectNode(id: string) {
+    setSelectedId(id);
+    writeHash(tab, id);
+    revealTabs();
+  }
+
   function openModal(t: ConfirmTarget) {
     // One modal at a time: never re-target it, above all mid-dispatch.
     if (target || busy || !node) return;
@@ -352,6 +431,30 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     setOutcome(null);
     setDispatchError(null);
     setTarget(t);
+  }
+
+  /** After a failed unit/container action: close the modal and open that target's logs. */
+  function openLogsFor(t: ConfirmTarget, on: { id: string; name: string }) {
+    setTarget(null);
+    setTargetNode(null);
+    setOutcome(null);
+    setDispatchError(null);
+    setDrawerOpen(false);
+    if (t.kind === "unit") {
+      setLogs({
+        nodeId: on.id,
+        source: { kind: "Unit", unit: { scope: t.unit.scope, name: t.unit.name } },
+        title: t.unit.name,
+        subtitle: `${scopeLabel(t.unit.scope)} unit · journal · ${on.name}`,
+      });
+    } else if (t.kind === "container") {
+      setLogs({
+        nodeId: on.id,
+        source: { kind: "Container", id: t.container.id },
+        title: t.container.name,
+        subtitle: `container ${t.container.id.slice(0, 12)} · ${t.container.image} · ${on.name}`,
+      });
+    }
   }
 
   function showPid(pid: number) {
@@ -375,7 +478,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     tabRefs.current[id]?.focus();
   }
 
-  const actionsDisabledReason = stale ? "Hub unreachable" : node?.online ? null : "Node offline";
+  const actionsDisabledReason = stale ? hubDownReason : node?.online ? null : "Node offline";
   const tabInfo = TABS.find((t) => t.id === tab)!;
   const v = node?.latest_vitals;
   return (
@@ -387,15 +490,15 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           <div>
             <h1>Crabeye</h1>
             <span className="tagline">Tailscale Fleet Command Center · </span>
-            <span data-testid="hub-conn" role="status" className={`hub-conn ${connected ? "" : "warn"}`}>
-              {connected ? "Hub Connected" : everConnected ? "Hub Reconnecting…" : "Connecting to hub…"} ({hubLabel})
+            <span data-testid="hub-conn" role="status" className={`hub-conn ${connected && !silent ? "" : "warn"}`}>
+              {connected ? (silent ? "Hub not responding" : "Hub Connected") : everConnected ? "Hub Reconnecting…" : "Connecting to hub…"} ({hubLabel})
             </span>
           </div>
         </div>
         <div className="hdr-right">
           <span className={`pill-status ${online === 0 || stale ? "warn" : ""}`}>
             <span className="dot" />
-            {stale ? `Hub offline: last known ${online}/${nodes.length} online` : `${online}/${nodes.length} Nodes Online`}
+            {stale ? `${silent && connected ? "Hub not responding" : "Hub offline"}: last known ${online}/${nodes.length} online` : `${online}/${nodes.length} Nodes Online`}
           </span>
           <button
             type="button"
@@ -415,7 +518,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       </header>
 
       <div className="shell" inert={!!target}>
-        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} stale={stale} loadFailed={!!errors.nodes} />
+        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={selectNode} stale={stale} loadFailed={!!errors.nodes} />
         <main>
           {/* While the hub is unreachable the header already says so: hide network failures, keep HTTP errors. */}
           {[...new Set(Object.values(errors).flatMap((e) => (e && !(stale && e.network) ? [e.msg] : [])))].map((msg) => (
@@ -425,7 +528,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           ))}
           {node ? (
             <>
-              <div className="tabs" role="tablist" aria-label="Node views">
+              <div className="tabs" role="tablist" aria-label="Node views" id="node-views">
                 {TABS.map((t, i) => (
                   <button
                     key={t.id}
@@ -436,7 +539,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                     role="tab"
                     id={`tab-${t.id}`}
                     aria-label={t.label}
-                    aria-controls={`panel-${t.id}`}
+                    // Only Processes stays rendered; the other panels exist while selected.
+                    aria-controls={t.id === "processes" || tab === t.id ? `panel-${t.id}` : undefined}
                     aria-selected={tab === t.id}
                     aria-keyshortcuts={String(i + 1)}
                     tabIndex={tab === t.id ? 0 : -1}
@@ -460,7 +564,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                       node.host_info ? `${node.host_info.os_name} · kernel ${node.host_info.kernel}` : null,
                       v ? `Load ${v.load_1m.toFixed(2)} · ${v.load_5m.toFixed(2)} · ${v.load_15m.toFixed(2)}` : null,
                       stale
-                        ? "Hub disconnected: showing the last snapshot"
+                        ? `${silent && connected ? "Hub not responding" : "Hub disconnected"}: showing the last snapshot`
                         : !everConnected
                           ? "Waiting for the live hub connection"
                           : !node.online
@@ -509,6 +613,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                     nodeId={node.id}
                     streams={streams}
                     actionsDisabledReason={actionsDisabledReason}
+                    unavailable={phase2Unavailable(node, "systemd")}
                     onAction={(unit, action, readOnly) => openModal({ kind: "unit", unit, action, readOnly })}
                     onOpenLogs={(u) => {
                       setDrawerOpen(false);
@@ -530,6 +635,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                     nodeId={node.id}
                     streams={streams}
                     actionsDisabledReason={actionsDisabledReason}
+                    unavailable={phase2Unavailable(node, "docker")}
                     onAction={(container, action) => openModal({ kind: "container", container, action })}
                     onStackRestart={(stack, members) => openModal({ kind: "stack", stack, members })}
                     onOpenLogs={(c) => {
@@ -575,6 +681,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           error={dispatchError}
           unavailableReason={modalUnavailable}
           focusFallback={() => (tabInfo.searchId ? document.getElementById(tabInfo.searchId) : null) ?? document.getElementById("audit-btn")}
+          onOpenLogs={target.kind === "unit" || target.kind === "container" ? () => openLogsFor(target, targetNode) : undefined}
           onConfirm={dispatch}
           onClose={() => {
             setTarget(null);
@@ -593,6 +700,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           title={logs.title}
           subtitle={logs.subtitle}
           blocked={!!target}
+          staleReason={stale ? hubDownReason : null}
           onClose={() => setLogs(null)}
         />
       )}

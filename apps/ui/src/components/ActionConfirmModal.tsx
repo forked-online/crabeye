@@ -37,7 +37,7 @@ interface Props {
   unavailableReason?: string | null;
   /** Where focus goes on close when the element that opened the modal is gone (e.g. the stopped row). */
   focusFallback?: () => HTMLElement | null;
-  /** Red: accepted, not offered yet. */
+  /** Offered after a failed unit or container action: open its logs (the modal closes). */
   onOpenLogs?: () => void;
   onConfirm(choice: { request: ActionRequest; reason: string }): void;
   onClose(): void;
@@ -95,7 +95,7 @@ function view(target: ConfirmTarget, nodeName: string): View {
           : disruptive && u.protected_reason
             ? `Protected: ${u.protected_reason}. Stop and Restart are refused on the agent; Start and Reload are allowed.`
             : null,
-        placeholder: `e.g. ${action} ${u.name} after a config change`,
+        placeholder: `Why ${action} ${u.name}?`,
       };
     }
     case "container": {
@@ -110,7 +110,7 @@ function view(target: ConfirmTarget, nodeName: string): View {
         ),
         meta: [`Node: ${nodeName}`, `Container: ${c.name} (${c.id.slice(0, 12)})`, `Image: ${c.image}`, `State: ${c.status}`],
         blocked: action !== "start" && c.protected_reason ? `Protected: ${c.protected_reason}. Stop and Restart are refused on the agent; Start is allowed.` : null,
-        placeholder: `e.g. ${action} ${c.name} after an image update`,
+        placeholder: `Why ${action} ${c.name}?`,
       };
     }
     case "stack": {
@@ -133,7 +133,7 @@ function view(target: ConfirmTarget, nodeName: string): View {
           `Skipped (protected): ${skipped.length ? skipped.map((m) => m.name).join(", ") : "none"}`,
         ],
         blocked: eligible.length === 0 ? "Every member is protected: nothing would restart." : null,
-        placeholder: `e.g. restart the ${stack.project} stack after a config change`,
+        placeholder: `Why restart the ${stack.project} stack?`,
         extra: skipped.length ? `${skipped.length} protected container${skipped.length === 1 ? "" : "s"} will be skipped and listed in the report.` : undefined,
       };
     }
@@ -153,7 +153,7 @@ function request(target: ConfirmTarget, signal: Signal): ActionRequest {
   }
 }
 
-export function ActionConfirmModal({ nodeName, target, busy, outcome, error = null, unavailableReason = null, focusFallback, onConfirm, onClose }: Props) {
+export function ActionConfirmModal({ nodeName, target, busy, outcome, error = null, unavailableReason = null, focusFallback, onOpenLogs, onConfirm, onClose }: Props) {
   const [signal, setSignal] = useState<Signal>("SIGTERM");
   // Starts empty: the reason is the operator's own words (the hub rejects an empty one).
   const [reason, setReason] = useState("");
@@ -316,6 +316,14 @@ export function ActionConfirmModal({ nodeName, target, busy, outcome, error = nu
             <div className="outcome-body">
               <span className="mono">{outcome.result_message}</span>
               {outcome.report?.kind === "StackRestart" && <StackReport report={outcome.report} />}
+              {outcome.status === "failed" && onOpenLogs && (target.kind === "unit" || target.kind === "container") && (
+                <div className="outcome-hint" data-testid="outcome-logs-hint">
+                  <span>Open the {target.kind === "unit" ? "unit's" : "container's"} logs for details.</span>
+                  <button type="button" className="btn btn-sm" onClick={onOpenLogs}>
+                    Open logs
+                  </button>
+                </div>
+              )}
             </div>
           </div>
         )}

@@ -195,6 +195,28 @@ crates/crabeye-agent/src/
     actions.rs    ContainerActionHandler, StackRestartHandler: impl ActionHandler
 ```
 
+**As built (PR #13 review round 1, G2-M3).** The layout above was the plan; the code differs and
+the code is the reference:
+
+```
+crates/crabeye-agent/src/
+  streams/   mod.rs (TopicManager, LatestLane, pumps, container-log reattach), ring.rs, batcher.rs
+  systemd/   mod.rs (SystemdModule: probe, list, change stream, action handler with call_timeout),
+             bus.rs (connect by path + errno -> state mapping; zbus proxies Manager incl.
+                     LoadUnit, Unit, Service; no UnitBus trait),
+             guard.rs (identity + job-graph guardrail before every unit action),
+             journal.rs (journalctl argv + JSON parser), watch.rs (debounce/resync)
+  docker/    mod.rs (DockerModule: probe, list, actions, stack restart),
+             engine.rs (the only file that imports bollard; the allowlist lives here),
+             model.rs (bollard models -> DockerContainerInfo, stacks, protection)
+```
+
+There is no `actions.rs` in either module, no `DockerApi` trait and no `bollard_api.rs`: the
+action handlers live in each module's `mod.rs`, and tests drive the real zbus/bollard code against a
+private `dbus-daemon` with a fake Manager and a fake Engine on a temp socket instead of a trait
+double. There is no `probe.rs`: `mod.rs` runs the probes and `bus.rs` maps errno values. The source scan that keeps bollard to the allowlist
+reads `docker/engine.rs`.
+
 `ActionHandler::handle` is synchronous (Phase 1 runs it on `spawn_blocking`). D-Bus and Docker
 actions are async: add `AsyncActionHandler` (`async fn handle(&self, &ActionRequest) -> Option<Verdict>`
 via a boxed future) and let `ActionRunner` try async handlers first on the runtime, then the sync ones

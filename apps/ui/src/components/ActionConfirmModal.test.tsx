@@ -256,4 +256,17 @@ describe("ActionConfirmModal", () => {
     expect(fireEvent.keyDown(document, { key: "Tab", shiftKey: true })).toBe(false);
     expect(document.activeElement).toBe(dialog);
   });
+
+  it("puts focus back on the dialog when Tab is pressed after focus was lost while dispatching", () => {
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(document.activeElement).toBe(screen.getByRole("dialog"));
+  });
+
+  it("keeps focus where it is on a backdrop press while dispatching", () => {
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    expect(fireEvent.mouseDown(screen.getByTestId("modal-backdrop"))).toBe(false); // default prevented
+  });
 });

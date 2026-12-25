@@ -57,4 +57,10 @@ describe("FleetOverview", () => {
     expect(within(demo).getByText("UNKNOWN")).toBeInTheDocument();
     expect(demo).toHaveAttribute("title", expect.stringMatching(/last known: online/i));
   });
+
+  it("explains a failed fleet load instead of suggesting enrolment", () => {
+    render(<FleetOverview nodes={[]} selectedId={null} onSelect={() => {}} loadFailed />);
+    expect(screen.getByText(/Could not load the fleet from the hub/)).toBeInTheDocument();
+    expect(screen.queryByText(/No nodes enrolled yet/)).toBeNull();
+  });
 });

@@ -381,6 +381,7 @@ describe("App", () => {
     api.push({ type: "Fleet", data: { nodes: NODES.filter((n) => n.id !== "n-1") } });
     // Still the same modal, Confirm locked with a reason, and Cancel gets the page back.
     expect(screen.getByTestId("modal-meta")).toHaveTextContent("PID: 6819");
+    expect(screen.getByTestId("modal-meta")).toHaveTextContent("Node: local-demo");
     expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
     expect(within(screen.getByRole("dialog")).getByText(/Node removed from the fleet/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -398,6 +399,30 @@ describe("App", () => {
     fireEvent.click(screen.getByRole("button", { name: /Audit Log/ }));
     fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     expect(screen.getByTestId("audit-drawer")).toHaveAttribute("inert");
+  });
+
+  it("locks Confirm in an open modal when the hub socket drops", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeEnabled();
+    api.drop();
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
+    expect(within(screen.getByRole("dialog")).getByText(/Hub unreachable: nothing can be sent right now/)).toBeInTheDocument();
+  });
+
+  it("says the fleet could not be loaded (not 'no nodes enrolled') when the node list fails", async () => {
+    const api = fakeApi();
+    api.listNodes = vi.fn(async () => {
+      throw Object.assign(new Error("500 could not read the fleet"), { status: 500 });
+    });
+    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, close: () => {} }));
+    render(<App api={api} />);
+    expect(await screen.findByText(/Could not load the fleet from the hub/)).toBeInTheDocument();
+    expect(screen.queryByText(/No nodes enrolled yet/)).toBeNull();
   });
 
   it("re-subscribes when another node is selected", async () => {

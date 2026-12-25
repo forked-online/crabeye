@@ -391,6 +391,43 @@ async fn fleet_database_fault_is_an_error_not_an_empty_fleet() {
 }
 
 #[tokio::test]
+async fn fleet_database_fault_never_pushes_an_empty_fleet_to_ui_sockets() {
+    let hub = start_hub_with(HubOptions {
+        fleet_push_every: Duration::from_millis(100),
+        ..HubOptions::default()
+    })
+    .await;
+    let mut agent = fake_agent(&hub).await;
+    let mut ui = ui_connect(&hub).await;
+    // The healthy fleet arrives first.
+    let first: UiServerMessage = recv(&mut ui, Duration::from_secs(5)).await.expect("fleet");
+    assert!(matches!(first, UiServerMessage::Fleet { ref nodes } if nodes.len() == 1));
+    let raw = rusqlite::Connection::open(hub._dir.path().join("hub.db")).expect("raw db");
+    raw.execute_batch("DROP TABLE vitals_samples; DROP TABLE audit_log; DROP TABLE nodes;")
+        .expect("break schema");
+    // Ticks (every 100 ms) and the agent disconnect both try to push a fleet.
+    let _ = agent.close(None).await;
+    let deadline = Instant::now() + Duration::from_millis(800);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match recv::<UiServerMessage>(&mut ui, left).await {
+            Some(UiServerMessage::Fleet { nodes }) => {
+                panic!("pushed a fleet of {} nodes during a database fault", nodes.len())
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+}
+
+#[tokio::test]
+async fn revoked_nodes_are_left_out_of_the_fleet() {
+    let hub = start_hub().await;
+    assert_eq!(nodes(&hub).await.len(), 1);
+    hub.db.revoke_node("local-demo").expect("revoke");
+    assert!(nodes(&hub).await.is_empty());
+}
+
+#[tokio::test]
 async fn hello_vitals_and_refcounted_process_stream() {
     let hub = start_hub().await;
     let mut agent = fake_agent(&hub).await;

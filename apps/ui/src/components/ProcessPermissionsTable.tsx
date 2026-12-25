@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { RiskTier } from "../types/generated/RiskTier";
 import type { SocketVisibility } from "../types/generated/SocketVisibility";
@@ -44,6 +44,15 @@ function CapChips({ caps, reveal }: { caps: string[]; reveal: boolean }) {
       )}
     </>
   );
+}
+
+/** The element that scrolls `el` vertically: its nearest scrollable ancestor, else the window. */
+function scrollerOf(el: HTMLElement): { scrollBy(o: ScrollToOptions): void } {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const oy = getComputedStyle(p).overflowY;
+    if ((oy === "auto" || oy === "scroll") && p.scrollHeight > p.clientHeight) return p;
+  }
+  return window;
 }
 
 type Filter = "All" | RiskTier | "Public";
@@ -109,12 +118,56 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
     setQuery("");
   }, [nonce, linked, linkedVisible]);
 
-  // Bring the row into view once it is rendered.
+  const linkedRow = () => (deepLink ? (wrapRef.current?.querySelector<HTMLElement>(`[data-testid="proc-row-${deepLink.pid}"]`) ?? null) : null);
+
+  // Bring the row into view once it is rendered. Instant, not smooth: the
+  // pinning below scrolls too, and a scroll would cancel a smooth one midway.
   useEffect(() => {
     if (nonce === null || !linkedVisible || scrolled.current === nonce || !deepLink) return;
     scrolled.current = nonce;
-    wrapRef.current?.querySelector<HTMLElement>(`[data-testid="proc-row-${deepLink.pid}"]`)?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    const row = linkedRow();
+    row?.scrollIntoView?.({ block: "center" });
+    pinTop.current = row ? row.getBoundingClientRect().top : null;
   }, [nonce, linkedVisible, deepLink]);
+
+  // R3-M3: while the highlight lasts, every 2 s snapshot re-sorts the list and
+  // the row moves; scroll by exactly its move so it stays where it is on
+  // screen. pinTop is the row's viewport top after the last commit or scroll.
+  const pinTop = useRef<number | null>(null);
+  const pinning = nonce !== null && linkedVisible;
+  useLayoutEffect(() => {
+    if (!pinning || scrolled.current !== nonce || pinTop.current === null) return;
+    const row = linkedRow();
+    if (!row) return;
+    // The target stays the same: an instant scroll by the move puts the row
+    // back on it (clamped at the page ends, the next commit tries again).
+    const delta = row.getBoundingClientRect().top - pinTop.current;
+    if (Math.abs(delta) >= 1) scrollerOf(row).scrollBy({ top: delta, behavior: "instant" });
+  });
+  useEffect(() => {
+    if (!pinning) {
+      pinTop.current = null;
+      return;
+    }
+    // The operator's own scrolling (wheel, keys, scrollbar) moves the baseline.
+    const onScroll = () => {
+      const row = linkedRow();
+      if (row && pinTop.current !== null) pinTop.current = row.getBoundingClientRect().top;
+    };
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    return () => window.removeEventListener("scroll", onScroll, { capture: true });
+  }, [pinning, nonce]);
+
+  // R3-M4: a stale PID's notice sits above the list; bring it into view (the
+  // page may still be at the Services or Docker scroll offset).
+  const noticeRef = useRef<HTMLDivElement>(null);
+  const noticed = useRef<number | null>(null);
+  const missing = nonce !== null && !linked;
+  useEffect(() => {
+    if (!missing || noticed.current === nonce) return;
+    noticed.current = nonce;
+    noticeRef.current?.scrollIntoView?.({ block: "center" });
+  }, [missing, nonce]);
 
   // The highlight ends with the operator's next interaction.
   const found = !!linked;
@@ -173,7 +226,7 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
       </div>
 
       {deepLink && !linked && (
-        <div className="restricted-alert" role="status" data-testid="pid-notice">
+        <div className="restricted-alert" role="status" data-testid="pid-notice" ref={noticeRef}>
           <span>
             PID {deepLink.pid} is not in the current process list. It may have exited, be a kernel thread, sit past the 2000-row cap, or run in another PID
             namespace.
@@ -203,7 +256,7 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
         />
       </div>
 
-      <div className="tbl-wrap" ref={wrapRef}>
+      <div className="tbl-wrap no-anchor" ref={wrapRef}>
         <table>
           <thead>
             <tr>

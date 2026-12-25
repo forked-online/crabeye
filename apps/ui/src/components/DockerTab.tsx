@@ -62,8 +62,17 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, unavailable 
   const standalone = (snap?.containers ?? []).filter((c) => !inStack.has(c.id)).sort((a, b) => a.name.localeCompare(b.name));
 
   const table = (containers: DockerContainerInfo[]) => (
-    <div className="tbl-wrap cards-sm">
-      <table>
+    <div className="tbl-wrap cards-sm no-anchor">
+      {/* Fixed columns (R3-M5): live status text ("Up About a minute (healthy)")
+          ellipsizes instead of pushing Stop/Stats past the card at 1280 px. */}
+      <table className="tbl-fixed tbl-docker">
+        <colgroup>
+          <col className="col-main" />
+          <col className="col-state" />
+          <col className="col-ports" />
+          <col className="col-pid" />
+          <col className="col-actions" />
+        </colgroup>
         <thead>
           <tr>
             <th>Container</th>
@@ -221,11 +230,16 @@ function ContainerRow({
         <div className="ctr-image mono" title={c.image}>
           {c.image}
         </div>
-        <div className="proc-cmd">
-          {c.compose_service ? `service ${c.compose_service} · ` : ""}
-          {c.id.slice(0, 12)}
-          {c.restart_count > 0 ? ` · ${c.restart_count} restarts` : ""}
-        </div>
+        {(() => {
+          const meta = `${c.compose_service ? `service ${c.compose_service} · ` : ""}${c.id.slice(0, 12)}${
+            c.restart_count > 0 ? ` · ${c.restart_count} ${c.restart_count === 1 ? "restart" : "restarts"}` : ""
+          }`;
+          return (
+            <div className="proc-cmd ellip" title={meta}>
+              {meta}
+            </div>
+          );
+        })()}
         {c.protected_reason && (
           <div className="prot-reason" id={protId}>
             <span className="prot-pill">Protected</span> {c.protected_reason}
@@ -237,12 +251,18 @@ function ContainerRow({
           <span className={`badge cs-${c.state}`}>{c.state}</span>
           {c.health && <span className={`badge hs-${c.health}`}>{c.health}</span>}
         </div>
-        <div className="proc-cmd">{c.status}</div>
+        <div className="proc-cmd ellip" title={c.status}>
+          {c.status}
+        </div>
       </td>
       <td data-label="Ports" className="cell-ports">
         {c.ports.length ? (
           c.ports.map((p) => (
-            <span key={`${p.proto}-${p.container_port}-${p.host_ip}-${p.host_port}`} className={`port ${p.host_port == null ? "p-none" : `p-${p.exposure ?? "Public"}`}`}>
+            <span
+              key={`${p.proto}-${p.container_port}-${p.host_ip}-${p.host_port}`}
+              className={`port ${p.host_port == null ? "p-none" : `p-${p.exposure ?? "Public"}`}`}
+              title={portLabel(p)}
+            >
               {portLabel(p)}
             </span>
           ))
@@ -279,7 +299,7 @@ function ContainerRow({
               </button>
             );
           })}
-          <button type="button" className="btn btn-sm" aria-expanded={open} aria-label={`Stats for ${c.name}`} onClick={onToggle}>
+          <button type="button" className="btn btn-sm btn-stats" aria-expanded={open} aria-label={`Stats for ${c.name}`} onClick={onToggle}>
             {open ? "Hide stats" : "Stats"}
           </button>
         </div>

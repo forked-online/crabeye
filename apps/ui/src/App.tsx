@@ -116,6 +116,19 @@ function revealTabs() {
   document.getElementById("node-views")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
 }
 
+/** A deep-link waiting for the first process list; scrolled into view (R3-M4). */
+function LookingForPid({ pid }: { pid: number }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.scrollIntoView?.({ block: "center" });
+  }, []);
+  return (
+    <div className="restricted-alert" role="status" data-testid="pid-notice" ref={ref}>
+      <span>Looking for PID {pid} once the process list arrives…</span>
+    </div>
+  );
+}
+
 /** The node's own reason a Phase 2 tab can show nothing, or null. */
 function phase2Unavailable(node: NodeSummary, which: "systemd" | "docker"): string | null {
   if (!node.online) return `This node is offline; no live ${which === "systemd" ? "unit list" : "Docker snapshot"}.`;
@@ -599,11 +612,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                   </>
                 ) : (
                   <>
-                    {deepLink && deepLink.nodeId === node.id && (
-                      <div className="restricted-alert" role="status" data-testid="pid-notice">
-                        <span>Looking for PID {deepLink.pid} once the process list arrives…</span>
-                      </div>
-                    )}
+                    {deepLink && deepLink.nodeId === node.id && <LookingForPid key={deepLink.nonce} pid={deepLink.pid} />}
                     <div className="empty">{node.online ? "Waiting for the first process snapshot from the agent…" : "This node is offline; no live process stream."}</div>
                   </>
                 )}

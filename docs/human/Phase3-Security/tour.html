@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crabeye Phase 3 tour: Fail2ban, firewall with a dead-man's switch, Effective Exposure</title>
+<style>
+  :root { --bg:#0b0f17; --card:#111827; --line:#1f2937; --ink:#e5e7eb; --muted:#94a3b8; --ok:#34d399; --warn:#fbbf24; --accent:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 system-ui, -apple-system, Segoe UI, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 28px 18px 60px; }
+  h1 { font-size: 26px; margin: 0 0 6px; } h2 { font-size: 19px; margin: 34px 0 10px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  h3 { font-size: 16px; margin: 22px 0 8px; }
+  .verdict { display:grid; grid-template-columns: repeat(auto-fit, minmax(180px,1fr)); gap:10px; margin:18px 0; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .kpi b { display:block; font-size:22px; color:var(--ok); }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  pre { background:#05080d; border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; }
+  table { border-collapse: collapse; width:100%; font-size:14px; } td, th { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  .scroll { overflow-x: auto; } .scroll td code { white-space: nowrap; }
+  th { background:var(--card); }
+  figure { margin: 14px 0; } figure img { max-width:100%; border:1px solid var(--line); border-radius:8px; display:block; }
+  figcaption { color:var(--muted); font-size:13px; margin-top:4px; }
+  .pair { display:grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; align-items: start; }
+  .phone img { max-width: 390px; }
+  .muted { color: var(--muted); } .warn { color: var(--warn); } a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+<h1>Phase 3 tour: Fail2ban, the firewall with a dead-man's switch, Effective Exposure</h1>
+<p class="muted">Epic #10 on <code>feat/phase3-epic-10</code>. Verified 2026-12-25 on Node v26.8.2 and Rust 1.100.1, unprivileged. Every screenshot is of the simulated VPS node <code>vps-showcase</code> from <code>scripts/demo.sh --showcase</code>: its Fail2ban, UFW, nft and sshd are simulator stand-ins, driven by the real <code>crabeye-sec-helper</code> (see <a href="../../guides/showcase.md">the showcase guide</a>). The showcase uses a 10 s confirm window; real nodes default to 60 s.</p>
+
+<h2>1. Verdict</h2>
+<div class="verdict">
+  <div class="kpi"><b>482 / 482</b>Rust tests pass, clippy clean</div>
+  <div class="kpi"><b>253 / 253</b>UI tests pass (1 env-gated live test skipped)</div>
+  <div class="kpi"><b>19 + 54</b><code>demo.sh --check</code> and <code>--showcase --check</code> live checks</div>
+  <div class="kpi"><b>0 px</b>page overflow at 1500x950, 1280x800 and 390x844; touch targets &ge; 44 px on phones</div>
+</div>
+<p>Live, in a real browser against the showcase: a firewall change confirmed in time stays; one left alone rolls back after 10 s; <b>Rollback now</b> restores at once; a change applied just before the hub hangs still rolls back on the agent's own timer. Every one leaves an audit row (<code>SUCCEEDED</code> or <code>ROLLED_BACK</code>) with its resolution.</p>
+
+<h2>2. Feature</h2>
+<p>The <b>Security</b> tab (key <kbd>4</kbd>) holds the node's <code>Security</code> topic while it is open and refreshes every 10 s and after every action.</p>
+<ul>
+  <li><b>State first</b>: chips for the privileged helper, Fail2ban and the firewall. A red alarm says when no firewall filters incoming traffic; an amber banner with the sudoers hint says when the helper is missing or has no rights (then the firewall is <i>unknown</i>, never called "no firewall"). The firewall's own warnings (Docker bypassing it) are listed.</li>
+  <li><b>Fail2ban</b>: jails with failed and banned counts, ban time, find time and max retry; each jail's banned addresses with when they were banned, the time left counting down, overdue bans, ban counts, <code>PERMANENT</code> bans and a warning on a banned protected address (Unban stays allowed). A Ban form validates the address in the browser and explains protected addresses before anything is sent (loopback, the tailnet, the hub and your own address are refused server-side too). The whitelist lists Crabeye's managed entries with Remove (refused, with the reason, for an entry that keeps a protected address safe) and an add form with the host-bits hint and a one-click fix. <b>Whitelist the tailnet (100.64.0.0/10)</b> is one click through the normal confirm modal.</li>
+  <li><b>Firewall</b>: backend, state, default incoming policy, SSH ports and where they came from (<code>sshd -T</code>); rules in evaluation order with <code>CRABEYE</code> or <code>FOREIGN</code>, a lock and reason on protected rules and <code>RAW ONLY</code> for rules Crabeye cannot represent. Delete is offered only on managed, unprotected rules; the add-rule form (action, protocol, port or range, source, interface) runs the lockout guard in the browser, so "deny 22/tcp" is refused before submit. Default incoming deny needs SSH and tailscale0 allows first.</li>
+  <li><b>Dead-man's switch</b>: every firewall change is applied, then rolls back unless you confirm. A countdown bar sits above every tab while the selected node has a pending change (other nodes show a counting chip on their fleet card), with <b>Confirm connectivity</b> and <b>Rollback now</b> (both through the confirm modal with a prefilled reason). The bar counts down locally from the agent's <code>remaining_ms</code> and snaps to each re-send every 5 s; screen readers hear it every 15 s and every second of the last 10. If the hub goes quiet the bar says the agent rolls the change back on its own. The outcome is then stated in plain words, and the audit drawer shows <code>ROLLED_BACK</code> with the resolution.</li>
+  <li><b>Effective Exposure</b>: one row per listening port, with one of six classes (Internet, Docker bypasses firewall, Private network, Tailnet only, Firewall blocked, Localhost only), the reason, an "uncertain" marker when the firewall has rules Crabeye cannot read, the deciding rule ids (click to highlight the rule), a PID link to Processes or a container link to Docker Stacks, and class filters. Docker Stacks marks the same ports "bypasses UFW".</li>
+</ul>
+<p>Design decisions: <a href="../../agent-context/decisions/2026-12-25-phase3-security-helper.md">Phase 3 ADR</a> (sudo helper, typed JSON, lockout guard in three places, the agent-side timer). Plan and edge-case matrix: <a href="../../agent-context/plans/2026-12-25-phase3-implementation-plan.md">Phase 3 plan</a> (rows E77 to E81 and the UI halves of E10, E23, E27, E61 are the UI's).</p>
+
+<h2>3. Technical</h2>
+<pre>browser UI ── Subscribe {node, topic: Security} ──▶ hub ── SetStream ──▶ agent
+           ◀── SecuritySnapshot (on subscribe, every 10 s, after actions)
+           ◀── FirewallPending {remaining_ms, timeout_ms}   to every UI socket: apply, every 5 s, reconnect
+           ◀── FirewallResolved {outcome}                   closes the countdown
+           ── POST /api/nodes/{id}/actions {request, reason} (35 s client timeout for firewall)
+              FirewallChange → 202 + pending row; Confirm/Rollback → 200 + final row
+agent ── sudo -n crabeye-sec-helper (typed JSON) ──▶ fail2ban-client · ufw · nft · sshd -T
+      timer lives here: no confirm in time, or the hub is lost → restore the snapshot</pre>
+<div class="scroll"><table>
+  <tr><th>Area</th><th>Code</th></tr>
+  <tr><td>Security tab shell, banners, chips</td><td><code>apps/ui/src/components/SecurityTab.tsx</code></td></tr>
+  <tr><td>Fail2ban jails, bans, Ban form, whitelist</td><td><code>apps/ui/src/components/Fail2banCard.tsx</code></td></tr>
+  <tr><td>Firewall rules, add/delete, default policy</td><td><code>apps/ui/src/components/FirewallCard.tsx</code></td></tr>
+  <tr><td>Effective Exposure table and filters</td><td><code>apps/ui/src/components/ExposureCard.tsx</code></td></tr>
+  <tr><td>Countdown bar, fleet chip, resolution banner</td><td><code>apps/ui/src/components/FirewallCountdown.tsx</code>, <code>lib/useNow.ts</code></td></tr>
+  <tr><td>Confirm targets for every security action</td><td><code>apps/ui/src/components/securityTargets.ts</code>, <code>ActionConfirmModal.tsx</code></td></tr>
+  <tr><td>Resolution and pending reports (modal, audit drawer)</td><td><code>apps/ui/src/components/FirewallReport.tsx</code></td></tr>
+  <tr><td>Client-side mirrors of the proto validators and guards</td><td><code>apps/ui/src/lib/security.ts</code></td></tr>
+  <tr><td>Pending changes per node, 202 handling, audit reconciliation</td><td><code>apps/ui/src/App.tsx</code></td></tr>
+  <tr><td>Firewall request timeout (35 s)</td><td><code>apps/ui/src/api/client.ts</code></td></tr>
+</table></div>
+<p>The browser mirrors the guards so a refusal is explained before submit; the hub, the agent and the helper still decide. Clocks are never compared: the UI keeps <code>remaining_ms</code> and the local time the frame arrived.</p>
+<pre>{"kind":"FirewallChange","change":{"op":"AddRule","rule":{"action":"allow","proto":"tcp","port":{"start":8443,"end":8443},"source":null,"interface":null}}}
+→ 202 {"status":"pending","report":{"kind":"FirewallPending","change_id":"…","timeout_ms":10000,"remaining_ms":9990,…}}
+{"kind":"ConfirmFirewallChange","change_id":"…"}          // change_id = the apply row's audit id
+{"type":"FirewallResolved","data":{"node_id":"…","resolution":{"outcome":"rolled_back_timeout",…}}}</pre>
+
+<h2>4. Tests</h2>
+<pre>$ cargo check --workspace &amp;&amp; cargo clippy --workspace --all-targets -- -D warnings   # 0 warnings
+$ cargo test --workspace                                   # 482 passed, 0 failed
+$ cd apps/ui &amp;&amp; pnpm exec tsc --noEmit &amp;&amp; pnpm test &amp;&amp; pnpm build
+ Test Files  19 passed | 1 skipped (20)
+      Tests  253 passed | 1 skipped (254)
+$ CRABEYE_DEMO_BIND=127.0.0.1:7676 ./scripts/demo.sh --check              # ==&gt; All checks passed (19)
+$ CRABEYE_DEMO_BIND=127.0.0.1:7676 ./scripts/demo.sh --showcase --check   # ==&gt; All checks passed (54)</pre>
+<div class="scroll"><table>
+  <tr><th>Test file</th><th>Covers</th></tr>
+  <tr><td><code>apps/ui/src/lib/security.test.ts</code></td><td>IP/CIDR parsing and canonical forms, host-bits hint (E10), protected ranges, whitelist guards, SSH/lo/tailscale0/protected-source refusals, delete and default-policy guards, countdown math, outcome wording, six classes</td></tr>
+  <tr><td><code>components/SecurityTab.test.tsx</code></td><td>Topic while mounted, no-firewall and helper banners (E77), jails, TTL countdown, permanent (E23), protected banned address (E27), Ban and whitelist forms, rules with markers and Delete reasons, add-rule refusal (E79), exposure badges, uncertain, deep-links, filters (E80)</td></tr>
+  <tr><td><code>components/FirewallCountdown.test.tsx</code></td><td>Drain from <code>remaining_ms</code> scaled by <code>timeout_ms</code>, snapping to re-sends, late subscriber (E61), live-region cadence, zero, hub silence, fleet chip, resolution banner (E78)</td></tr>
+  <tr><td><code>src/App.countdown.test.tsx</code>, <code>App.phase3.test.tsx</code></td><td>Bar on every tab, chip on other nodes, Confirm/Rollback requests, resolution closes it, 202 closes the modal and focuses Confirm, a missed resolution reconciled from the audit log, the tab's topic and deep-links</td></tr>
+  <tr><td><code>components/AuditLogDrawer.test.tsx</code>, <code>ActionConfirmModal.test.tsx</code></td><td><code>ROLLED_BACK</code> with the resolution text and the pending report (E81); security targets, rollback warning, prefilled reason</td></tr>
+  <tr><td><code>components/DockerTab.test.tsx</code>, <code>api/client.test.ts</code></td><td>"bypasses UFW" port badge (E80); 35 s firewall timeout, 202 row returned</td></tr>
+</table></div>
+
+<h2>5. Staging evidence</h2>
+<p class="muted">Live headless Chromium (puppeteer-core with <code>@sparticuz/chromium</code>) against <code>demo.sh --showcase</code>, node <code>vps-showcase</code>, at 1500x950, 1280x800 and 390x844. No console errors.</p>
+<table>
+  <tr><th>Check</th><th>Expected</th><th>Observed</th></tr>
+  <tr><td>Security state</td><td>Helper, Fail2ban, firewall Available; Docker bypass warning</td><td>Three green chips; the warning listed; no "no firewall" alarm (UFW active)</td></tr>
+  <tr><td>Fail2ban (E23, E27)</td><td>3 jails, ban times and TTLs, permanent recidive ban</td><td>sshd, nginx-http-auth, recidive; TTLs counting down; <code>PERMANENT</code> on 198.51.100.66</td></tr>
+  <tr><td>Protected ban</td><td>The hub's Tailscale address refused before submit</td><td>"Refused: protected address: 100.85.184.35 is Tailscale"; Ban disabled</td></tr>
+  <tr><td>Host bits (E10)</td><td>Hint with a fix</td><td>"did you mean 10.1.2.0/24?" with a Use button</td></tr>
+  <tr><td>Whitelist the tailnet</td><td>One click, normal modal, succeeds</td><td>SUCCEEDED "whitelisted 100.64.0.0/10 for all jails"</td></tr>
+  <tr><td>SSH deny (E79)</td><td>Refused before submit</td><td>"Refused: would deny SSH (port 22/tcp)"; Add rule disabled; foreign/protected Deletes disabled</td></tr>
+  <tr><td>Confirm (E78)</td><td>202, bar on every tab, Confirm keeps it</td><td>Bar from 0:10 on Security and Docker Stacks; confirm SUCCEEDED; change row SUCCEEDED; "Confirmed: the change stays."</td></tr>
+  <tr><td>Auto-rollback</td><td>No confirm → ROLLED_BACK after 10 s</td><td>"Rolled back: no confirmation arrived in time"; audit ROLLED_BACK with <code>rolled_back_timeout</code></td></tr>
+  <tr><td>Rollback now (phone)</td><td>Restored on request</td><td>"Rolled back on request"; rollback row SUCCEEDED, change row ROLLED_BACK</td></tr>
+  <tr><td>Hub hangs while pending</td><td>Bar says the agent rolls back on its own</td><td>Hub process stopped (SIGSTOP): "Hub not responding" note, buttons held; the agent's timer rolled the change back; the resolution arrived when the hub resumed</td></tr>
+  <tr><td>Exposure (E80)</td><td>Six classes, Docker bypass explained</td><td>blog-web-1 and uptime-kuma DOCKER_BYPASSES_UFW (uncertain: one raw rule); 9187 FIREWALL_BLOCKED by ufw:1; the same ports flagged on Docker Stacks</td></tr>
+  <tr><td>Layout</td><td>No page overflow, no clipped controls, 44 px targets on phones</td><td>Page width equals the viewport at all three sizes; no visible control below 44 px on the phone</td></tr>
+</table>
+
+<h3>Security tab</h3>
+<figure><img src="img/01-security.webp" alt="Security tab of vps-showcase with Fail2ban and Firewall cards"><figcaption>State chips, the Docker bypass warning, Fail2ban jails with their bans, and the UFW rules with owner and protected markers.</figcaption></figure>
+<div class="pair">
+  <figure><img src="img/02-fail2ban.webp" alt="Fail2ban card with jails, bans, the Ban form and the whitelist"><figcaption>Fail2ban: counts and settings per jail, bans with banned-at, time left, overdue and PERMANENT, Unban on each.</figcaption></figure>
+  <figure><img src="img/07-firewall-ssh-deny-refused.webp" alt="Firewall card refusing a deny rule on port 22"><figcaption>Firewall: "deny 22/tcp" is refused before submit. Only the CRABEYE rule can be deleted; foreign, protected and raw rules say why not.</figcaption></figure>
+</div>
+<div class="pair">
+  <figure><img src="img/03-ban-refused.webp" alt="Ban form refusing the hub's Tailscale address"><figcaption>The hub's Tailscale address cannot be banned.</figcaption></figure>
+  <figure><img src="img/04-whitelist-hostbits.webp" alt="Whitelist form with the host-bits hint"><figcaption>Host bits set: the canonical block is offered.</figcaption></figure>
+</div>
+<div class="pair">
+  <figure><img src="img/05-whitelist-tailnet-modal.webp" alt="Confirm Whitelist the Tailnet modal"><figcaption>"Whitelist the tailnet" goes through the normal modal with a typed reason.</figcaption></figure>
+  <figure><img src="img/06-whitelist-tailnet-outcome.webp" alt="Whitelist the tailnet succeeded"><figcaption>The verdict: managed file written, live addignoreip.</figcaption></figure>
+</div>
+
+<h3>Dead-man's switch</h3>
+<div class="pair">
+  <figure><img src="img/10-apply-modal.webp" alt="Confirm Firewall Rule modal with the rollback warning"><figcaption>Every firewall change says it rolls back unless confirmed.</figcaption></figure>
+  <figure><img src="img/11-countdown-security.webp" alt="Countdown bar above the Security tab"><figcaption>Applied: the countdown bar, the fleet chip, and new changes held on the Firewall card.</figcaption></figure>
+</div>
+<figure><img src="img/12-countdown-docker-tab.webp" alt="Countdown bar above the Docker Stacks tab"><figcaption>The bar follows you to every tab. Docker Stacks also marks the published 8080 ports "bypasses UFW".</figcaption></figure>
+<div class="pair">
+  <figure><img src="img/13-confirm-connectivity-modal.webp" alt="Confirm Connectivity modal with a prefilled reason and the time left"><figcaption>Confirm connectivity: reason prefilled (still editable), the time left live.</figcaption></figure>
+  <figure><img src="img/14-confirmed-outcome.webp" alt="Confirm succeeded with the resolution"><figcaption>The confirm verdict and the change's resolution.</figcaption></figure>
+</div>
+<figure><img src="img/15-confirmed-banner.webp" alt="Confirmed banner"><figcaption>After it is confirmed.</figcaption></figure>
+<figure><img src="img/16-countdown-last-seconds.webp" alt="Countdown bar in its last seconds"><figcaption>Left alone: the last seconds, in red.</figcaption></figure>
+<figure><img src="img/17-auto-rolled-back-banner.webp" alt="Rolled back banner after the timeout"><figcaption>No confirmation arrived in time: the agent restored the previous rules.</figcaption></figure>
+<figure><img src="img/18-countdown-hub-silent.webp" alt="Countdown bar while the hub is not responding"><figcaption>The hub hangs while a change is pending: the bar says the agent rolls it back on its own, and the buttons wait for the hub.</figcaption></figure>
+<figure><img src="img/19-rolled-back-after-silence.webp" alt="Rolled back banner after the hub resumed"><figcaption>The agent's timer did it; the hub learned the outcome when it resumed.</figcaption></figure>
+<div class="pair">
+  <figure><img src="img/20-audit-drawer.webp" alt="Audit drawer with ROLLED_BACK and SUCCEEDED firewall rows"><figcaption>Audit: ROLLED_BACK rows carry the resolution in plain words and its outcome code.</figcaption></figure>
+  <div>
+    <h3>Effective Exposure</h3>
+    <figure><img src="img/08-exposure-docker-bypass.webp" alt="Exposure filtered to Docker bypasses firewall"><figcaption>Filtered to Docker bypasses: why, how to fix it, the deciding rule id.</figcaption></figure>
+    <figure><img src="img/09-exposure-firewall-blocked.webp" alt="Exposure filtered to Firewall blocked"><figcaption>9187 is blocked by the foreign rule ufw:1.</figcaption></figure>
+  </div>
+</div>
+
+<h3>Phone (390x844)</h3>
+<div class="pair phone">
+  <figure><img src="img/21-phone-security.webp" alt="Security tab on a phone"><figcaption>Cards and full-width forms.</figcaption></figure>
+  <figure><img src="img/23-phone-countdown.webp" alt="Countdown bar on a phone"><figcaption>The countdown stays at the top while you scroll; buttons are full width.</figcaption></figure>
+  <figure><img src="img/22-phone-exposure.webp" alt="Exposure rows on a phone"><figcaption>Exposure rows as cards.</figcaption></figure>
+  <figure><img src="img/24-phone-rolled-back-by-operator.webp" alt="Rolled back on request banner on a phone"><figcaption>Rollback now, on a phone.</figcaption></figure>
+</div>
+
+<h2>6. Findings and gaps</h2>
+<ul>
+  <li>The browser's guards mirror the proto ones but cannot know the hub's address or your own; those refusals come back from the hub as <code>DENIED</code> in the modal.</li>
+  <li>The hub's silence watchdog needs 8 s, so with the showcase's 10 s window the "Hub not responding" note shows only near the end; with the default 60 s it shows well before.</li>
+  <li>The dead-man's switch only resolves a change the agent applied; the UI counts down from the last frame it got. After a long disconnect, a finished change row in the audit log closes the bar.</li>
+  <li>The simulated UFW accepts a duplicate "allow" rule (real UFW skips it), so repeating a confirmed add shows two identical CRABEYE rules in the showcase.</li>
+  <li>Fail2ban, UFW, nft and sshd are verified only against simulator stand-ins and fakes, not a real host. See <a href="../../agent-context/KNOWN-GAPS.md">KNOWN-GAPS</a>.</li>
+</ul>
+</main>
+</body>
+</html>

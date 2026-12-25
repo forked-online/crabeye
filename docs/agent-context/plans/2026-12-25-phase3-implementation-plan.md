@@ -12,7 +12,8 @@ Status: **P3-M1 contract locked**; **P3-M2 helper green** (`crates/crabeye-sec-h
 `deploy/sudoers/`, sweeper units); **P3-M3 agent + hub green** (25 tests incl. a full-stack hub +
 agent + helper test); **P3-M5 showcase + docs green** (`crabeye-sim` security pillar, `demo.sh
 --showcase --check` 17 security checks, ADR `decisions/2026-12-25-phase3-security-helper.md`).
-M4 (UI, incl. the Phase 3 human tour) is open; the matrix in section 13 says who owns what.
+**P3-M4 UI green** (Security tab, dead-man's switch countdown, Effective Exposure, human tour
+`docs/human/Phase3-Security/tour.html`); the matrix in section 13 says who owns what.
 
 ---
 
@@ -696,7 +697,7 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E7 | ban with `ip` = `203.0.113.7/32`, `evil.example`, `fe80::1%eth0`, `1.2.3.4; id` | P,H | does not decode → 422, no audit row | M1/M3 | P done `phase3_wire::hostile_security_requests_do_not_decode`, `sec_helper::decode_refuses_bad_requests`; H done (typed body, unchanged Phase 2 422 path) |
 | E8 | jail `sshd;id`, `-c`, `--all`, `.`, `..`, `[DEFAULT`, `jäil`, 65 chars | P | `ValueError` | M1 | done `fail2ban::jail_names_follow_the_spec_regex` |
 | E9 | jail valid but not in `fail2ban-client status` | S | failed "unknown jail", no `set` call | M2 | S done `fail2ban::ban_and_unban_use_canonical_addresses_and_known_jails`, `whitelist::broad_or_protecting_entries_are_refused_without_calls` |
-| E10 | CIDR with host bits (`10.1.2.3/24`) | P,U | `HostBitsSet` with canonical hint; UI shows the hint | M1/M4 | P done |
+| E10 | CIDR with host bits (`10.1.2.3/24`) | P,U | `HostBitsSet` with canonical hint; UI shows the hint | M1/M4 | P done; U done `lib/security.test.ts` (validateCidr), `SecurityTab.test.tsx` (whitelist hint + "Use 10.1.2.0/24", add-rule source) |
 | E11 | CIDR `::ffff:10.0.0.0/104` → `10.0.0.0/8`; mapped host → v4 | P | folded | M1 | done |
 | E12 | CIDR zone id, whitespace, `,`, `-`, `$(`, > 64 chars, `/33`, `/129` | P | rejected | M1 | done |
 | E13 | whitelist `0.0.0.0/0`, `::/0`, `10.0.0.0/7`, `2001:db8::/31` | P,S,H | denied "too broad" | M1/M2/M3 | P done; S done `whitelist::broad_or_protecting_entries_are_refused_without_calls`; H done `phase3::the_hub_refuses_...` |
@@ -709,11 +710,11 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E20 | db schema 0.9 / 0.10 / 0.11+ (fixtures) | S | times from bans / bans+bantime / bips; source reported | M2 | S done `fail2ban::bips_schema_gives_times_ttl_permanent_and_overdue`, `fail2ban::bans_schemas_of_older_fail2ban` |
 | E21 | db missing, unreadable (EACCES), WAL without `-shm`, unknown schema | S | jails listed, `ban_times: Unavailable` | M2 | S done `fail2ban::unreadable_or_unknown_databases_still_list_jails` (WAL without `-shm`: SQLite may still read it through the `-wal`; either way the jails list) |
 | E22 | db opened `mode=ro` + `query_only`: any write attempt fails; never `immutable` | S | pinned by test (attempted INSERT errors) | M2 | S done `units::the_fail2ban_database_is_opened_read_only` (`SQLITE_OPEN_READ_ONLY` = `mode=ro`, `query_only`) |
-| E23 | `bantime = -1` | S,U | permanent, no TTL; UI badge | M2/M4 | S done `fail2ban::bips_schema_gives_times_ttl_permanent_and_overdue`; U open (M4) |
+| E23 | `bantime = -1` | S,U | permanent, no TTL; UI badge | M2/M4 | S done `fail2ban::bips_schema_gives_times_ttl_permanent_and_overdue`; U done `SecurityTab.test.tsx` (PERMANENT badge, TTL counting down, overdue) |
 | E24 | ban expired in db but still in status (overdue) | S | remaining 0 | M2 | S done (same test) |
 | E25 | > 1000 bans in a jail; > 64 jails | S | truncated counts | M2 | S done `fail2ban::bans_are_capped_and_non_ip_tokens_skipped` |
 | E26 | banned list holds a non-IP token | S | skipped, counted in detail | M2 | S done (same test) |
-| E27 | protected address currently banned | S,U | `protected_reason` set, Unban allowed, UI warning | M2/M4 | S done `fail2ban::a_banned_protected_address_is_flagged`; U open (M4) |
+| E27 | protected address currently banned | S,U | `protected_reason` set, Unban allowed, UI warning | M2/M4 | S done `fail2ban::a_banned_protected_address_is_flagged`; U done `SecurityTab.test.tsx` (warning, Unban enabled and sent) |
 | E28 | `fail2ban-client` missing / server down / socket EACCES | S,A | Unavailable / Unavailable / Restricted | M2/M3 | S done `fail2ban::missing_down_and_forbidden_fail2ban_degrade`; A done `security::without_a_helper_the_snapshot_says_unavailable_and_nothing_is_spawned` |
 | E29 | deny rule on any SSH port (detected 22 and 2222), port range covering 22, every port, proto any | P,S,H,D | denied "would deny SSH" | M1/M2/M3/M5 | P done `firewall::deny_rules_never_touch_ssh_tailnet_or_loopback`; S done `firewall::lockout_changes_are_refused_before_any_change`; A done `agent_runner::the_agents_timer_rolls_a_real_helper_change_back`, `security::agent_guards_refuse_before_the_helper_is_asked`; H done `phase3::the_hub_refuses_...`, `the_security_topic_is_routed_cached_and_used_by_the_hub_guard` (cached SSH port 2222); D done `demo.sh --showcase --check` (deny 22/tcp, nothing reaches the simulated ufw) |
 | E30 | deny `udp 22` | P | allowed (SSH is TCP) | M1 | done `ordinary_rules_are_allowed` |
@@ -747,7 +748,7 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E58 | confirm and timer fire together | A | exactly one transition; one resolution | M3 | A done `security::confirm_and_deadline_racing_resolve_exactly_once` |
 | E59 | resolution re-sent until `FirewallResolvedAck`; duplicate resolution after final row | A,H | finalized once; ack sent both times | M3 | A done `security::losing_the_hub_rolls_back_at_once_and_the_resolution_waits_for_an_ack`; H done `phase3::a_firewall_change_is_202_pending_until_its_resolution_and_acked` |
 | E60 | agent disconnects while a change is pending | H | change row stays pending (not failed "agent disconnected") | M3 | H done `phase3::a_firewall_change_is_202_pending_until_its_resolution_and_acked` |
-| E61 | late UI subscriber gets the countdown with rewritten `remaining_ms` | H,U | bar shows the right remaining time | M3/M4 | H done (same test, rewritten `remaining_ms`); U open (M4) |
+| E61 | late UI subscriber gets the countdown with rewritten `remaining_ms` | H,U | bar shows the right remaining time | M3/M4 | H done (same test, rewritten `remaining_ms`); U done `FirewallCountdown.test.tsx` (late subscriber, snapping to re-sends), `App.countdown.test.tsx` |
 | E62 | `pending` verdict without `FirewallPending` report | H | failed "invalid pending verdict" (unchanged) | M3 | H done `phase3::a_pending_verdict_without_the_countdown_report_is_invalid` |
 | E63 | security action to a protocol-2 agent | H | failed "agent too old", nothing dispatched | M1 | done in hub gating (`request.min_protocol()`); H done `phase3::an_old_agent_gets_no_security_actions_and_no_security_topic` |
 | E64 | `SetStream Security` to a protocol-2 agent (also on reconnect) | H | never sent | M1 | wired (`topic.min_protocol()`); H done (same test) |
@@ -763,11 +764,11 @@ needs M2's binary; M4 needs the hub frames; M5 needs all.
 | E74 | > 2000 listeners | P | capped, count reported | M1 | done `effective_exposure_sorts_and_caps` |
 | E75 | capabilities without `sec_helper` (Phase 1/2 JSON) | P | decodes, reads Unavailable, re-encodes identically | M1 | done `missing_sec_helper_reads_unavailable`, `phase2_agents_frames_still_decode` |
 | E76 | `ExecuteAction` wire shape unchanged; `ExecuteSecurityAction` requires `protected_ips` | P | pinned | M1 | done `security_actions_travel_with_protected_ips`, existing `wire_shape_is_stable` |
-| E77 | UI: no-firewall banner; unknown-firewall banner with sudoers hint | U | shown | M4 | open |
-| E78 | UI: countdown drains from `remaining_ms` with fake timers, re-sync snaps, closes on resolution, visible on every tab, phone layout | U | as stated | M4 | open |
-| E79 | UI: Delete disabled on foreign/protected rules with the reason; Add form explains a refusal before submit | U | as stated | M4 | open |
-| E80 | UI: exposure badges per class, uncertain marker, PID deep-link, Docker tab bypass badge | U | as stated | M4 | open |
-| E81 | UI: audit drawer `rolled_back` badge and firewall resolution text | U | as stated | M4 | `rolled_back` badge done in Phase 2; text open |
+| E77 | UI: no-firewall banner; unknown-firewall banner with sudoers hint | U | shown | M4 | done `SecurityTab.test.tsx` (red alarm role=alert only when the firewall was read; helper banner with the sudoers hint; Docker bypass warning); live: showcase |
+| E78 | UI: countdown drains from `remaining_ms` with fake timers, re-sync snaps, closes on resolution, visible on every tab, phone layout | U | as stated | M4 | done `FirewallCountdown.test.tsx`, `App.countdown.test.tsx` (every tab, fleet chip, Confirm/Rollback, 202, resolution, hub silence, audit reconciliation); live: confirm, auto-rollback, Rollback now, hub SIGSTOP at 1500x950 and 390x844 |
+| E79 | UI: Delete disabled on foreign/protected rules with the reason; Add form explains a refusal before submit | U | as stated | M4 | done `SecurityTab.test.tsx`, `lib/security.test.ts` (guards); live: deny 22/tcp refused before submit |
+| E80 | UI: exposure badges per class, uncertain marker, PID deep-link, Docker tab bypass badge | U | as stated | M4 | done `SecurityTab.test.tsx`, `App.phase3.test.tsx` (PID and container deep-links), `DockerTab.test.tsx` (bypasses UFW badge) |
+| E81 | UI: audit drawer `rolled_back` badge and firewall resolution text | U | as stated | M4 | done `AuditLogDrawer.test.tsx` (ROLLED_BACK + resolution in plain words + pending report), `ActionConfirmModal.test.tsx` (outcome report) |
 | E82 | showcase: every pillar (section 10) | D | all checks pass | M5 | D done `demo.sh --showcase --check` (17 security checks) + `crabeye-sim` `tests/security.rs` (4); plain `--check` adds the local Security check |
 | E83 | `describeTarget` for every Phase 3 kind | U | wording pinned | M1 | done `format.test.ts` |
 

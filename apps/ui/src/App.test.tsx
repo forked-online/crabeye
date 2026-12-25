@@ -9,7 +9,7 @@ import type { UiServerMessage } from "./types/generated/UiServerMessage";
 function fakeApi() {
   let handlers: LiveHandlers | null = null;
   const log: AuditEntry[] = [audit({ id: "seed", created_at_ms: 1 })];
-  const api: HubApi & { push(m: UiServerMessage): void; drop(): void; subscribed: string[] } = {
+  const api: HubApi & { push(m: UiServerMessage): void; drop(): void; reopen(): void; subscribed: string[] } = {
     subscribed: [],
     listNodes: vi.fn(async () => NODES),
     listAudit: vi.fn(async () => [...log].sort((a, b) => b.created_at_ms - a.created_at_ms)),
@@ -39,6 +39,7 @@ function fakeApi() {
     }),
     push: (m) => act(() => handlers?.onMessage(m)),
     drop: () => act(() => handlers?.onClose?.()),
+    reopen: () => act(() => handlers?.onOpen?.()),
   };
   return api;
 }
@@ -121,6 +122,49 @@ describe("App", () => {
     render(<App api={api} />);
     await screen.findByTestId("node-card-n-1");
     expect(screen.getByTestId("hub-conn")).toHaveTextContent("Connecting to hub…");
+  });
+
+  it("reloads the audit log and clears the stale state when the hub socket comes back", async () => {
+    const api = fakeApi();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    const calls = (api.listAudit as ReturnType<typeof vi.fn>).mock.calls.length;
+    api.drop();
+    expect(screen.getByTestId("hub-conn")).toHaveTextContent("Hub Reconnecting…");
+    api.reopen();
+    expect(screen.getByTestId("hub-conn")).toHaveTextContent("Hub Connected");
+    expect(screen.queryByText(/last known/)).toBeNull();
+    await waitFor(() => expect((api.listAudit as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(calls));
+  });
+
+  it("does not claim a live stream before the hub socket has ever opened", async () => {
+    const api = fakeApi();
+    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, close: () => {} }));
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    expect(screen.queryByText(/On-demand stream active/)).toBeNull();
+    expect(screen.getByText(/Waiting for the live hub connection/)).toBeInTheDocument();
+  });
+
+  it("keeps a failed dispatch inside the modal and clears the page error once the hub answers again", async () => {
+    const api = fakeApi();
+    const ok = api.submitAction;
+    api.submitAction = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-1");
+    api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
+    fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop the demo target" } });
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+    expect(await within(screen.getByRole("dialog")).findByRole("alert")).toHaveTextContent("Could not reach the hub: Failed to fetch");
+    // Retry once the hub is back: the dialog error and any page banner go away.
+    api.submitAction = ok;
+    fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
+    await screen.findByTestId("modal-outcome");
+    expect(within(screen.getByRole("dialog")).queryByRole("alert")).toBeNull();
+    expect(screen.queryByText("Failed to fetch")).toBeNull();
   });
 
   it("re-subscribes when another node is selected", async () => {

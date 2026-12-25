@@ -51,4 +51,22 @@ describe("AuditLogDrawer", () => {
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("moves focus to Close on open, ignores an Escape another overlay handled, and restores focus on close", () => {
+    const opener = document.createElement("button");
+    document.body.appendChild(opener);
+    opener.focus();
+    const onClose = vi.fn();
+    const { rerender } = render(<AuditLogDrawer open={false} entries={ENTRIES} nodeNames={{}} onClose={onClose} />);
+    rerender(<AuditLogDrawer open entries={ENTRIES} nodeNames={{}} onClose={onClose} />);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByTestId("audit-drawer")).toHaveAttribute("role", "dialog");
+    const handled = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    handled.preventDefault();
+    document.dispatchEvent(handled);
+    expect(onClose).not.toHaveBeenCalled();
+    rerender(<AuditLogDrawer open={false} entries={ENTRIES} nodeNames={{}} onClose={onClose} />);
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
 });

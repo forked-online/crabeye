@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { audit, PROCESSES } from "../test/fixtures";
 import { ActionConfirmModal } from "./ActionConfirmModal";
@@ -84,5 +84,60 @@ describe("ActionConfirmModal", () => {
   it("moves focus into the dialog when it opens", () => {
     render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
     expect(screen.getByRole("dialog")).toContainElement(document.activeElement as HTMLElement);
+  });
+
+  it("swallows Escape so an open drawer underneath stays open, even while dispatching", () => {
+    const drawerEsc = vi.fn();
+    const onDocKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented) drawerEsc();
+    };
+    document.addEventListener("keydown", onDocKey);
+    const onClose = vi.fn();
+    const { rerender } = render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={onClose} />);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    rerender(<ActionConfirmModal nodeName="n" process={sleep} busy outcome={null} onConfirm={() => {}} onClose={onClose} />);
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(drawerEsc).not.toHaveBeenCalled();
+    document.removeEventListener("keydown", onDocKey);
+  });
+
+  it("does not close when a text selection drag ends on the backdrop", () => {
+    const onClose = vi.fn();
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={onClose} />);
+    const backdrop = screen.getByTestId("modal-backdrop");
+    fireEvent.mouseDown(screen.getByLabelText(/Audit reason/));
+    fireEvent.mouseUp(backdrop);
+    fireEvent.click(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.mouseDown(backdrop);
+    fireEvent.click(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("traps Tab inside the dialog and returns focus to the opener on close", () => {
+    const opener = document.createElement("button");
+    opener.textContent = "Stop";
+    document.body.appendChild(opener);
+    opener.focus();
+    const { unmount } = render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} onConfirm={() => {}} onClose={() => {}} />);
+    const dialog = screen.getByRole("dialog");
+    const confirm = screen.getByRole("button", { name: "Confirm & Dispatch" });
+    confirm.focus();
+    fireEvent.keyDown(document, { key: "Tab" });
+    expect(dialog).toContainElement(document.activeElement as HTMLElement);
+    expect(document.activeElement).toBe(screen.getByLabelText("Signal"));
+    fireEvent.keyDown(document, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(confirm);
+    unmount();
+    expect(document.activeElement).toBe(opener);
+    opener.remove();
+  });
+
+  it("shows a dispatch error inside the dialog and lets the operator retry", () => {
+    render(<ActionConfirmModal nodeName="n" process={sleep} busy={false} outcome={null} error="Failed to fetch" onConfirm={() => {}} onClose={() => {}} />);
+    expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Could not reach the hub: Failed to fetch. Nothing was sent; you can retry.");
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeEnabled();
   });
 });

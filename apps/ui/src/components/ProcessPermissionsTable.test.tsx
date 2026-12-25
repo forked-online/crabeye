@@ -167,6 +167,13 @@ describe("ProcessPermissionsTable", () => {
     expect(within(row).getByRole("button", { name: "+2 more capabilities" })).toBeInTheDocument();
   });
 
+  it("matches multi-word searches in the order the chips are shown (high-privilege first)", () => {
+    const p = proc({ pid: 85, cap_eff: ["CAP_CHOWN", "CAP_NET_ADMIN", "CAP_NET_RAW", "CAP_SYS_ADMIN"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_sys_admin cap_net_admin" } });
+    expect(rows()).toEqual(["proc-row-85"]);
+  });
+
   it("does not hide a single chip behind +1 more", () => {
     const p = proc({ pid: 89, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_CHOWN"] });
     render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);

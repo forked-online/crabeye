@@ -55,7 +55,9 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
       const first = items[0]!;
       const last = items[items.length - 1]!;
       const active = document.activeElement;
-      const inside = active instanceof HTMLElement && dialogRef.current.contains(active);
+      // The dialog element itself (focus parked while dispatching) counts as outside,
+      // so Tab and Shift+Tab always wrap to a control instead of leaving the modal.
+      const inside = active instanceof HTMLElement && active !== dialogRef.current && dialogRef.current.contains(active);
       if (e.shiftKey && (active === first || !inside)) {
         e.preventDefault();
         last.focus();
@@ -78,21 +80,26 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
     };
   }, []);
   // Keep focus on a live control as the dialog changes: Close once there is a
-  // verdict, Confirm again after a dispatch that came back without one.
+  // verdict; the dialog itself while every control is locked for a dispatch;
+  // Confirm after a dispatch that came back without one; Cancel when Confirm is
+  // unavailable because the node or hub went away.
   useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
     if (outcome) {
       closeBtnRef.current?.focus();
       return;
     }
+    const active = document.activeElement;
+    const onControl = active instanceof HTMLElement && active !== dialog && dialog.contains(active) && !active.hasAttribute("disabled");
     if (busy) {
-      // Both buttons are disabled while dispatching: park focus on the dialog itself.
-      const active = document.activeElement;
-      if (!(active instanceof HTMLElement) || !dialogRef.current?.contains(active) || active.hasAttribute("disabled")) dialogRef.current?.focus();
+      if (!onControl) dialog.focus();
       return;
     }
-    const active = document.activeElement;
-    if (!(active instanceof HTMLElement) || !dialogRef.current?.contains(active)) confirmRef.current?.focus();
-  }, [busy, outcome]);
+    if (onControl) return;
+    if (confirmRef.current && !confirmRef.current.disabled) confirmRef.current.focus();
+    else closeBtnRef.current?.focus();
+  }, [busy, outcome, unavailableReason]);
 
   return (
     <div
@@ -113,7 +120,7 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
         if (onBackdrop && !busy) onClose();
       }}
     >
-      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" ref={dialogRef} tabIndex={-1}>
+      <div className="modal" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-busy={busy} ref={dialogRef} tabIndex={-1}>
         <h3 id="confirm-title">Confirm Process Signal</h3>
         <div className="modal-note">
           Agent enforces <code>(pid, start_time_ticks)</code> verification and protected-daemon guardrails before signaling. Hub records{" "}
@@ -131,14 +138,14 @@ export function ActionConfirmModal({ nodeName, process, busy, outcome, error = n
         {blocked && <div className="prot-note">This process is protected on the agent (remote-access, init, kernel or Crabeye itself) and cannot be signaled.</div>}
         <div className="field">
           <label htmlFor="sigSelect">Signal</label>
-          <select id="sigSelect" value={signal} onChange={(e) => setSignal(e.target.value as Signal)} disabled={!!outcome}>
+          <select id="sigSelect" value={signal} onChange={(e) => setSignal(e.target.value as Signal)} disabled={!!outcome || busy}>
             <option value="SIGTERM">SIGTERM (graceful stop)</option>
             <option value="SIGKILL">SIGKILL (immediate terminate)</option>
           </select>
         </div>
         <div className="field">
           <label htmlFor="reasonInput">Audit reason (persisted to SQLite)</label>
-          <input id="reasonInput" value={reason} maxLength={500} onChange={(e) => setReason(e.target.value)} disabled={!!outcome} />
+          <input id="reasonInput" value={reason} maxLength={500} onChange={(e) => setReason(e.target.value)} disabled={!!outcome || busy} />
         </div>
         {unavailableReason && !outcome && (
           <div className="prot-note" role="status">

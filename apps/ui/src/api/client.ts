@@ -38,6 +38,20 @@ export class HubError extends Error {
   }
 }
 
+/** A short, plain message for a failed response: never a whole HTML error page. */
+async function errorText(res: Response): Promise<string> {
+  if (res.status === 401) return "The Hub rejected this UI token (401).";
+  const label = `${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+  if ((res.headers.get("content-type") ?? "").includes("html")) return label === String(res.status) ? `${res.status} ${defaultStatusText(res.status)}` : label;
+  const body = (await res.text()).trim().replace(/\s+/g, " ");
+  if (!body) return label;
+  return `${res.status} ${body.length > 160 ? `${body.slice(0, 160)}…` : body}`;
+}
+
+function defaultStatusText(status: number): string {
+  return ({ 500: "Internal Server Error", 502: "Bad Gateway", 503: "Service Unavailable", 504: "Gateway Timeout" } as Record<number, string>)[status] ?? "error";
+}
+
 /** REST + reconnecting WebSocket client for one Hub. */
 export function createHubApi(baseUrl: string, token: string): HubApi {
   const base = baseUrl.replace(/\/+$/, "");
@@ -46,20 +60,19 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
   async function json<T>(path: string, init?: RequestInit): Promise<T> {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
-    let res: Response;
+    // The timer covers the whole exchange, body included: a stream that stalls
+    // after the headers is aborted too (the signal also cancels the body).
     try {
-      res = await fetch(`${base}${path}`, { ...init, signal: ctl.signal, headers: { ...auth, ...(init?.headers ?? {}) } });
+      const res = await fetch(`${base}${path}`, { ...init, signal: ctl.signal, headers: { ...auth, ...(init?.headers ?? {}) } });
+      if (!res.ok) throw new HubError(res.status, await errorText(res));
+      return (await res.json()) as T;
     } catch (e) {
       // A plain Error with no HTTP status: callers treat it as "no reply from the hub".
-      if (ctl.signal.aborted) throw new Error(`no answer within ${REQUEST_TIMEOUT_MS / 1000} s`);
+      if (ctl.signal.aborted && !(e instanceof HubError)) throw new Error(`no answer within ${REQUEST_TIMEOUT_MS / 1000} s`);
       throw e;
     } finally {
       clearTimeout(timer);
     }
-    if (!res.ok) {
-      throw new HubError(res.status, res.status === 401 ? "The Hub rejected this UI token (401)." : `${res.status} ${await res.text()}`);
-    }
-    return (await res.json()) as T;
   }
 
   return {

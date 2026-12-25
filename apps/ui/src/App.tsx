@@ -236,7 +236,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const v = node?.latest_vitals;
   return (
     <div className="app">
-      <header className="topbar">
+      {/* While the modal is open the page behind it is inert: no focus, no clicks. */}
+      <header className="topbar" inert={!!target}>
         <div className="brand">
           <div className="logo">CE</div>
           <div>
@@ -261,7 +262,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         </div>
       </header>
 
-      <div className="shell">
+      <div className="shell" inert={!!target}>
         <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} stale={stale} />
         <main>
           {/* While the hub is unreachable the header already says so: hide network failures, keep HTTP errors. */}
@@ -295,6 +296,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                     visibility={procs.visibility}
                     actionsDisabledReason={stale ? "Hub unreachable" : node.online ? null : "Node offline"}
                     onStop={(p) => {
+                      // One modal at a time: never re-target it, above all mid-dispatch.
+                      if (target || busy) return;
                       setOutcome(null);
                       setDispatchError(null);
                       setTarget(p);

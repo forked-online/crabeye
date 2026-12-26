@@ -922,6 +922,27 @@ mod tests {
     }
 
     #[test]
+    fn an_interface_scoped_rule_does_not_decide_for_other_interfaces() {
+        // P3R2-M4: `in on wg0` / `in on eth0` rules cover one interface only.
+        let l = proc_listener("0.0.0.0", 3306);
+        // (default, rule, expected class, needle)
+        let cases = [
+            (PAllow, "deny tcp 3306 any wg0", InternetReachable, "default incoming policy is allow"),
+            (PAllow, "deny tcp 3306 any eth0", InternetReachable, "default incoming policy is allow"),
+            (PDeny, "deny tcp 3306 any eth0", FirewallBlocked, "default incoming policy blocks"),
+            (PDeny, "allow tcp 3306 any eth0", InternetReachable, "open only to"),
+            (PDeny, "allow tcp 3306 any wg0", InternetReachable, "open only to"),
+            (PDeny, "allow tcp 3306 10.0.0.0/8 eth0", PrivateNetworkOnly, "open only to"),
+        ];
+        for (i, (default, rule, class, needle)) in cases.iter().enumerate() {
+            let e = classify_listener(&l, Some(&ufw(*default, &[rule])));
+            assert_eq!(e.class, *class, "case {i} {rule}: {}", e.reason);
+            assert!(!e.certain, "case {i} {rule} is uncertain: {}", e.reason);
+            assert!(e.reason.contains(needle), "case {i}: {:?} lacks {needle:?}", e.reason);
+        }
+    }
+
+    #[test]
     fn a_drop_in_any_chain_wins() {
         let mut fw = ufw(PAllow, &[]);
         fw.backend = FirewallBackend::Nftables;

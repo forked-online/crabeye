@@ -558,6 +558,80 @@ fn a_default_policy_change_rolls_back_with_ufws_defaults_file() {
     assert_eq!(ok_result(&resp)["default_incoming"], "allow");
 }
 
+#[test]
+fn a_failing_ufw_status_never_falls_back_to_nftables() {
+    // P3R2-M3: only "ufw not installed" or "Status: inactive" may use nft; a
+    // lock error or a refusal on a UFW host must not create inet crabeye_managed.
+    let nft_ok = rule(&["-j", "list", "ruleset"], &ruleset(&[NFT_FOREIGN]));
+    let lock = "ERROR: initcaps\n[Errno 2] iptables: Resource temporarily unavailable (xtables lock)\n";
+    for (stderr, state) in [(lock, "Unavailable"), ("ERROR: You need to be root to run this script\n", "Restricted")] {
+        let mut sb = Sandbox::new();
+        sb.fake("ufw", vec![rule_exit(&["status", "verbose"], "", stderr, 1)]);
+        sb.fake("nft", vec![nft_ok.clone(), rule(&["-c", "-f", "*"], ""), rule(&["-f", "*"], "")]);
+        let resp = sb.call(json!({"op":"FirewallStatus"}));
+        let st = ok_result(&resp);
+        assert_eq!(st["state"], state, "{st}");
+        assert_ne!(st["backend"], "Nftables", "{st}");
+        assert!(st["detail"].as_str().unwrap_or_default().contains(stderr.lines().next().unwrap_or("?")), "{st}");
+        let resp = apply(&sb, "chg-lock", add(spec("allow", "tcp", Some((443, 443)), None, None)));
+        assert_eq!(error_kind(&resp), state.to_lowercase(), "{resp}");
+        assert!(
+            !sb.calls("nft").iter().any(|c| matches!(c.args.first().map(String::as_str), Some("-f" | "-c"))),
+            "no nft change on a UFW host"
+        );
+    }
+}
+
+/// Two managed rules (handles 8, 9); real nft renumbers every handle when the
+/// table is replaced, so after the apply the survivor has handle 8.
+fn nft_two_rules(rule_a: &str, rule_b: &str) -> String {
+    format!(
+        r#"{{"table":{{"family":"inet","name":"crabeye_managed","handle":9}}}},
+{{"chain":{{"family":"inet","table":"crabeye_managed","name":"input","handle":1,"type":"filter","hook":"input","prio":-1,"policy":"accept"}}}},
+{{"rule":{{"family":"inet","table":"crabeye_managed","chain":"input","handle":2,"comment":"crabeye-preamble","expr":[{{"match":{{"op":"==","left":{{"meta":{{"key":"iifname"}}}},"right":"lo"}}}},{{"accept":null}}]}}}},
+{rule_a},
+{rule_b}"#
+    )
+}
+
+fn nft_managed_rule(handle: u64, comment: &str, port: u16) -> String {
+    format!(
+        r#"{{"rule":{{"family":"inet","table":"crabeye_managed","chain":"input","handle":{handle},"comment":"{comment}","expr":[{{"match":{{"op":"==","left":{{"payload":{{"protocol":"tcp","field":"dport"}}}},"right":{port}}}}},{{"accept":null}}]}}}}"#
+    )
+}
+
+#[test]
+fn deleting_a_managed_nft_rule_is_verified_by_its_comment_not_its_handle() {
+    // P3R2-M2: render_table recreates the table, so the handles renumber; the
+    // survivor of the delete takes the deleted rule's old handle.
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW);
+    sb.fake("sshd", vec![rule(&["-T"], "port 22\n")]);
+    let before = ruleset(&[&nft_two_rules(
+        &nft_managed_rule(8, "crabeye:chg-a", 8443),
+        &nft_managed_rule(9, "crabeye:chg-b", 9443),
+    )]);
+    let after = ruleset(&[&nft_two_rules(&nft_managed_rule(8, "crabeye:chg-b", 9443), "{\"metainfo\":{\"version\":\"1.0.9\"}}")]);
+    sb.fake(
+        "nft",
+        vec![
+            in_state(rule(&["-j", "list", "ruleset"], &before), "initial"),
+            in_state(rule(&["-j", "list", "ruleset"], &after), "applied"),
+            rule(&["list", "table", "inet", "crabeye_managed"], "table inet crabeye_managed {}\n"),
+            rule(&["-c", "-f", "*"], ""),
+            in_state(then(rule(&["-f", "*"], ""), "applied"), "initial"),
+        ],
+    );
+    let resp = apply(
+        &sb,
+        "chg-del",
+        json!({"op":"DeleteRule","rule_id":"nft:inet:crabeye_managed:input:8","rule":spec("allow","tcp",Some((8443,8443)),None,None)}),
+    );
+    assert_eq!(ok_result(&resp)["kind"], "Applied", "{resp}");
+    let text = applied_table(&sb, "chg-del");
+    assert!(text.contains("crabeye:chg-b") && !text.contains("crabeye:chg-a"), "{text}");
+}
+
 /// An nft sandbox with no managed table yet; `sshd_t` is `sshd -T`'s output.
 fn nft_sandbox(sshd_t: &str) -> Sandbox {
     let mut sb = Sandbox::new();
@@ -937,6 +1011,7 @@ fn a_state_directory_others_can_write_is_refused() {
     let resp = apply(&sb, "chg-crash", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
     assert_eq!(error_kind(&resp), "failed", "{resp}");
     assert!(error_message(&resp).contains("state directory"), "{resp}");
+    assert!(!error_message(&resp).contains("  "), "A-L5: no run of spaces in the message: {resp}");
     assert!(mutating_ufw_calls(&sb).is_empty(), "nothing changed");
     let (code, resp) = sb.run_raw(b"", &["--sweep"]);
     assert_eq!(code, 1, "{resp}");

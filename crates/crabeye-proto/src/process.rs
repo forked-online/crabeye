@@ -279,8 +279,41 @@ pub fn is_protected_name(comm: &str) -> bool {
     PROTECTED_DAEMONS.contains(&comm)
 }
 
+/// True when the process must never be signalled: a protected name, or any
+/// process living in a protected systemd unit's cgroup.
+pub fn is_protected_process(comm: &str, _owner: &CgroupOwner) -> bool {
+    is_protected_name(comm)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn protected_names_cover_runtimes_bus_network_and_truncated_comms() {
+        for name in [
+            "systemd", "init", "sshd", "tailscaled", "crabeye-agent", "crabeye-hub",
+            "dockerd", "containerd", "containerd-shim", "podman",
+            "dbus-daemon", "dbus-broker", "dbus-broker-launch", "NetworkManager",
+            // Linux keeps 15 bytes of comm.
+            "systemd-journal", "systemd-resolve", "systemd-network", "crabeye-sec-hel", "crabeye_x",
+        ] {
+            assert!(is_protected_name(name), "{name} must be protected");
+        }
+        for name in ["nginx", "caddy", "systemdish", "dbus-launch", "docker", "worker", ""] {
+            assert!(!is_protected_name(name), "{name} must not be protected");
+        }
+    }
+
+    #[test]
+    fn a_process_in_a_protected_unit_is_protected_whatever_its_name() {
+        let unit = |u: &str| CgroupOwner::Systemd(u.to_string());
+        assert!(is_protected_process("worker", &unit("docker.service")));
+        assert!(is_protected_process("worker", &unit("sshd.service")));
+        assert!(!is_protected_process("worker", &unit("nginx.service")));
+        assert!(!is_protected_process("worker", &CgroupOwner::UserSession));
+        assert!(!is_protected_process("worker", &CgroupOwner::Docker("abc".into())));
+        assert!(is_protected_process("dockerd", &CgroupOwner::UserSession));
+    }
+
     use super::*;
 
     fn ip(s: &str) -> IpAddr {

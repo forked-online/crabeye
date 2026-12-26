@@ -117,6 +117,26 @@ async fn ping_ok_is_available_with_the_engine_version() {
     assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
 }
 
+/// A real Engine older than the client's default API (here 1.44 against
+/// bollard's 1.57) answers 400 "client version is too new" to every versioned
+/// request until the client negotiates down. Found on agent-hub (Docker 29.7.2,
+/// API 1.55): the probe said Unavailable although the socket answered.
+#[tokio::test]
+async fn an_engine_older_than_the_default_api_is_available_after_negotiation() {
+    let fake = FakeDocker::start_with_max_api(demo(), Some(44)).await;
+    let m = module(&fake).await;
+    assert_eq!(m.capability().await, ModuleState::Available);
+    let snap = m.snapshot().await;
+    assert_eq!(snap.state, ModuleState::Available, "{:?}", snap.detail);
+    assert!(!snap.containers.is_empty());
+    let seen = fake.seen();
+    assert!(
+        seen.iter().any(|r| r.contains("/v1.44/")),
+        "requests should use the negotiated API version: {seen:?}"
+    );
+    assert!(fake.unexpected().is_empty(), "{:?}", fake.unexpected());
+}
+
 // ---- snapshot: rows, ports, protection, stacks (E23, E24, E32, E35) -----------
 
 #[tokio::test]

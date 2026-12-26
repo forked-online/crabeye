@@ -60,3 +60,12 @@
   - Modal text breaks mid-word (container names, `UnitInactive`) with `overflow-wrap: anywhere`; `break-word`, with `anywhere` only for long tokens, would read better.
   - A `#token=` that is not first in the hash is ignored and stays in the URL.
   - Single Docker container actions are bounded by the hub's 25 s wait, not by an agent-side deadline like unit actions (R4-L2 covers systemd only).
+- **Phase 2 review round 5 lows (round 5 passed: two clean code reviews and two clean browser passes at beaba9d; deferred by the owner's rule)**:
+  - A graceful hub stop signals agent sessions together with axum, so in-flight actions are audited FAILED "agent disconnected before replying" at once; the 10 s grace covers finalizing the row, not waiting for a verdict. An agent socket that stops reading can hold the stop past the grace (the send is not bounded), after which the startup sweep closes the rows.
+  - One hub per database is assumed but not enforced: a second `serve` on the same database (or an overlapping restart) runs the startup sweep over the live hub's pending rows.
+  - `ensure_probed()` runs before the 9 s unit-action deadline is applied (unreachable in practice, since Hello follows the first probe).
+  - The stop walk treats an inactive protected unit with a queued start job as down (narrow window, e.g. sshd mid-restart); reading the unit's `Job` property would close it.
+  - Docker snapshots have no container cap (units and processes cap at 2000); a host with about 9,000 containers would exceed the 4 MiB frame limit and the node would flap while the Docker tab is open. Each snapshot also inspects every container.
+  - The Processes table needs a sideways scroll at 1280x800 (Actions half visible; Phase 1 layout); unit names break mid-word in the tablet (820 px) Services table.
+  - The log panel's "container stopped" notice stays above the "stream restarted" notice after the container is running again; on phones, autoscroll can pause itself after a socket drop when the stale banner shrinks the log body (reproduced 2 of 5 times after a swipe and "Jump to latest").
+  - On phones the action toast can cover the last unit card's buttons for about 2 s after an action.

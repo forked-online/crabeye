@@ -41,14 +41,13 @@ Showcase guide: `docs/guides/showcase.md`.
 
 ### Phase 2 (#13): tour refreshed, Gate 4 re-check left
 - The stale-tour docs fix is done (2026-12-26, on `agent-hub`): `tour.html` has the real counts
-  (357 Rust, 214 UI + 1 skipped, 18 and 38 demo checks), the container-runtime units and the type and
+  (358 Rust, 214 UI + 1 skipped, 18 and 38 demo checks), the container-runtime units and the type and
   power-unit rules, the full `LogBatch` fields, 25 s per member stack waits (60 s floor, 300 s cap), 15
   system units, and no "a few lines can show twice". `img/01-services.webp`, `img/12-phone-services.webp`
   and `img/05-deeplink-row.webp` were retaken (runtime units show Protected; the deep-link row has no user
   or cgroup).
 - Left: a Gate 4 re-check (docs only) by the coordinator.
-- Found on the way (KNOWN-GAPS): `local-demo` reports `docker: Unavailable` on `agent-hub` although the
-  socket answers `/_ping` for the agent's group; cause not captured.
+- Found and fixed on the way: `local-demo` reported `docker: Unavailable` on `agent-hub` because the Docker client did not negotiate the API version (Engine 29.7.2 is older than bollard's default 1.57); `Engine::connect` now negotiates. Counts are now 358 Rust tests.
 
 ### Phase 3 (#14): four review findings, then two more review rounds
 Round 2 findings are in `reviews/phase3-round2-findings.md`.

@@ -2,7 +2,7 @@
 Owner rule: lows go to KNOWN-GAPS (no new round); mediums are fixed and re-reviewed.
 
 ## Mediums
-(Status at handover 2026-12-26: P3R2-M1 and the lows B-L1..B-L3, A-L2/B-L4 are fixed in e21d2e4, not re-reviewed; P3R2-M2..M5 and the other lows are open.)
+(Status 2026-12-26: P3R2-M1 and lows B-L1..B-L3, A-L2/B-L4 fixed in e21d2e4. P3R2-M2..M5 and lows A-L5, G3-L1, G3-L2 fixed red d23ba0b then green 24570b6; none re-reviewed. Deferred lows are in KNOWN-GAPS. M5: the late-ActionResult replacement is not done, see KNOWN-GAPS.)
 P3R2-M1 (both reviewers) reconcile re-adopts a change that was just confirmed or rolled back, from a stale FirewallStatus read before
   the switch lock: zombie countdown, new changes refused until the deadline, then a false "rollback failed: manual check needed (no
   pending firewall change)" broadcast (hub DB rejects with Conflict but the broker still broadcasts it). Where:

@@ -17,7 +17,8 @@
 
 ## Open questions
 - VPS (`vmi3115148`) distro/glibc version needs verification before cross-building release binaries for the VPS agent.
-- Tauri Linux & Android native deps (`webkit2gtk`, Android NDK, `aarch64-linux-android`) need verification before packaging.
+- Tauri Android prerequisites (Android NDK, `aarch64-linux-android`) need verification before packaging. The Linux desktop deps are present on `agent-hub` and `src-tauri` compiles there (KNOWN-GAPS).
+- Why does `local-demo` report `docker: Unavailable` on `agent-hub` although the socket is reachable for the agent's group? Cause not captured (KNOWN-GAPS).
 
 ## Ledger (append-only)
 - 2026-12-25: agent-context set up. Locked full architecture (Tauri v2 React + 24/7 Rust Hub on `agent-hub` + Native Rust Agents dialing out over Tailscale + least-privilege `AmbientCapabilities` + defense-in-depth tokens) and wrote resumable Phase 1 TDD plan.
@@ -47,3 +48,4 @@
 
 - 2026-12-26: PR #13 review round 5 at beaba9d: Gate 2 passed twice (two independent reviewers, 0 blockers, 0 mediums) and Gate 3 passed twice (desktop-first and phone-first testers, 0 blockers, 0 mediums). Round 5 lows recorded in KNOWN-GAPS. Next: Gate 4.
 - 2026-12-26: Handover. The owner stopped the review loop and asked for every phase to be shipped as a PR for the next agent. PR stack: #1 → #8 (all gates passed) → #13 (Phase 2; rounds 1–5, round 5 clean twice; Gate 4 failed only on the stale tour) → #14 (Phase 3, WIP) → #15 (Phase 4, WIP). Nothing merged to `main`. Cold-start brief: `docs/agent-context/HANDOVER.md`; open items in KNOWN-GAPS; specs copied into `plans/`, review findings into `reviews/`.
+- 2026-12-26: PR #13 Gate 4 tour refresh on `agent-hub` (docs only, no code change). Gate 1 at a33e852: `cargo check`, `clippy -D warnings` and `cargo test --workspace` green (357 passed, 0 failed); `pnpm install --frozen-lockfile`, `tsc --noEmit`, `pnpm test` (214 passed + 1 skipped live test, 15 files passed + 1 skipped) and `pnpm build` green; `demo.sh --check` 18 PASS and `demo.sh --showcase --check` 38 PASS (ports 17502 and 17503). `tour.html` now has the real counts, the container-runtime units, the type allowlist and the power-unit rules in the protected text, `LogBatch { source, epoch, seq, lines, dropped_lines, replay, notice }`, stack waits of 25 s per member (60 s floor, 300 s cap), 15 system units, and no "a few lines can show twice". `img/01-services.webp` and `img/12-phone-services.webp` were retaken on `demo.sh --showcase` (containerd.service, docker.service and docker.socket show Protected); `img/05-deeplink-row.webp` was retaken with the User column blanked and the cgroup chip hidden (DOM edit just before capture). Real `agent-hub` capabilities and the Tauri `cargo check` are in KNOWN-GAPS. Next: Gate 4 re-check (docs only).

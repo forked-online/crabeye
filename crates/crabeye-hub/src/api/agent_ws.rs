@@ -72,11 +72,28 @@ pub struct ResolutionDisposition {
 
 /// `write`: the audit row's update; `countdown_cached`: the hub still holds
 /// this change's countdown.
+///
+/// - Written: acked and announced.
+/// - Refused (`Conflict`: the row is already final; `NotFound`: no such row):
+///   acked so the agent forgets it, announced only to close a countdown the
+///   hub still shows for it (B-L1: a late, contradicting resolution is never
+///   broadcast as if the change had just ended).
+/// - Any other error (busy, I/O, a failed task): the row is still pending,
+///   so the UIs hear that the change ended, but no ack: the agent keeps the
+///   resolution and sends it again (B-L2).
 pub fn resolution_disposition(
-    _write: &Result<crabeye_proto::AuditEntry, crate::db::DbError>,
-    _countdown_cached: bool,
+    write: &Result<crabeye_proto::AuditEntry, crate::db::DbError>,
+    countdown_cached: bool,
 ) -> ResolutionDisposition {
-    ResolutionDisposition { ack: true, announce: true }
+    use crate::db::DbError;
+    match write {
+        Ok(_) => ResolutionDisposition { ack: true, announce: true },
+        Err(DbError::Conflict(_) | DbError::NotFound(_)) => ResolutionDisposition {
+            ack: true,
+            announce: countdown_cached,
+        },
+        Err(_) => ResolutionDisposition { ack: false, announce: true },
+    }
 }
 
 /// Record a firewall change's resolution on its audit row: finalizes a

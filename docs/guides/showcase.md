@@ -4,7 +4,9 @@
 where the host has no systemd as PID 1 or no Docker daemon. `--showcase` adds a
 second node, **`vps-showcase`**, so every Phase 2 pillar (Services, Docker
 Stacks, logs, guarded actions, PID deep-links) can be demonstrated and QA'd
-without sudo, without systemd and without Docker.
+without sudo, without systemd and without Docker. Phase 3 adds the Security
+pillars (Fail2ban, the firewall with its dead-man's switch, Effective Exposure):
+the REAL `crabeye-sec-helper` runs unprivileged against simulated tools.
 
 ```bash
 scripts/demo.sh --showcase            # boot, print URL + token, wait for Ctrl-C
@@ -31,7 +33,9 @@ config points at simulated endpoints served by `crabeye-sim`
 | Docker | bollard client, list/inspect/events/logs/stats, start/stop/restart, stack restart, guardrails | an Engine API on `$TMP/sim/docker.sock` (anything outside the agent's allowlist answers 404 and is logged in `calls.log`) |
 | unit logs | `journalctl` argv builder, child process, JSON parser, ring + 100 ms batcher | `crabeye-sim-journalctl`, linked as `$TMP/sim/bin/journalctl`; it accepts **only** the agent's exact argv and prints JSON lines from the journal files the simulator writes |
 | host identity | `Hello` | `[host_info_override]`: hostname `vps-showcase`, Debian 12, kernel `6.1.0-28-cloud-amd64`, Tailscale IP `100.88.12.34` |
-| processes, vitals | unchanged | **not simulated**: this host's real `/proc` |
+| Fail2ban | the REAL `crabeye-sec-helper` (direct mode, test config): `fail2ban-client` argv, read-only SQLite `bips` read, managed whitelist file, guards | `crabeye-sim-sectool` copied to `$TMP/sim/sec-bin/fail2ban-client` (jails sshd / nginx-http-auth / recidive, state in `sec-root/var/lib/crabeye-sim/f2b.json`, a real database at `sec-root/var/lib/fail2ban/fail2ban.sqlite3` kept in step) |
+| firewall | the same helper: UFW parsing, strict argv, snapshot → apply → verify → restore, dead-man's switch in the agent (10 s here) | `sec-bin/ufw` (rules in `sec-root/etc/ufw/user.rules`, default policy in `sec-root/etc/default/ufw`), `sec-bin/nft` (Docker's chains only), `sec-bin/sshd` (`-T`: ports 22 and 2222) |
+| processes, vitals | unchanged | **not simulated**: this host's real `/proc` (the simulator adds two wildcard listeners, 9187 and 2222, for Effective Exposure) |
 
 Two agent config keys make this possible (both validated at load, both useful
 outside the demo):
@@ -100,6 +104,16 @@ too. If you SIGTERM a helper from the Processes tab, the simulator notices: the
 unit turns `failed` ("Main process exited, code=killed, status=15") or the
 container `exited`, exactly as a crash would look.
 
+**Security** (needs `[sec_helper] mode = 'direct'` in the showcase agent's config,
+written by `demo.sh`):
+
+| Pillar | What you see |
+|---|---|
+| Fail2ban | jails `sshd` (4 bans incl. IPv6), `nginx-http-auth`, `recidive` (a permanent ban); ban times and TTLs from the database; Unban, Ban (protected addresses refused: loopback, tailnet, the hub `100.85.184.35`, your own address) and the managed whitelist |
+| Firewall | UFW active, default deny; SSH 22 + 2222 from `sshd -T`; rules: a foreign `deny 9187/tcp`, protected `allow 22/tcp`, `allow 2222/tcp`, `allow in on tailscale0`, an unparsed multiport `allow 80,443/tcp`, one Crabeye-managed rule from an "earlier session"; Docker's chains detected |
+| Dead-man's switch | an applied change answers 202 and counts down 10 s; Confirm keeps it, Rollback now or doing nothing restores `user.rules` byte for byte (audit `rolled_back`) |
+| Effective Exposure | blog-web 8080 `DOCKER_BYPASSES_UFW`, postgres 5432 `LOCALHOST_ONLY`, grafana on the Tailscale IP `TAILNET_ONLY`, prometheus on 10.0.0.5 `PRIVATE_NETWORK_ONLY`, the simulator's 9187 `FIREWALL_BLOCKED` and 2222 `INTERNET_REACHABLE` (plus this host's own sockets) |
+
 ## `--showcase --check`
 
 Runs every existing demo check against `local-demo` (unchanged), then 20
@@ -118,6 +132,22 @@ runtime: either would stop every container, protected ones included); `DockerSta
 shows that no job or Engine write call for any refused target (sshd, the slice,
 the alias, the power target, the Docker runtime units, crabeye-hub) reached the
 simulator; `audit_log` holds 3 succeeded + 7 denied rows for the node with the stack report persisted.
+
+Then 17 security checks: `sec_helper` / `fail2ban` / `firewall` Available; the
+Security snapshot's Fail2ban part (3 jails, `bips` times, a permanent ban, TTLs
+counting down), firewall part (UFW active, default deny, SSH 22 + 2222 from
+`sshd -T`, one managed rule, foreign and protected rules, Docker chains) and all
+six exposure classes; `BanIp` of `127.0.0.1` and of the hub's Tailscale address
+denied with no `banip` reaching the simulator; `UnbanIp 203.0.113.7` succeeds and
+the address is gone from the next snapshot; `AddWhitelist 198.51.100.0/24`
+succeeds (managed file with Crabeye's header, live `addignoreip`); `allow
+8443/tcp` answers 202 pending and `ConfirmFirewallChange` makes the row
+`succeeded`; `allow 9443/tcp` left unconfirmed is rolled back by the agent after
+10 s (row `rolled_back`, `user.rules` byte-identical); `deny 22/tcp` is denied
+with nothing reaching the simulated ufw; the security audit rows count 3 denied
++ 4 succeeded + 1 rolled back. Plain `demo.sh --check` gains one check: the
+Security topic on `local-demo` answers with the helper Unavailable (not
+installed) and an unknown firewall.
 
 ## Safety
 
@@ -139,6 +169,10 @@ system_bus_socket   user/bus   docker.sock      sockets the showcase agent uses
 bin/journalctl      -> crabeye-sim-journalctl   (journal root = <bin>/../journal)
 journal/system/<unit>.jsonl   journal/user-<uid>/<unit>.jsonl
 helpers/<daemon>    -> crabeye-sim              (idle helper symlinks)
+sec-root/           stands in for / for crabeye-sec-helper (etc/ufw, etc/default/ufw,
+                    etc/fail2ban/jail.d, etc/ssh, var/lib/fail2ban, var/lib/crabeye-sec)
+sec-bin/<tool>      copies of crabeye-sim-sectool (fail2ban-client, ufw, nft, sshd)
+sec-helper-test.json  the helper's test config (root, tools, assume_privileged)
 calls.log           every state-changing call that reached the simulator
 agent.pid           written by demo.sh: crabeye-agent.service's MainPID
 ready               created once everything is served

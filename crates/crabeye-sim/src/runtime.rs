@@ -67,6 +67,25 @@ pub struct SimOptions {
     pub helper_exe: PathBuf,
     /// The journalctl stand-in binary.
     pub journalctl_exe: PathBuf,
+    /// Phase 3: the security tool stand-in (`crabeye-sim-sectool`); `None`
+    /// leaves the security pillar out.
+    pub sectool_exe: Option<PathBuf>,
+}
+
+/// Ports the simulator listens on with a wildcard bind so Effective Exposure
+/// has a firewall-blocked socket (no UFW rule) and an internet-reachable one
+/// (UFW allows 2222/tcp). Nothing is ever accepted on them.
+pub const EXPOSURE_PORTS: [u16; 2] = [9187, 2222];
+
+fn exposure_listeners() -> Vec<std::net::TcpListener> {
+    let mut out = Vec::new();
+    for port in EXPOSURE_PORTS {
+        match std::net::TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => out.push(l),
+            Err(e) => eprintln!("crabeye-sim: cannot listen on 0.0.0.0:{port} ({e}); that exposure row is left out"),
+        }
+    }
+    out
 }
 
 /// Container log lines kept per container (history for `tail`).
@@ -717,6 +736,14 @@ pub async fn run(opts: SimOptions, shutdown: impl Future<Output = ()>) -> anyhow
     }
     std::os::unix::fs::symlink(&opts.journalctl_exe, &paths.journalctl)
         .with_context(|| format!("linking {}", paths.journalctl.display()))?;
+    let _exposure = match &opts.sectool_exe {
+        Some(exe) => {
+            crate::security::seed(&crate::security::SecPaths::new(&paths.dir), exe)
+                .context("seeding the security pillar")?;
+            exposure_listeners()
+        }
+        None => Vec::new(),
+    };
 
     let system_bus = start_bus(&paths.system_bus, &paths.dir.join("system-bus.conf"))?;
     let user_bus = start_bus(&paths.user_bus, &paths.dir.join("user-bus.conf"))?;

@@ -2,11 +2,14 @@
 import type { ActionResult } from "./ActionResult";
 import type { ContainerStats } from "./ContainerStats";
 import type { DockerSnapshot } from "./DockerSnapshot";
+import type { FirewallChangeResolution } from "./FirewallChangeResolution";
 import type { HostInfo } from "./HostInfo";
 import type { HostVitals } from "./HostVitals";
 import type { LogBatch } from "./LogBatch";
 import type { NodeCapabilities } from "./NodeCapabilities";
+import type { PendingFirewallChange } from "./PendingFirewallChange";
 import type { ProcessInfo } from "./ProcessInfo";
+import type { SecuritySnapshot } from "./SecuritySnapshot";
 import type { SocketVisibility } from "./SocketVisibility";
 import type { StreamTopic } from "./StreamTopic";
 import type { SystemdUnitsSnapshot } from "./SystemdUnitsSnapshot";
@@ -14,4 +17,4 @@ import type { SystemdUnitsSnapshot } from "./SystemdUnitsSnapshot";
 /**
  * Agent -> Hub frames.
  */
-export type AgentMessage = { "type": "Hello", "data": { agent_version: string, protocol_version: number, host_info: HostInfo, capabilities: NodeCapabilities, } } | { "type": "Heartbeat", "data": { ts_unix_ms: number, } } | { "type": "Vitals", "data": HostVitals } | { "type": "ProcessSnapshot", "data": { ts_unix_ms: number, socket_visibility: SocketVisibility, processes: Array<ProcessInfo>, } } | { "type": "ActionResult", "data": ActionResult } | { "type": "CapabilitiesChanged", "data": { capabilities: NodeCapabilities, } } | { "type": "SystemdUnits", "data": SystemdUnitsSnapshot } | { "type": "DockerSnapshot", "data": DockerSnapshot } | { "type": "LogBatch", "data": LogBatch } | { "type": "ContainerStats", "data": ContainerStats } | { "type": "StreamError", "data": { topic: StreamTopic, message: string, } };
+export type AgentMessage = { "type": "Hello", "data": { agent_version: string, protocol_version: number, host_info: HostInfo, capabilities: NodeCapabilities, } } | { "type": "Heartbeat", "data": { ts_unix_ms: number, } } | { "type": "Vitals", "data": HostVitals } | { "type": "ProcessSnapshot", "data": { ts_unix_ms: number, socket_visibility: SocketVisibility, processes: Array<ProcessInfo>, } } | { "type": "ActionResult", "data": ActionResult } | { "type": "CapabilitiesChanged", "data": { capabilities: NodeCapabilities, } } | { "type": "SystemdUnits", "data": SystemdUnitsSnapshot } | { "type": "DockerSnapshot", "data": DockerSnapshot } | { "type": "LogBatch", "data": LogBatch } | { "type": "ContainerStats", "data": ContainerStats } | { "type": "StreamError", "data": { topic: StreamTopic, message: string, } } | { "type": "SecuritySnapshot", "data": SecuritySnapshot } | { "type": "FirewallPending", "data": PendingFirewallChange } | { "type": "FirewallResolved", "data": FirewallChangeResolution };

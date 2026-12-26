@@ -6,6 +6,7 @@ One self-contained HTML tour per feature or module, so collaborators can learn a
 |---|---|---|
 | Phase 1: processes & permissions | [tour](Phase1-Processes/tour.html) | Fleet vitals, process/capability inspector, guarded SIGTERM, audit log |
 | Phase 2: services & Docker | [tour](Phase2-Services-Docker/tour.html) | Five-tab shell and shortcuts, systemd units, Docker stacks and stats, live logs, PID deep-links, stack restart reports |
+| Phase 3: security | [tour](Phase3-Security/tour.html) | Fail2ban jails, bans and whitelist, firewall rules with the lockout guard, the dead-man's switch countdown (confirm, rollback, auto-rollback), Effective Exposure |
 
 ## What a tour contains
 1. **Verdict**: the headline result in numbers.

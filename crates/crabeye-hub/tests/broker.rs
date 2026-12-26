@@ -432,3 +432,26 @@ mod topics {
         assert!(b.subscribe_topic("n1", &StreamTopic::SystemdUnits).is_none(), "no stale snapshot");
     }
 }
+
+#[test]
+fn a_firewall_countdown_whose_resolution_was_lost_expires() {
+    // G2-L3: the cached countdown (hub guard "another change is awaiting
+    // confirmation", late UIs) never expired when a resolution was lost.
+    // It ends a grace after its own deadline; the agent re-sends it every 5 s.
+    let b = Broker::new(2000);
+    b.set_firewall_pending_grace(std::time::Duration::from_millis(100));
+    let p = crabeye_proto::PendingFirewallChange {
+        change_id: crabeye_proto::ChangeId::parse("c-1").expect("id"),
+        change: crabeye_proto::FirewallChange::SetDefaultIncoming { policy: crabeye_proto::FirewallPolicy::Deny },
+        backend: crabeye_proto::FirewallBackend::Ufw,
+        applied_at_unix_ms: 0,
+        deadline_unix_ms: 50,
+        timeout_ms: 60_000,
+        remaining_ms: 50,
+    };
+    b.on_firewall_pending("n1", p);
+    assert!(b.firewall_pending("n1").is_some());
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    assert!(b.firewall_pending("n1").is_none(), "expired after deadline + grace");
+    assert!(b.firewall_pending_frames().is_empty());
+}

@@ -75,6 +75,19 @@ export function hubStackWaitMs(members: number): number {
  */
 export const CONTAINER_ACTION_TIMEOUT_MS = 30_000;
 
+/**
+ * A firewall apply (snapshot, apply, verify), confirm or rollback: the hub
+ * waits 70 s for the agent's verdict (two helper calls with their kill grace
+ * and the read of the helper's records, P3-M1), so the request may take that long.
+ */
+export const FIREWALL_ACTION_TIMEOUT_MS = 75_000;
+
+/**
+ * A Fail2ban ban / unban / whitelist change: one helper call (up to 25 s plus
+ * the 2 s kill grace), so the hub waits 30 s for the verdict (P3R2-M5).
+ */
+export const FAIL2BAN_ACTION_TIMEOUT_MS = 35_000;
+
 /** How long to wait for the hub's answer to an action (5 s above the hub's own wait). */
 export function actionTimeoutMs(request: ActionSubmission["request"], opts: { stackMembers?: number } = {}): number {
   switch (request.kind) {
@@ -82,6 +95,15 @@ export function actionTimeoutMs(request: ActionSubmission["request"], opts: { st
       return opts.stackMembers === undefined ? STACK_RESTART_TIMEOUT_MS : hubStackWaitMs(opts.stackMembers) + 5_000;
     case "DockerContainer":
       return CONTAINER_ACTION_TIMEOUT_MS;
+    case "FirewallChange":
+    case "ConfirmFirewallChange":
+    case "RollbackFirewallChange":
+      return FIREWALL_ACTION_TIMEOUT_MS;
+    case "BanIp":
+    case "UnbanIp":
+    case "AddWhitelist":
+    case "RemoveWhitelist":
+      return FAIL2BAN_ACTION_TIMEOUT_MS;
     default:
       return REQUEST_TIMEOUT_MS;
   }

@@ -52,6 +52,13 @@ pub struct HubOptions {
     pub vitals_persist_every_ms: i64,
     pub fleet_push_every: Duration,
     pub vitals_retention_ms: i64,
+    /// Firewall apply / confirm / rollback ([`firewall_action_timeout`]).
+    pub action_timeout_firewall: Duration,
+    /// Fail2ban ban / unban / whitelist ([`fail2ban_action_timeout`]).
+    pub action_timeout_fail2ban: Duration,
+    /// The hub's own addresses (its bound address, `--public-ip`): passed
+    /// with every security action and never banned or denied.
+    pub hub_ips: Vec<std::net::IpAddr>,
     /// How long a graceful stop waits for action tasks still finalizing
     /// their audit rows (a client may have walked away); what is left is
     /// failed by the startup sweep of the next start (R4-L1).
@@ -76,6 +83,9 @@ impl Default for HubOptions {
             vitals_persist_every_ms: 10_000,
             fleet_push_every: Duration::from_secs(2),
             vitals_retention_ms: 7 * 24 * 60 * 60 * 1000,
+            action_timeout_firewall: firewall_action_timeout(),
+            action_timeout_fail2ban: fail2ban_action_timeout(),
+            hub_ips: Vec::new(),
             shutdown_grace: Duration::from_secs(10),
         }
     }
@@ -94,8 +104,40 @@ pub fn stack_action_timeout(opts: &HubOptions, members: Option<usize>) -> Durati
     scaled.max(floor).min(opts.action_timeout_stack_max.max(floor))
 }
 
+/// How long the hub waits for a firewall action's verdict (P3-M1): the
+/// agent may run two helper calls (status for its guard, then the apply),
+/// each up to its wait plus the kill grace, and after an apply without an
+/// answer read the helper's records; plus a margin. 70 s with the defaults.
+pub fn firewall_action_timeout() -> Duration {
+    use crabeye_proto::sec_helper::{
+        SEC_HELPER_KILL_GRACE_MS, SEC_HELPER_RECONCILE_TIMEOUT_MS, SEC_HELPER_TIMEOUT_MS,
+    };
+    let per_call = SEC_HELPER_TIMEOUT_MS + SEC_HELPER_KILL_GRACE_MS;
+    Duration::from_millis(2 * per_call + SEC_HELPER_RECONCILE_TIMEOUT_MS + 6_000)
+}
+
+/// How long the hub waits for a Fail2ban action's verdict (P3R2-M5): one
+/// helper call, up to its wait plus the kill grace, plus a margin. 30 s with
+/// the defaults (the generic 10 s ended the row "timed out" for a ban that
+/// then completed).
+pub fn fail2ban_action_timeout() -> Duration {
+    use crabeye_proto::sec_helper::{SEC_HELPER_KILL_GRACE_MS, SEC_HELPER_TIMEOUT_MS};
+    Duration::from_millis(SEC_HELPER_TIMEOUT_MS + SEC_HELPER_KILL_GRACE_MS + 3_000)
+}
+
 /// The audit message of a row the startup sweep finalizes (R4-L1).
 pub const STRANDED_AUDIT_MESSAGE: &str = "hub restarted before the verdict; outcome unknown";
+
+/// The audit message of a firewall change row the startup sweep finalizes:
+/// older than [`STRANDED_FIREWALL_HORIZON`], so no dead-man's switch can
+/// still be running for it. A late `FirewallResolved` still replaces it.
+pub const STRANDED_FIREWALL_MESSAGE: &str =
+    "hub restarted and the agent never reported how this firewall change ended (an unconfirmed change rolls back on the node)";
+
+/// A pending firewall change row younger than this survives the startup
+/// sweep: its switch may still run (the helper accepts windows up to 600 s,
+/// plus the apply itself), and the agent re-sends its resolution.
+pub const STRANDED_FIREWALL_HORIZON: Duration = Duration::from_secs(15 * 60);
 
 /// Action tasks still running (pending row, dispatch, wait, finalize), so a
 /// graceful stop can wait for them (R4-L1).
@@ -229,6 +271,25 @@ pub(crate) fn unauthorized() -> Response {
 pub(crate) fn auth_unavailable(what: &str, e: &crate::db::DbError) -> Response {
     tracing::error!("{what} authentication failed on a database error: {e}");
     (StatusCode::SERVICE_UNAVAILABLE, "token store unavailable").into_response()
+}
+
+/// Extractor: the TCP peer of the request (the operator's address as the
+/// hub sees it). `X-Forwarded-For` is ignored on purpose: there are no
+/// trusted proxies in the MVP. `None` when the server runs without
+/// connect info.
+pub struct PeerAddr(pub Option<std::net::IpAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Ok(PeerAddr(
+            parts
+                .extensions
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .map(|c| crabeye_proto::security::canonical_ip(c.0.ip())),
+        ))
+    }
 }
 
 /// Extractor: a valid, non-revoked UI token. Yields the actor string.

@@ -1,0 +1,9 @@
+# /etc/sudoers.d/crabeye-sec, shipped by Crabeye (deploy/sudoers/crabeye-sec).
+# Crabeye never installs it. Install it yourself (see deploy/sudoers/README.md):
+#   install -m 0440 -o root -g root crabeye-sec /etc/sudoers.d/crabeye-sec
+#   visudo -cf /etc/sudoers.d/crabeye-sec
+# The agent (user crabeye) may run exactly one command as root, with NO
+# arguments (the "" below): the helper reads one typed JSON request on stdin.
+Cmnd_Alias CRABEYE_SEC = /usr/local/libexec/crabeye-sec-helper ""
+Defaults!CRABEYE_SEC env_reset, !setenv, !requiretty, !lecture
+crabeye ALL=(root) NOPASSWD: CRABEYE_SEC

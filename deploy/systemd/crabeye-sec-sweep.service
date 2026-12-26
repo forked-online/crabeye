@@ -1,0 +1,13 @@
+# Optional, recommended, never installed by Crabeye (see deploy/sudoers/README.md).
+# Restores any firewall change whose dead-man's switch expired while the agent
+# was gone (agent crashed or never came back). Runs as root, never via sudo.
+[Unit]
+Description=Crabeye security helper sweeper (restore expired firewall changes)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/local/libexec/crabeye-sec-helper --sweep
+NoNewPrivileges=yes
+PrivateTmp=yes

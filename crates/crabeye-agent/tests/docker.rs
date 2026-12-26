@@ -276,6 +276,7 @@ async fn start_stop_restart_and_not_modified() {
 fn stack_report(v: &crabeye_agent::actions::Verdict) -> &crabeye_proto::StackRestartReport {
     match v.report.as_ref() {
         Some(ActionReport::StackRestart(r)) => r,
+        Some(other) => panic!("stack restart verdict carries a stack report, got {other:?}"),
         None => panic!("stack restart verdict carries a report: {v:?}"),
     }
 }

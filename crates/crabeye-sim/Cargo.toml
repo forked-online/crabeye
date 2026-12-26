@@ -1,6 +1,6 @@
 [package]
 name = "crabeye-sim"
-description = "Simulated VPS for `scripts/demo.sh --showcase`: a fake systemd Manager on private D-Bus buses, a fake Docker Engine on a Unix socket and a journalctl stand-in. Demo and QA tooling only; never deployed."
+description = "Simulated VPS for `scripts/demo.sh --showcase`: a fake systemd Manager on private D-Bus buses, a fake Docker Engine on a Unix socket, a journalctl stand-in and Fail2ban / UFW / nftables / sshd stand-ins for the security helper. Demo and QA tooling only; never deployed."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 nix = { version = "0.32", features = ["signal", "process", "user"] }
 serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal", "process", "io-util", "fs"] }
 zbus = { version = "=6.8.0", default-features = false, features = ["tokio", "proxy", "service"] }
 

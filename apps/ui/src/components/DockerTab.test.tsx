@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { cid, CONTAINERS, dockerSnapshot, STACKS } from "../test/fixtures";
+import { cid, CONTAINERS, dockerSnapshot, securitySnapshot, STACKS } from "../test/fixtures";
 import { testStreams } from "../test/streams";
 import { DockerTab } from "./DockerTab";
 
@@ -164,6 +164,18 @@ describe("DockerTab", () => {
     expect(screen.queryByRole("searchbox", { name: "Search containers" })).toBeNull();
     push({ type: "DockerSnapshot", data: { node_id: "n-1", snapshot: dockerSnapshot() } });
     expect(screen.getByRole("searchbox", { name: "Search containers" })).toBeVisible();
+  });
+
+  it("marks a published port that bypasses UFW with the Effective Exposure badge (E80)", () => {
+    const { push, holds } = setup();
+    expect(holds("n-1", { kind: "Security" })).toBe(true);
+    push({ type: "DockerSnapshot", data: { node_id: "n-1", snapshot: dockerSnapshot() } });
+    expect(within(crow("blog-web-1")).queryByText("bypasses UFW")).toBeNull();
+    push({ type: "SecuritySnapshot", data: { node_id: "n-1", snapshot: securitySnapshot() } });
+    const badge = within(crow("blog-web-1")).getByText("bypasses UFW");
+    expect(badge).toHaveClass("ex-docker");
+    expect(badge).toHaveAttribute("title", expect.stringMatching(/Docker publishes 8080\/tcp/));
+    expect(within(crow("blog-db-1")).queryByText("bypasses UFW")).toBeNull();
   });
 });
 

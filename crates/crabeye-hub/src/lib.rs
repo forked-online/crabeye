@@ -25,9 +25,17 @@ pub async fn serve(
         .await
         .map_err(std::io::Error::other)?;
     // R4-L1: rows left pending by a hub that stopped or crashed before the
-    // verdict; nothing in this process owns them.
+    // verdict; nothing in this process owns them. Recent firewall change rows
+    // are the agent's (dead-man's switch) and wait for its FirewallResolved.
     let stranded = api::run_db(db.clone(), |db| {
-        db.audit_fail_stranded(api::STRANDED_AUDIT_MESSAGE, db::now_ms())
+        let now = db::now_ms();
+        let horizon = i64::try_from(api::STRANDED_FIREWALL_HORIZON.as_millis()).unwrap_or(i64::MAX);
+        db.audit_fail_stranded(
+            api::STRANDED_AUDIT_MESSAGE,
+            now,
+            api::STRANDED_FIREWALL_MESSAGE,
+            now.saturating_sub(horizon),
+        )
     })
     .await
     .map_err(std::io::Error::other)?;
@@ -36,6 +44,14 @@ pub async fn serve(
     }
     let actions = Arc::new(api::ActionTasks::default());
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut opts = opts;
+    // The bound address is the hub's own (protected from bans and denies).
+    if let Ok(addr) = listener.local_addr() {
+        let ip = crabeye_proto::security::canonical_ip(addr.ip());
+        if !ip.is_unspecified() && !opts.hub_ips.contains(&ip) {
+            opts.hub_ips.push(ip);
+        }
+    }
     let state = AppState {
         broker: Arc::new(broker::Broker::new(opts.process_interval_ms)),
         tickets: Arc::new(api::ticket::TicketStore::new(
@@ -70,7 +86,10 @@ pub async fn serve(
     });
 
     let app = api::router(state);
-    axum::serve(listener, app)
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
         .with_graceful_shutdown(async move {
             shutdown.await;
             let _ = stop_tx.send(true);
@@ -95,7 +114,7 @@ mod tests {
 
     #[test]
     fn hub_shares_protocol_constants() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
         assert_eq!(MAX_WS_FRAME_BYTES, 4 * 1024 * 1024);
     }
 }

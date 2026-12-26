@@ -10,7 +10,10 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use crabeye_proto::{decode, encode, AgentMessage, HubMessage, MAX_WS_FRAME_BYTES};
+use crabeye_proto::{
+    decode, encode, AgentMessage, FirewallChangeResolution, HubMessage,
+    UiServerMessage, MAX_WS_FRAME_BYTES,
+};
 
 use super::{auth_unavailable, bearer, unauthorized, AppState};
 use crate::db::{now_ms, NodeRow};
@@ -55,6 +58,65 @@ fn log_db_err<T>(what: &str, node: &str, r: Result<T, crate::db::DbError>) {
 async fn set_online(st: &AppState, node: &NodeRow, online: bool) -> Result<(), crate::db::DbError> {
     let id = node.id.clone();
     st.db(move |db| db.set_online(&id, online, now_ms())).await
+}
+
+/// What the hub does with an agent's `FirewallResolved` once its audit row
+/// was written (or not).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionDisposition {
+    /// Send `FirewallResolvedAck` (the agent and the helper forget it).
+    pub ack: bool,
+    /// Tell every UI (`FirewallResolved`: banner, countdown closes).
+    pub announce: bool,
+}
+
+/// `write`: the audit row's update; `countdown_cached`: the hub still holds
+/// this change's countdown.
+///
+/// - Written: acked and announced.
+/// - Refused (`Conflict`: the row is already final; `NotFound`: no such row):
+///   acked so the agent forgets it, announced only to close a countdown the
+///   hub still shows for it (B-L1: a late, contradicting resolution is never
+///   broadcast as if the change had just ended).
+/// - Any other error (busy, I/O, a failed task): the row is still pending,
+///   so the UIs hear that the change ended, but no ack: the agent keeps the
+///   resolution and sends it again (B-L2).
+pub fn resolution_disposition(
+    write: &Result<crabeye_proto::AuditEntry, crate::db::DbError>,
+    countdown_cached: bool,
+) -> ResolutionDisposition {
+    use crate::db::DbError;
+    match write {
+        Ok(_) => ResolutionDisposition { ack: true, announce: true },
+        Err(DbError::Conflict(_) | DbError::NotFound(_)) => ResolutionDisposition {
+            ack: true,
+            announce: countdown_cached,
+        },
+        Err(_) => ResolutionDisposition { ack: false, announce: true },
+    }
+}
+
+/// Record a firewall change's resolution on its audit row: finalizes a
+/// pending row, replaces a provisional failure (P3-M1) or a rollback_failed
+/// (G2-L1), otherwise changes nothing (a repeat).
+async fn finalize_firewall_change(
+    st: &AppState,
+    node: &NodeRow,
+    r: FirewallChangeResolution,
+) -> Result<crabeye_proto::AuditEntry, crate::db::DbError> {
+    let id = r.change_id.as_str().to_string();
+    let node_id = node.id.clone();
+    let result = st
+        .db(move |db| db.audit_resolve_firewall_change(&id, &node_id, &r))
+        .await;
+    match &result {
+        Ok(entry) => st.broker.publish(UiServerMessage::Audit(entry.clone())),
+        Err(crate::db::DbError::Conflict(m)) => {
+            tracing::debug!(node = %node.name, "firewall resolution already recorded: {m}");
+        }
+        Err(e) => tracing::warn!(node = %node.name, "could not record a firewall resolution: {e}"),
+    }
+    result
 }
 
 async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
@@ -106,6 +168,7 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel::<HubMessage>();
+    let ack_tx = tx.clone();
     let conn_id = st
         .broker
         .register_agent_with_protocol(&node.id, tx, protocol_version);
@@ -176,6 +239,20 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                     Ok(AgentMessage::ContainerStats(s)) => st.broker.on_stats(&node.id, s),
                     Ok(AgentMessage::StreamError { topic, message }) => {
                         st.broker.on_stream_error(&node.id, topic, message);
+                    }
+                    Ok(AgentMessage::SecuritySnapshot(s)) => st.broker.on_security(&node.id, *s),
+                    Ok(AgentMessage::FirewallPending(p)) => st.broker.on_firewall_pending(&node.id, p),
+                    Ok(AgentMessage::FirewallResolved(r)) => {
+                        let write = finalize_firewall_change(&st, &node, r.clone()).await;
+                        let cached = st.broker.firewall_pending(&node.id).is_some_and(|p| p.change_id == r.change_id);
+                        let d = resolution_disposition(&write, cached);
+                        if d.announce {
+                            st.broker.on_firewall_resolved(&node.id, r.clone());
+                        }
+                        // The agent re-sends until it hears this.
+                        if d.ack {
+                            let _ = ack_tx.send(HubMessage::FirewallResolvedAck { change_id: r.change_id });
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(node = %node.name, "invalid agent frame: {e}");

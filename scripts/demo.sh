@@ -93,7 +93,9 @@ api() { curl -fsS -H "Authorization: Bearer $UI_TOKEN" "$@"; }
 
 # ---- 3. Boot the stack ------------------------------------------------------
 say "Starting crabeye-hub on $HUB_HTTP"
-"$BIN/crabeye-hub" serve --db "$DB" --bind "$BIND" --ui-dist "$ROOT/apps/ui/dist" >"$TMP/hub.log" 2>&1 &
+# --public-ip: the hub's (illustrative) Tailscale address, never banned or denied.
+HUB_PUBLIC_IP="100.85.184.35"
+"$BIN/crabeye-hub" serve --db "$DB" --bind "$BIND" --ui-dist "$ROOT/apps/ui/dist" --public-ip "$HUB_PUBLIC_IP" >"$TMP/hub.log" 2>&1 &
 HUB_PID=$!
 for _ in $(seq 1 100); do
   api -o /dev/null "$HUB_HTTP/api/nodes" 2>/dev/null && break
@@ -124,7 +126,8 @@ if [ -n "$SHOWCASE" ]; then
   SIM="$TMP/sim"
   case "$SIM" in *"'"* | *'"'* | *'\'* | *$'\n'*) die "temp path $SIM cannot be written into TOML safely" ;; esac
   say "Starting crabeye-sim (simulated systemd buses, Docker Engine and journal in $SIM)"
-  "$BIN/crabeye-sim" serve --dir "$SIM" --journalctl-exe "$BIN/crabeye-sim-journalctl" >"$TMP/sim.log" 2>&1 &
+  "$BIN/crabeye-sim" serve --dir "$SIM" --journalctl-exe "$BIN/crabeye-sim-journalctl" \
+    --sectool-exe "$BIN/crabeye-sim-sectool" >"$TMP/sim.log" 2>&1 &
   SIM_PID=$!
   for _ in $(seq 1 150); do
     [ -f "$SIM/ready" ] && break
@@ -145,6 +148,14 @@ hostname = 'vps-showcase'
 os_name = 'Debian GNU/Linux 12 (bookworm)'
 kernel = '6.1.0-28-cloud-amd64'
 tailscale_ip = '100.88.12.34'
+
+# The REAL crabeye-sec-helper, run without sudo against the simulator's
+# Fail2ban / UFW / nft / sshd stand-ins (test config; refused as root).
+[sec_helper]
+mode = 'direct'
+path = '$BIN/crabeye-sec-helper'
+test_config = '$SIM/sec-helper-test.json'
+firewall_confirm_timeout_ms = 10000
 TOML
   say "Starting the showcase crabeye-agent (node vps-showcase)"
   # Only the simulated user bus: never the desktop session's real one.
@@ -213,6 +224,10 @@ if [ -n "$SHOWCASE" ]; then
   │  h. Click a MainPID / container PID: the Processes tab of vps-showcase
   │     highlights the real helper process (nginx, postgres, grafana, ...).
   │  i. Logs: unit journals and container logs stream live.
+  │  j. Security: Fail2ban jails sshd / nginx-http-auth / recidive with bans
+  │     and TTLs, UFW active (default deny, SSH 22 + 2222, a managed and
+  │     foreign rules), Docker's 8080 bypassing UFW. Firewall changes roll
+  │     back after 10 s unless confirmed (real crabeye-sec-helper, no sudo).
   │ Processes and vitals on this node are this host's (real /proc).
   └──────────────────────────────────────────────────────────────────────────
 
@@ -302,6 +317,14 @@ code="$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $UI_TOK
 after="$(api "$HUB_HTTP/api/audit" | grep -o '"id":"' | wc -l | tr -d ' ')"
 [ "$code" = 422 ] && [ "$before" = "$after" ] && check ok "invalid unit name -> 422, nothing audited" || check fail "invalid unit name returned $code (audit rows $before -> $after)"
 
+sec_local="$(node "$ROOT/scripts/showcase-check.mjs" security "ws://$BIND/ws/ui" "$(ticket)" "$NODE_ID" 2>&1 || true)"
+echo "  Security (local-demo) -> $sec_local"
+case "$sec_local" in
+  *'"helper":"Unavailable"'*'"fw":{"state":"Unavailable"'*'"certain_internet":0'* | *'"helper":"Restricted"'*'"fw":{"state":"Restricted"'*'"certain_internet":0'*)
+    check ok "Security topic on local-demo: helper not installed / no rights, firewall unknown, exposure never claims certainty" ;;
+  *) check fail "Security topic on local-demo: $sec_local" ;;
+esac
+
 # ---- Showcase checks (--showcase --check) -------------------------------------
 if [ -n "$SHOWCASE" ]; then
   say "Showcase checks (simulated VPS node vps-showcase, real agent)"
@@ -381,5 +404,85 @@ if [ -n "$SHOWCASE" ]; then
   [ "$n_sc_ok" = 3 ] && [ "$n_sc_denied" = 7 ] && [ "$report" = ok ] \
     && check ok "audit_log for vps-showcase: 3 succeeded + 7 denied, stack restart report persisted" \
     || check fail "showcase audit counts succeeded=$n_sc_ok denied=$n_sc_denied report=$report"
+
+  # ---- Showcase security checks (P3) ------------------------------------------
+  say "Showcase security checks (real crabeye-sec-helper, simulated Fail2ban / UFW / nft / sshd)"
+  SEC_ROOT="$SIM/sec-root"
+  sec_post() { # request-json reason -> "<http code> <body>"
+    local code
+    code="$(curl -sS -o "$TMP/sec-resp.json" -w '%{http_code}' -H "Authorization: Bearer $UI_TOKEN" \
+      -X POST -H 'Content-Type: application/json' -d "{\"request\":$1,\"reason\":\"$2\"}" \
+      "$HUB_HTTP/api/nodes/$SHOWCASE_ID/actions")"
+    printf '%s %s' "$code" "$(cat "$TMP/sec-resp.json")"
+  }
+  row_id() { printf '%s' "$1" | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4; }
+  row_status() { api "$HUB_HTTP/api/audit" | node "$ROOT/scripts/showcase-check.mjs" row "$1"; }
+  wait_row() { # id status seconds
+    local i
+    for i in $(seq 1 $(( $3 * 5 ))); do
+      [ "$(row_status "$1")" = "$2" ] && return 0
+      sleep 0.2
+    done
+    return 1
+  }
+  info="$(api "$HUB_HTTP/api/nodes" | node "$ROOT/scripts/showcase-check.mjs" node-info vps-showcase)"
+  case "$info" in *'"sec_helper":"Available","fail2ban":"Available","firewall":"Available"'*) check ok "vps-showcase reports sec_helper / fail2ban / firewall Available" ;; *) check fail "security capabilities: $info" ;; esac
+  sec="$(node "$ROOT/scripts/showcase-check.mjs" security "ws://$BIND/ws/ui" "$(ticket)" "$SHOWCASE_ID" 2>&1 || true)"
+  echo "  Security (vps-showcase) -> $sec"
+  case "$sec" in *'"f2b":{"state":"Available","ban_times":"Bips","jails":["sshd","nginx-http-auth","recidive"]'*'"sshd:203.0.113.7"'*'"permanent":1'*) check ok "Fail2ban: 3 jails, bans with times from the read-only database (bips), a permanent recidive ban" ;; *) check fail "Fail2ban snapshot" ;; esac
+  case "$sec" in *'"with_ttl":0'*) check fail "no ban with a TTL left" ;; *'"with_ttl":'*) check ok "bans carry a TTL counting down" ;; *) check fail "no TTL data" ;; esac
+  case "$sec" in *'"fw":{"state":"Available","backend":"Ufw","active":true,"default_incoming":"deny","ssh_ports":[22,2222],"ssh_port_source":"SshdT","managed":1,'*'"docker_chains":true'*) check ok "UFW active, default deny, SSH 22 + 2222 from sshd -T, one Crabeye-managed rule, Docker chains seen" ;; *) check fail "firewall status" ;; esac
+  case "$sec" in *'"foreign":0'*|*'"protected":0'*) check fail "foreign / protected rules missing" ;; *'"foreign":'*'"protected":'*) check ok "foreign UFW rules listed, SSH / tailscale0 allows flagged protected" ;; *) check fail "rule flags" ;; esac
+  for cls in DOCKER_BYPASSES_UFW FIREWALL_BLOCKED INTERNET_REACHABLE LOCALHOST_ONLY PRIVATE_NETWORK_ONLY TAILNET_ONLY; do
+    case "$sec" in *"\"$cls\""*) ;; *) missing_cls="${missing_cls:-} $cls" ;; esac
+  done
+  [ -z "${missing_cls:-}" ] && check ok "Effective Exposure reports DOCKER_BYPASSES_UFW, FIREWALL_BLOCKED, INTERNET_REACHABLE, LOCALHOST_ONLY, PRIVATE_NETWORK_ONLY, TAILNET_ONLY" || check fail "exposure classes missing:${missing_cls:-}"
+  r="$(sec_post '{"kind":"BanIp","jail":"sshd","ip":"127.0.0.1"}' 'showcase: try to ban loopback')"; echo "  ban 127.0.0.1 -> $r"
+  case "$r" in *'"status":"denied"'*'loopback'*) check ok "BanIp 127.0.0.1 denied (loopback)" ;; *) check fail "loopback ban not denied" ;; esac
+  r="$(sec_post "{\"kind\":\"BanIp\",\"jail\":\"sshd\",\"ip\":\"$HUB_PUBLIC_IP\"}" "showcase: try to ban the hub")"; echo "  ban $HUB_PUBLIC_IP -> $r"
+  case "$r" in *'"status":"denied"'*'protected address'*) check ok "BanIp of the hub's Tailscale address $HUB_PUBLIC_IP denied" ;; *) check fail "hub ban not denied" ;; esac
+  grep -q 'banip' "$SIM/calls.log" && check fail "a refused ban reached fail2ban-client" || check ok "no banip call reached the simulated fail2ban-client"
+  r="$(sec_post '{"kind":"UnbanIp","jail":"sshd","ip":"203.0.113.7"}' 'showcase: unban')"; echo "  unban 203.0.113.7 -> $r"
+  case "$r" in *'"status":"succeeded"'*) check ok "UnbanIp 203.0.113.7 succeeded" ;; *) check fail "unban not succeeded" ;; esac
+  sec2="$(node "$ROOT/scripts/showcase-check.mjs" security "ws://$BIND/ws/ui" "$(ticket)" "$SHOWCASE_ID" 2>&1 || true)"
+  case "$sec2" in *'"sshd:203.0.113.7"'*) check fail "203.0.113.7 still banned" ;; *'"bans":['*) check ok "203.0.113.7 is gone from the next snapshot" ;; *) check fail "no second snapshot: $sec2" ;; esac
+  r="$(sec_post '{"kind":"AddWhitelist","scope":{"kind":"Global"},"cidr":"198.51.100.0/24"}' 'showcase: whitelist the office')"; echo "  whitelist 198.51.100.0/24 -> $r"
+  wl="$SEC_ROOT/etc/fail2ban/jail.d/99-crabeye-whitelist.local"
+  case "$r" in *'"status":"succeeded"'*) ;; *) r=fail ;; esac
+  [ "$r" != fail ] && head -1 "$wl" 2>/dev/null | grep -q '^# Managed by Crabeye' && grep -q 'addignoreip 198.51.100.0/24' "$SIM/calls.log" \
+    && check ok "AddWhitelist succeeded: managed jail.d file with Crabeye's header, live addignoreip" \
+    || check fail "whitelist add"
+  r="$(sec_post '{"kind":"FirewallChange","change":{"op":"AddRule","rule":{"action":"allow","proto":"tcp","port":{"start":8443,"end":8443},"source":null,"interface":null}}}' 'showcase: open 8443 and confirm')"
+  echo "  allow 8443/tcp -> $r"
+  id1="$(row_id "${r#* }")"
+  case "$r" in "202 "*'"status":"pending"'*'"FirewallPending"'*) check ok "FirewallChange allow 8443/tcp -> 202, row pending with the countdown" ;; *) check fail "8443 apply not 202 pending" ;; esac
+  c="$(sec_post "{\"kind\":\"ConfirmFirewallChange\",\"change_id\":\"$id1\"}" 'showcase: connectivity is fine')"; echo "  confirm $id1 -> $c"
+  case "$c" in "200 "*'"status":"succeeded"'*) ;; *) c=fail ;; esac
+  [ "$c" != fail ] && wait_row "$id1" succeeded 5 && grep -q "crabeye:$id1" "$SEC_ROOT/etc/ufw/user.rules" \
+    && check ok "ConfirmFirewallChange succeeded; the change row is succeeded and the rule stays" \
+    || check fail "confirm flow (row $(row_status "$id1"))"
+  before_sha="$(sha256sum "$SEC_ROOT/etc/ufw/user.rules" | cut -d' ' -f1)"
+  r="$(sec_post '{"kind":"FirewallChange","change":{"op":"AddRule","rule":{"action":"allow","proto":"tcp","port":{"start":9443,"end":9443},"source":null,"interface":null}}}' 'showcase: open 9443 and walk away')"
+  echo "  allow 9443/tcp -> $r"
+  id2="$(row_id "${r#* }")"
+  case "$r" in "202 "*'"status":"pending"'*) ;; *) check fail "9443 apply not 202 pending" ;; esac
+  grep -q "crabeye:$id2" "$SEC_ROOT/etc/ufw/user.rules" && applied=yes || applied=no
+  if wait_row "$id2" rolled_back 25 && [ "$applied" = yes ] && [ "$(sha256sum "$SEC_ROOT/etc/ufw/user.rules" | cut -d' ' -f1)" = "$before_sha" ]; then
+    check ok "unconfirmed allow 9443/tcp rolled back by the dead-man's switch after 10 s: row rolled_back, user.rules byte-identical"
+  else
+    check fail "dead-man rollback (applied=$applied, row $(row_status "$id2"))"
+  fi
+  r="$(sec_post '{"kind":"FirewallChange","change":{"op":"AddRule","rule":{"action":"deny","proto":"tcp","port":{"start":22,"end":22},"source":null,"interface":null}}}' 'showcase: try to deny SSH')"
+  echo "  deny 22/tcp -> $r"
+  case "$r" in "200 "*'"status":"denied"'*'would deny SSH'*) ;; *) r=fail ;; esac
+  [ "$r" != fail ] && ! grep -q 'port 22 ' "$SIM/calls.log" && check ok "FirewallChange deny 22/tcp denied, nothing reached the simulated ufw" || check fail "deny 22 not denied"
+  audit="$(api "$HUB_HTTP/api/audit" | node "$ROOT/scripts/showcase-check.mjs" audit "$SHOWCASE_ID")"
+  sec_rows="$(printf '%s' "$audit" | grep -o '"action_type":"\(Fail2ban\|Firewall\)([a-z-]*)","status":"[a-z_]*"' || true)"
+  n_den="$(printf '%s\n' "$sec_rows" | grep -c '"denied"' || true)"
+  n_ok="$(printf '%s\n' "$sec_rows" | grep -c '"succeeded"' || true)"
+  n_rb="$(printf '%s\n' "$sec_rows" | grep -c '"rolled_back"' || true)"
+  [ "$n_den" = 3 ] && [ "$n_ok" = 4 ] && [ "$n_rb" = 1 ] \
+    && check ok "security audit rows: 3 denied + 4 succeeded + 1 rolled_back (audited before dispatch)" \
+    || check fail "security audit counts denied=$n_den succeeded=$n_ok rolled_back=$n_rb"
 fi
 if [ "$fails" -eq 0 ]; then say "All checks passed"; else die "$fails check(s) failed"; fi

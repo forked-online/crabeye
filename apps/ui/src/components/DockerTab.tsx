@@ -8,8 +8,14 @@ import type { ContainerStats } from "../types/generated/ContainerStats";
 import type { DockerContainerAction } from "../types/generated/DockerContainerAction";
 import type { DockerContainerInfo } from "../types/generated/DockerContainerInfo";
 import type { DockerSnapshot } from "../types/generated/DockerSnapshot";
+import type { ExposureEntry } from "../types/generated/ExposureEntry";
 
 const DOCKER_TOPIC = { kind: "Docker" } as const;
+const SECURITY_TOPIC = { kind: "Security" } as const;
+
+/** Effective Exposure entries that bypass UFW, by `container id/host port`. */
+type Bypass = Map<string, ExposureEntry>;
+const bypassKey = (id: string, hostPort: number) => `${id}/${hostPort}`;
 const VERBS: DockerContainerAction[] = ["start", "stop", "restart"];
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
@@ -37,6 +43,7 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, unavailable 
   const [streamError, setStreamError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
+  const [bypass, setBypass] = useState<Bypass>(() => new Map());
 
   useTopic(streams, nodeId, DOCKER_TOPIC, (m) => {
     if (m.type === "DockerSnapshot") {
@@ -45,6 +52,16 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, unavailable 
     } else if (m.type === "StreamError") {
       setStreamError(m.data.message);
     }
+  });
+
+  // Phase 3: Effective Exposure marks Docker-published ports that go past UFW.
+  useTopic(streams, nodeId, SECURITY_TOPIC, (m) => {
+    if (m.type !== "SecuritySnapshot") return;
+    const next: Bypass = new Map();
+    for (const e of m.data.snapshot.exposure) {
+      if (e.class === "DOCKER_BYPASSES_UFW" && e.subject.kind === "Container") next.set(bypassKey(e.subject.id, e.port), e);
+    }
+    setBypass(next);
   });
 
   const toggle = (id: string) =>
@@ -89,6 +106,7 @@ export function DockerTab({ nodeId, streams, actionsDisabledReason, unavailable 
                 c={c}
                 open={expanded.has(c.id)}
                 disabledReason={actionsDisabledReason}
+                bypass={bypass}
                 onToggle={() => toggle(c.id)}
                 onAction={onAction}
                 onOpenLogs={onOpenLogs}
@@ -205,6 +223,7 @@ function ContainerRow({
   c,
   open,
   disabledReason,
+  bypass,
   onToggle,
   onAction,
   onOpenLogs,
@@ -213,6 +232,7 @@ function ContainerRow({
   c: DockerContainerInfo;
   open: boolean;
   disabledReason: string | null;
+  bypass: Bypass;
   onToggle(): void;
   onAction: Props["onAction"];
   onOpenLogs: Props["onOpenLogs"];
@@ -257,15 +277,23 @@ function ContainerRow({
       </td>
       <td data-label="Ports" className="cell-ports">
         {c.ports.length ? (
-          c.ports.map((p) => (
-            <span
-              key={`${p.proto}-${p.container_port}-${p.host_ip}-${p.host_port}`}
-              className={`port ${p.host_port == null ? "p-none" : `p-${p.exposure ?? "Public"}`}`}
-              title={portLabel(p)}
-            >
-              {portLabel(p)}
-            </span>
-          ))
+          c.ports.map((p) => {
+            const by = p.host_port == null ? undefined : bypass.get(bypassKey(c.id, p.host_port));
+            return (
+              <span
+                key={`${p.proto}-${p.container_port}-${p.host_ip}-${p.host_port}`}
+                className={`port ${p.host_port == null ? "p-none" : `p-${p.exposure ?? "Public"}`}`}
+                title={portLabel(p)}
+              >
+                {portLabel(p)}
+                {by && (
+                  <span className="badge ex-docker port-flag" title={by.reason}>
+                    bypasses UFW
+                  </span>
+                )}
+              </span>
+            );
+          })
         ) : (
           <span className="dim">none</span>
         )}

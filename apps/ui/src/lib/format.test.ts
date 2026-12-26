@@ -17,4 +17,18 @@ describe("describeTarget", () => {
     expect(describeTarget({ kind: "DockerContainer", id: ID, name: "demo-web-1", action: "stop" })).toBe("container=demo-web-1 (4f1c2b3a4d5e)");
     expect(describeTarget({ kind: "DockerStackRestart", project: "demo" })).toBe("stack=demo");
   });
+
+  it("names Phase 3 Fail2ban and firewall targets", () => {
+    expect(describeTarget({ kind: "BanIp", jail: "sshd", ip: "203.0.113.7" })).toBe("ip=203.0.113.7 (jail sshd)");
+    expect(describeTarget({ kind: "UnbanIp", jail: "sshd", ip: "2001:db8::7" })).toBe("ip=2001:db8::7 (jail sshd)");
+    expect(describeTarget({ kind: "AddWhitelist", scope: { kind: "Global" }, cidr: "198.51.100.0/24" })).toBe("whitelist=198.51.100.0/24 (all jails)");
+    expect(describeTarget({ kind: "RemoveWhitelist", scope: { kind: "Jail", jail: "sshd" }, cidr: "198.51.100.0/24" })).toBe("whitelist=198.51.100.0/24 (jail sshd)");
+    const rule = { action: "allow", proto: "tcp", port: { start: 443, end: 443 }, source: null, interface: null } as const;
+    expect(describeTarget({ kind: "FirewallChange", change: { op: "AddRule", rule } })).toBe("firewall: add 'allow proto tcp from any to any port 443'");
+    expect(describeTarget({ kind: "FirewallChange", change: { op: "DeleteRule", rule_id: "ufw:3", rule: { ...rule, action: "deny", port: { start: 6000, end: 6007 }, source: "10.0.0.0/8" } } })).toBe("firewall: delete ufw:3 'deny proto tcp from 10.0.0.0/8 to any port 6000:6007'");
+    expect(describeTarget({ kind: "FirewallChange", change: { op: "SetDefaultIncoming", policy: "deny" } })).toBe("firewall: default incoming deny");
+    expect(describeTarget({ kind: "FirewallChange", change: { op: "AddRule", rule: { action: "allow", proto: "any", port: null, source: null, interface: "tailscale0" } } })).toBe("firewall: add 'allow in on tailscale0 from any to any'");
+    expect(describeTarget({ kind: "ConfirmFirewallChange", change_id: "c-1" })).toBe("firewall change=c-1");
+    expect(describeTarget({ kind: "RollbackFirewallChange", change_id: "c-1" })).toBe("firewall change=c-1");
+  });
 });

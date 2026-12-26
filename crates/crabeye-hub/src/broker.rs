@@ -14,6 +14,11 @@ use crabeye_proto::{
     LogLine, LogSource, ProcessInfo, SocketVisibility, StreamTopic, SystemdUnitsSnapshot,
     UiServerMessage, LOG_INITIAL_TAIL_LINES, MIN_PROTOCOL_PHASE2, PROTOCOL_VERSION,
 };
+use std::net::IpAddr;
+
+use crabeye_proto::{
+    FirewallChangeResolution, FirewallStatus, PendingFirewallChange, ProtectedIps, SecuritySnapshot,
+};
 
 /// Lines kept per active log topic for a UI that subscribes late.
 pub const LOG_REPLAY_LINES: usize = LOG_INITIAL_TAIL_LINES;
@@ -67,6 +72,15 @@ struct Inner {
     unit_cache: HashMap<String, SystemdUnitsSnapshot>,
     docker_cache: HashMap<String, DockerSnapshot>,
     log_replay: HashMap<(String, LogSource), Replay>,
+    security_cache: HashMap<String, SecuritySnapshot>,
+    /// The last countdown per node and when it arrived (late UIs get it with
+    /// `remaining_ms` rewritten).
+    firewall_pending: HashMap<String, (PendingFirewallChange, std::time::Instant)>,
+    /// `None`: [`FIREWALL_PENDING_GRACE`].
+    firewall_pending_grace: Option<std::time::Duration>,
+    next_ui: u64,
+    /// Peer address of every open `/ws/ui` socket (active operators).
+    ui_peers: HashMap<u64, IpAddr>,
 }
 
 impl Inner {
@@ -89,14 +103,18 @@ impl Inner {
             StreamTopic::Logs { source } => {
                 self.log_replay.remove(&(node_id.to_string(), source.clone()));
             }
+            StreamTopic::Security => {
+                self.security_cache.remove(node_id);
+            }
             StreamTopic::ContainerStats { .. } => {}
         }
     }
 
-    /// Phase 2 frames go only to agents that speak protocol 2.
+    /// A topic goes only to agents that speak its protocol (Phase 2 topics
+    /// to protocol >= 2, `Security` to protocol >= 3).
     fn send_topic(&self, node_id: &str, topic: &StreamTopic, enabled: bool) {
         if let Some(agent) = self.agents.get(node_id) {
-            if agent.protocol_version >= MIN_PROTOCOL_PHASE2 {
+            if agent.protocol_version >= topic.min_protocol() {
                 let _ = agent.tx.send(HubMessage::SetStream {
                     topic: topic.clone(),
                     enabled,
@@ -157,7 +175,9 @@ impl Broker {
             let mut topics: Vec<StreamTopic> = inner
                 .topic_subs
                 .iter()
-                .filter(|((n, _), c)| n == node_id && **c > 0)
+                .filter(|((n, t), c)| {
+                    n == node_id && **c > 0 && protocol_version >= t.min_protocol()
+                })
                 .map(|((_, t), _)| t.clone())
                 .collect();
             topics.sort_by_key(|t| serde_json::to_string(t).unwrap_or_default());
@@ -200,6 +220,9 @@ impl Broker {
             inner.unit_cache.remove(node_id);
             inner.docker_cache.remove(node_id);
             inner.log_replay.retain(|(n, _), _| n != node_id);
+            inner.security_cache.remove(node_id);
+            // A pending firewall change stays cached: its audit row waits for
+            // the resolution the agent re-sends after reconnecting.
             true
         } else {
             false
@@ -287,6 +310,12 @@ impl Broker {
                         notice: None,
                     },
                 }),
+            StreamTopic::Security => inner.security_cache.get(node_id).map(|s| {
+                UiServerMessage::SecuritySnapshot {
+                    node_id: node_id.to_string(),
+                    snapshot: s.clone(),
+                }
+            }),
             StreamTopic::ContainerStats { .. } => None,
         }
     }
@@ -470,6 +499,129 @@ impl Broker {
         let _ = self.ui_tx.send(msg);
     }
 
+    /// Phase 3 `Security` topic frame: cached while someone watches, fanned out.
+    pub fn on_security(&self, node_id: &str, snapshot: SecuritySnapshot) {
+        {
+            let mut inner = self.lock();
+            if !inner.subscribed(node_id, &StreamTopic::Security) {
+                return;
+            }
+            inner.security_cache.insert(node_id.to_string(), snapshot.clone());
+        }
+        let _ = self.ui_tx.send(UiServerMessage::SecuritySnapshot {
+            node_id: node_id.to_string(),
+            snapshot,
+        });
+    }
+
+    /// The firewall as the last cached snapshot shows it (no pending part:
+    /// the countdown cache is the hub's truth for that).
+    pub fn cached_firewall(&self, node_id: &str) -> Option<FirewallStatus> {
+        self.lock().security_cache.get(node_id).map(|s| {
+            let mut fw = s.firewall.clone();
+            fw.pending = None;
+            fw
+        })
+    }
+
+    /// How long after its own deadline a cached countdown is kept (G2-L3:
+    /// a lost resolution no longer blocks the node's next change for ever).
+    pub fn set_firewall_pending_grace(&self, grace: std::time::Duration) {
+        self.lock().firewall_pending_grace = Some(grace);
+    }
+
+    fn drop_expired_countdowns(inner: &mut Inner) {
+        let grace = inner.firewall_pending_grace.unwrap_or(FIREWALL_PENDING_GRACE);
+        inner.firewall_pending.retain(|_, (p, at)| {
+            at.elapsed() <= std::time::Duration::from_millis(p.remaining_ms) + grace
+        });
+    }
+
+    /// The countdown of a node's pending change (to every UI socket).
+    pub fn on_firewall_pending(&self, node_id: &str, pending: PendingFirewallChange) {
+        self.lock()
+            .firewall_pending
+            .insert(node_id.to_string(), (pending.clone(), std::time::Instant::now()));
+        let _ = self.ui_tx.send(UiServerMessage::FirewallPending {
+            node_id: node_id.to_string(),
+            pending,
+        });
+    }
+
+    /// The node's pending change with `remaining_ms` as of now.
+    pub fn firewall_pending(&self, node_id: &str) -> Option<PendingFirewallChange> {
+        let mut inner = self.lock();
+        Self::drop_expired_countdowns(&mut inner);
+        let (p, at) = inner.firewall_pending.get(node_id)?;
+        Some(rewrite_remaining(p, *at))
+    }
+
+    /// Every cached countdown, rewritten, for a UI socket that just opened.
+    pub fn firewall_pending_frames(&self) -> Vec<UiServerMessage> {
+        let mut inner = self.lock();
+        Self::drop_expired_countdowns(&mut inner);
+        let mut out: Vec<UiServerMessage> = inner
+            .firewall_pending
+            .iter()
+            .map(|(node, (p, at))| UiServerMessage::FirewallPending {
+                node_id: node.clone(),
+                pending: rewrite_remaining(p, *at),
+            })
+            .collect();
+        out.sort_by_key(|m| match m {
+            UiServerMessage::FirewallPending { node_id, .. } => node_id.clone(),
+            _ => String::new(),
+        });
+        out
+    }
+
+    /// A pending change ended: the countdown closes on every UI.
+    pub fn on_firewall_resolved(&self, node_id: &str, resolution: FirewallChangeResolution) {
+        {
+            let mut inner = self.lock();
+            if inner
+                .firewall_pending
+                .get(node_id)
+                .is_some_and(|(p, _)| p.change_id == resolution.change_id)
+            {
+                inner.firewall_pending.remove(node_id);
+            }
+        }
+        let _ = self.ui_tx.send(UiServerMessage::FirewallResolved {
+            node_id: node_id.to_string(),
+            resolution,
+        });
+    }
+
+    /// Send a frame to the node's live connection (acks); `false` if offline.
+    pub fn send_to_agent(&self, node_id: &str, msg: HubMessage) -> bool {
+        self.lock()
+            .agents
+            .get(node_id)
+            .is_some_and(|a| a.tx.send(msg).is_ok())
+    }
+
+    /// A UI socket opened from `ip`; returns its id for [`Broker::unregister_ui_peer`].
+    pub fn register_ui_peer(&self, ip: IpAddr) -> u64 {
+        let mut inner = self.lock();
+        inner.next_ui += 1;
+        let id = inner.next_ui;
+        inner.ui_peers.insert(id, crabeye_proto::security::canonical_ip(ip));
+        id
+    }
+
+    pub fn unregister_ui_peer(&self, id: u64) {
+        self.lock().ui_peers.remove(&id);
+    }
+
+    /// Peer addresses of the open UI sockets (active operators).
+    pub fn ui_peer_ips(&self) -> Vec<IpAddr> {
+        let mut ips: Vec<IpAddr> = self.lock().ui_peers.values().copied().collect();
+        ips.sort();
+        ips.dedup();
+        ips
+    }
+
     /// Send `ExecuteAction` and return a receiver for the agent's verdict.
     pub fn dispatch(
         &self,
@@ -477,18 +629,38 @@ impl Broker {
         action_id: &str,
         request: ActionRequest,
     ) -> Result<oneshot::Receiver<ActionResult>, BrokerError> {
+        self.dispatch_with(node_id, action_id, request, ProtectedIps::default())
+    }
+
+    /// [`Broker::dispatch`] with the hub's and the operators' addresses, sent
+    /// with security actions (`ExecuteSecurityAction`).
+    pub fn dispatch_with(
+        &self,
+        node_id: &str,
+        action_id: &str,
+        request: ActionRequest,
+        protected_ips: ProtectedIps,
+    ) -> Result<oneshot::Receiver<ActionResult>, BrokerError> {
         let mut inner = self.lock();
         let not_connected = || BrokerError::NotConnected(node_id.to_string());
         let agent = inner.agents.get(node_id).ok_or_else(not_connected)?;
         let conn_id = agent.conn_id;
         let (tx, rx) = oneshot::channel();
-        agent
-            .tx
-            .send(HubMessage::ExecuteAction {
+        // Security actions travel in their own frame (protocol >= 3) with
+        // the hub's and the operators' addresses.
+        let frame = if request.is_security() {
+            HubMessage::ExecuteSecurityAction {
                 action_id: action_id.to_string(),
                 request,
-            })
-            .map_err(|_| not_connected())?;
+                protected_ips: protected_ips.normalized(),
+            }
+        } else {
+            HubMessage::ExecuteAction {
+                action_id: action_id.to_string(),
+                request,
+            }
+        };
+        agent.tx.send(frame).map_err(|_| not_connected())?;
         inner.pending.insert(
             action_id.to_string(),
             Pending {
@@ -512,4 +684,15 @@ impl Broker {
     pub fn cancel(&self, action_id: &str) {
         self.lock().pending.remove(action_id);
     }
+}
+
+/// A cached countdown outlives its deadline by this much (the agent re-sends
+/// it every 5 s and its resolution until acked).
+pub const FIREWALL_PENDING_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn rewrite_remaining(p: &PendingFirewallChange, at: std::time::Instant) -> PendingFirewallChange {
+    let mut p = p.clone();
+    let elapsed = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    p.remaining_ms = p.remaining_ms.saturating_sub(elapsed);
+    p
 }

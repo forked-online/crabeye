@@ -4,6 +4,7 @@ import type { AuditEntry } from "../types/generated/AuditEntry";
 import type { ComposeStack } from "../types/generated/ComposeStack";
 import type { DockerContainerAction } from "../types/generated/DockerContainerAction";
 import type { DockerContainerInfo } from "../types/generated/DockerContainerInfo";
+import type { PendingFirewallChange } from "../types/generated/PendingFirewallChange";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { Signal } from "../types/generated/Signal";
 import type { SystemdUnitAction } from "../types/generated/SystemdUnitAction";
@@ -12,6 +13,25 @@ import { hubStackWaitMs } from "../api/client";
 import { commandLine, scopeLabel } from "../lib/format";
 import { statusClass } from "./AuditLogDrawer";
 import { StackReport } from "./StackReport";
+import { FirewallReport } from "./FirewallReport";
+import { countdownLabel } from "../lib/security";
+import { useCountdown, type PendingView } from "../lib/useNow";
+
+/** The time left on a pending change, inside the dialog (Confirm connectivity / Rollback now). */
+function ModalCountdown({ view }: { view: PendingView }) {
+  const left = useCountdown(view);
+  return (
+    <div className={`modal-countdown ${left <= 10_000 ? "urgent" : ""}`} data-testid="modal-countdown">
+      {left > 0 ? (
+        <>
+          Time left before the agent rolls it back: <b className="mono">{countdownLabel(left)}</b>
+        </>
+      ) : (
+        "The time is up: the agent is rolling the change back."
+      )}
+    </div>
+  );
+}
 
 /** What the operator is about to act on. */
 export type ConfirmTarget =
@@ -24,7 +44,23 @@ export type ConfirmTarget =
       readOnly?: string | null;
     }
   | { kind: "container"; container: DockerContainerInfo; action: DockerContainerAction }
-  | { kind: "stack"; stack: ComposeStack; members: DockerContainerInfo[] };
+  | { kind: "stack"; stack: ComposeStack; members: DockerContainerInfo[] }
+  | {
+      /** Phase 3: Fail2ban and firewall actions, built by the Security tab and the countdown bar. */
+      kind: "security";
+      request: ActionRequest;
+      title: string;
+      meta: string[];
+      placeholder: string;
+      /** A firewall change: it rolls back automatically unless confirmed. */
+      firewall?: boolean;
+      /** Why the guard would refuse it (Confirm disabled). */
+      blocked?: string | null;
+      /** Confirm connectivity / Rollback now: speed matters, the reason starts filled in (still editable, still required). */
+      prefillReason?: string;
+      /** The change's live countdown, shown in the dialog. */
+      countdown?: { pending: PendingFirewallChange; receivedAt: number };
+    };
 
 interface Props {
   nodeName: string;
@@ -137,6 +173,30 @@ function view(target: ConfirmTarget, nodeName: string): View {
         extra: skipped.length ? `${skipped.length} protected container${skipped.length === 1 ? "" : "s"} will be skipped and listed in the report.` : undefined,
       };
     }
+    case "security":
+      return {
+        title: target.title,
+        note:
+          target.request.kind === "ConfirmFirewallChange" || target.request.kind === "RollbackFirewallChange" ? (
+            <>
+              Confirm keeps the change; Rollback restores the rules snapshotted before it. If neither reaches the agent in time, the agent rolls back on its own.
+              Hub records <code>audit_log(pending)</code> prior to dispatch.
+            </>
+          ) : target.firewall ? (
+          <>
+            This change rolls back automatically unless you confirm connectivity before the agent's window closes (60 s by default). The agent snapshots the
+            rules first and enforces the SSH, tailnet and loopback guards. Hub records <code>audit_log(pending)</code> prior to dispatch.
+          </>
+        ) : (
+          <>
+            The hub, the agent and the privileged helper each re-check protected addresses (loopback, tailnet, the hub, your own address) before anything
+            runs. Hub records <code>audit_log(pending)</code> prior to dispatch.
+          </>
+        ),
+        meta: [`Node: ${nodeName}`, ...target.meta],
+        blocked: target.blocked ?? null,
+        placeholder: target.placeholder,
+      };
   }
 }
 
@@ -150,13 +210,16 @@ function request(target: ConfirmTarget, signal: Signal): ActionRequest {
       return { kind: "DockerContainer", id: target.container.id, name: target.container.name, action: target.action };
     case "stack":
       return { kind: "DockerStackRestart", project: target.stack.project };
+    case "security":
+      return target.request;
   }
 }
 
 export function ActionConfirmModal({ nodeName, target, busy, outcome, error = null, unavailableReason = null, focusFallback, onOpenLogs, onConfirm, onClose }: Props) {
   const [signal, setSignal] = useState<Signal>("SIGTERM");
   // Starts empty: the reason is the operator's own words (the hub rejects an empty one).
-  const [reason, setReason] = useState("");
+  // Confirm connectivity / Rollback now start filled in (speed matters); still editable and required.
+  const [reason, setReason] = useState(() => (target.kind === "security" ? (target.prefillReason ?? "") : ""));
   const v = view(target, nodeName);
   const blocked = v.blocked !== null;
   const canSend = !busy && !blocked && !outcome && !unavailableReason && reason.trim().length > 0;
@@ -212,7 +275,8 @@ export function ActionConfirmModal({ nodeName, target, busy, outcome, error = nu
   // Focus moves into the dialog on open and back to whatever opened it on close.
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    dialogRef.current?.querySelector<HTMLElement>("select, input, button")?.focus();
+    if (target.kind === "security" && target.prefillReason && confirmRef.current && !confirmRef.current.disabled) confirmRef.current.focus();
+    else dialogRef.current?.querySelector<HTMLElement>("select, input, button")?.focus();
     return () => {
       // The opener may be gone (its row left the table) or disabled (node offline).
       if (opener?.isConnected && !opener.hasAttribute("disabled")) opener.focus();
@@ -273,6 +337,7 @@ export function ActionConfirmModal({ nodeName, target, busy, outcome, error = nu
             </span>
           ))}
         </div>
+        {target.kind === "security" && target.countdown && !outcome && <ModalCountdown view={target.countdown} />}
         {v.blocked && <div className="prot-note">{v.blocked}</div>}
         {v.extra && !blocked && <div className="modal-note skip-note">{v.extra}</div>}
         {target.kind === "process" && (
@@ -316,6 +381,7 @@ export function ActionConfirmModal({ nodeName, target, busy, outcome, error = nu
             <div className="outcome-body">
               <span className="mono">{outcome.result_message}</span>
               {outcome.report?.kind === "StackRestart" && <StackReport report={outcome.report} />}
+              <FirewallReport report={outcome.report} />
               {outcome.status === "failed" && onOpenLogs && (target.kind === "unit" || target.kind === "container") && (
                 <div className="outcome-hint" data-testid="outcome-logs-hint">
                   <span>Open the {target.kind === "unit" ? "unit's" : "container's"} logs for details.</span>

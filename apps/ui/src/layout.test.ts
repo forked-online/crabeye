@@ -35,4 +35,19 @@ describe("layout CSS contract", () => {
     expect(rule(".cards-sm .port")).toMatch(/white-space:\s*nowrap/);
     expect(css).toMatch(/@media \(pointer: coarse\) \{[^@]*\.chip[^{]*\{[^}]*min-width:\s*44px/);
   });
+
+  it("phones: a jail's banned list spans the whole card and Unban never wraps (P3-M6)", () => {
+    // The sub-row is a 2-column grid row on phones; its one cell sat in one
+    // column (153 of 342 px at 390x844) and "Unban" wrapped.
+    expect(rule(".cards-sm tr.sub-row")).toMatch(/display:\s*block/);
+    expect(rule(".cards-sm tr.sub-row td")).toMatch(/display:\s*block/);
+    expect(rule(".ban-item .btn")).toMatch(/white-space:\s*nowrap/);
+    expect(css).toMatch(/@media \(max-width: 640px\) \{[^@]*\.ban-item \{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto/);
+  });
+
+  it("phones: the Exposure class badges wrap instead of overlapping their neighbour (G3-L1)", () => {
+    // DOCKER_BYPASSES_UFW (nowrap) ran into the "uncertain" badge at 390/360 px.
+    expect(rule(".exp-row .badge")).toMatch(/white-space:\s*normal/);
+    expect(rule(".exp-row .badge")).toMatch(/max-width:\s*100%/);
+  });
 });

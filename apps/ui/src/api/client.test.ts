@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   actionTimeoutMs,
+  FAIL2BAN_ACTION_TIMEOUT_MS,
   CONTAINER_ACTION_TIMEOUT_MS,
   createHubApi,
+  FIREWALL_ACTION_TIMEOUT_MS,
   HUB_RECONNECT_AFTER_MS,
   HUB_SILENT_AFTER_MS,
   hubStackWaitMs,
@@ -301,6 +303,37 @@ describe("live connection (ws-ticket)", () => {
     expect(settled).toBe(false);
     await vi.advanceTimersByTimeAsync(CONTAINER_ACTION_TIMEOUT_MS);
     expect(((await outcome) as Error).message).toMatch(new RegExp(`no answer within ${CONTAINER_ACTION_TIMEOUT_MS / 1000} s`));
+  });
+
+  it("waits 75 s for firewall applies, confirms and rollbacks (the hub waits 70 s, P3-M1); Fail2ban actions wait 35 s (the hub waits 30 s, P3R2-M5)", () => {
+    expect(FIREWALL_ACTION_TIMEOUT_MS).toBe(75_000);
+    const rule = { action: "allow", proto: "tcp", port: { start: 443, end: 443 }, source: null, interface: null } as const;
+    expect(actionTimeoutMs({ kind: "FirewallChange", change: { op: "AddRule", rule } })).toBe(75_000);
+    expect(actionTimeoutMs({ kind: "FirewallChange", change: { op: "SetDefaultIncoming", policy: "deny" } })).toBe(75_000);
+    expect(actionTimeoutMs({ kind: "ConfirmFirewallChange", change_id: "c-1" })).toBe(75_000);
+    expect(actionTimeoutMs({ kind: "RollbackFirewallChange", change_id: "c-1" })).toBe(75_000);
+    // P3R2-M5: Fail2ban actions wait for the helper's whole path (the hub waits 30 s).
+    expect(FAIL2BAN_ACTION_TIMEOUT_MS).toBe(35_000);
+    for (const request of [
+      { kind: "BanIp", jail: "sshd", ip: "203.0.113.7" },
+      { kind: "UnbanIp", jail: "sshd", ip: "203.0.113.7" },
+      { kind: "AddWhitelist", scope: { kind: "Global" }, cidr: "100.64.0.0/10" },
+      { kind: "RemoveWhitelist", scope: { kind: "Global" }, cidr: "100.64.0.0/10" },
+    ] as const) {
+      expect(actionTimeoutMs(request as never)).toBe(35_000);
+    }
+  });
+
+  it("returns the pending row of a 202 firewall apply", async () => {
+    const pendingRow = { id: "chg-1", status: "pending", report: { kind: "FirewallPending", change_id: "chg-1", remaining_ms: 9_800 } };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(pendingRow), { status: 202, headers: { "content-type": "application/json" } })),
+    );
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    const rule = { action: "allow", proto: "tcp", port: { start: 8443, end: 8443 }, source: null, interface: null } as const;
+    const entry = await api.submitAction("n-1", { request: { kind: "FirewallChange", change: { op: "AddRule", rule } }, reason: "r" });
+    expect(entry).toMatchObject({ id: "chg-1", status: "pending", report: { kind: "FirewallPending" } });
   });
 
   it("keeps the short timeout for unit actions", async () => {

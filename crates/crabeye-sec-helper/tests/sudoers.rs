@@ -95,3 +95,23 @@ fn the_readme_creates_the_root_owned_state_directory_before_the_drop_in() {
     let dropin = readme.find("10-sec-helper.conf").expect("drop-in step");
     assert!(mkdir < dropin, "the state directory exists before the agent restarts with the drop-in");
 }
+
+/// SMART through the helper (root inside the agent's sandbox): SATA ioctls
+/// need CAP_SYS_RAWIO and NVMe admin commands CAP_SYS_ADMIN, and sudo cannot
+/// gain a capability the unit's bounding set lacks.
+#[test]
+fn the_drop_in_keeps_the_capabilities_smartctl_needs_and_the_readme_names_smartctl() {
+    let dropin = deploy("systemd/crabeye-agent.service.d/10-sec-helper.conf");
+    let bounding: Vec<&str> = dropin
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("CapabilityBoundingSet="))
+        .flat_map(str::split_whitespace)
+        .collect();
+    for cap in ["CAP_SYS_RAWIO", "CAP_SYS_ADMIN"] {
+        assert!(bounding.contains(&cap), "{cap} in CapabilityBoundingSet {bounding:?}");
+    }
+    let readme = deploy("sudoers/README.md");
+    for want in [crabeye_proto::SMARTCTL_PATH, "CAP_SYS_RAWIO", "CAP_SYS_ADMIN"] {
+        assert!(readme.contains(want), "deploy/sudoers/README.md names {want}");
+    }
+}

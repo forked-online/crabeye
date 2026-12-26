@@ -33,7 +33,7 @@ pub use docker::{
     PROTECTED_CONTAINER_LABEL, CONTAINER_NAME_MAX_LEN, validate_container_name,
 };
 pub use process::{
-    classify_exposure, classify_risk_tier, decode_caps, is_protected_name, CgroupOwner, Exposure,
+    classify_exposure, classify_risk_tier, decode_caps, is_protected_name, is_protected_process, CgroupOwner, Exposure,
     ListeningPort, ProcessInfo, Proto, RiskInputs, RiskTier, SeccompMode, SocketVisibility,
     CAP_NAMES, HIGH_PRIVILEGE_CAPS, PROTECTED_DAEMONS,
 };

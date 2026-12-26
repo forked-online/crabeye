@@ -274,15 +274,36 @@ pub fn classify_risk_tier(inputs: RiskInputs<'_>) -> RiskTier {
     }
 }
 
-/// True when `comm` is one of [`PROTECTED_DAEMONS`] (exact match).
+/// Runtimes and bus/network daemons that carry the whole host (Phase 2 refuses
+/// to stop their units; a raw signal must not bypass that).
+pub const PROTECTED_EXACT_COMMS: &[&str] = &["dockerd", "containerd", "podman", "dbus-daemon"];
+
+/// Prefixes of protected `comm` values. Linux keeps 15 bytes of comm, so
+/// `systemd-journald` is `systemd-journal` and `crabeye-sec-helper` is
+/// `crabeye-sec-hel`: only a prefix match catches them.
+pub const PROTECTED_COMM_PREFIXES: &[&str] = &[
+    "systemd-",
+    "crabeye-",
+    "crabeye_",
+    "containerd-shim",
+    "dbus-broker",
+    "NetworkManager",
+];
+
+/// True when `comm` is one of [`PROTECTED_DAEMONS`] or [`PROTECTED_EXACT_COMMS`],
+/// or starts with one of [`PROTECTED_COMM_PREFIXES`].
 pub fn is_protected_name(comm: &str) -> bool {
     PROTECTED_DAEMONS.contains(&comm)
+        || PROTECTED_EXACT_COMMS.contains(&comm)
+        || PROTECTED_COMM_PREFIXES.iter().any(|p| comm.starts_with(p))
 }
 
 /// True when the process must never be signalled: a protected name, or any
-/// process living in a protected systemd unit's cgroup.
-pub fn is_protected_process(comm: &str, _owner: &CgroupOwner) -> bool {
+/// process living in a protected systemd unit's cgroup (the unit list of
+/// Phase 2: `sshd`, `docker`, `systemd-*`, `crabeye-*`, ...).
+pub fn is_protected_process(comm: &str, owner: &CgroupOwner) -> bool {
     is_protected_name(comm)
+        || matches!(owner, CgroupOwner::Systemd(unit) if crate::systemd::name_protection_reason(unit, &[]).is_some())
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! `SignalProcess` with agent-side guardrails (PID reuse, protected daemons,
 //! kernel threads, self/parent, pid <= 1). No shell is ever involved.
 
-use crabeye_proto::{is_protected_name, ActionRequest, Signal};
+use crabeye_proto::{is_protected_process, CgroupOwner, ActionRequest, Signal};
 use nix::errno::Errno;
 use nix::sys::signal::{kill, Signal as NixSignal};
 use nix::unistd::Pid;
@@ -99,9 +99,10 @@ impl<S: SignalSender> SignalGuard<S> {
                 stat.comm
             ));
         }
-        if is_protected_name(&stat.comm) {
+        let owner = self.fs.read_cgroup(pid).unwrap_or(CgroupOwner::Other(String::new()));
+        if is_protected_process(&stat.comm, &owner) {
             return Verdict::denied(format!(
-                "blocked: protected remote-access daemon '{}' (pid {pid})",
+                "blocked: protected daemon or unit member '{}' (pid {pid})",
                 stat.comm
             ));
         }

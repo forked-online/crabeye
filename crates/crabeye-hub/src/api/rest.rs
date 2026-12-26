@@ -239,6 +239,10 @@ async fn run_action(
                             && matches!(res.report, Some(ActionReport::FirewallPending(_))) =>
                     {
                         let entry = record_firewall_pending(&st, &node_id, &pending.id, res.report).await?;
+                        // The resolution may have overtaken the verdict (B-L3).
+                        if entry.status != ActionStatus::Pending {
+                            return Ok(RunOutcome::Final(Box::new(entry)));
+                        }
                         return Ok(RunOutcome::FirewallPending(Box::new(entry)));
                     }
                     Ok(Ok(res)) if res.status != ActionStatus::Pending => {
@@ -282,8 +286,9 @@ async fn run_action(
 
 /// The agent applied a firewall change and its timer runs: keep the row
 /// pending with the countdown report, cache the countdown (the hub's guard
-/// and late UIs read it) and tell every UI. Runs in the detached task, so a
-/// client that walked away does not skip it.
+/// and late UIs read it) and tell every UI; a row the agent's resolution
+/// already finalized is returned as it is (B-L3). Runs in the detached task,
+/// so a client that walked away does not skip it.
 async fn record_firewall_pending(
     st: &AppState,
     node_id: &str,
@@ -299,7 +304,12 @@ async fn record_firewall_pending(
         .db(move |db| db.audit_attach_report(&rid, &report))
         .await
         .map_err(|e| e.to_string())?;
-    st.broker.on_firewall_pending(node_id, p);
-    st.broker.publish(UiServerMessage::Audit(entry.clone()));
+    // A row the agent's resolution already finalized (it overtook this
+    // verdict) gets no countdown: caching it would refuse the node's next
+    // change and show a dead countdown (B-L3).
+    if entry.status == ActionStatus::Pending {
+        st.broker.on_firewall_pending(node_id, p);
+        st.broker.publish(UiServerMessage::Audit(entry.clone()));
+    }
     Ok(entry)
 }

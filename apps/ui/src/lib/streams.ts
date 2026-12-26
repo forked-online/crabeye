@@ -82,6 +82,9 @@ export class StreamHub {
     };
   }
 
+  /** Skeleton (P4 UI red). */
+  refreshSmart(_nodeId: string): void {}
+
   dispatch(msg: UiServerMessage): boolean {
     const ft = frameTopic(msg);
     if (!ft) return false;

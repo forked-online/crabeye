@@ -4,6 +4,7 @@ import type { NodeSummary } from "../types/generated/NodeSummary";
 import type { StreamTopic } from "../types/generated/StreamTopic";
 import type { UiClientMessage } from "../types/generated/UiClientMessage";
 import type { UiServerMessage } from "../types/generated/UiServerMessage";
+import type { VitalsSample } from "../types/generated/VitalsSample";
 import type { WsTicket } from "../types/generated/WsTicket";
 import { topicKey } from "../lib/streams";
 
@@ -37,12 +38,16 @@ export interface LiveConnection {
    */
   subscribeTopic(nodeId: string, topic: StreamTopic): void;
   unsubscribeTopic(nodeId: string, topic: StreamTopic): void;
+  /** Phase 4 "Check now": ask the node's agent for fresh SMART results (the hub forwards it only for a held Storage topic). */
+  refreshSmart(nodeId: string): void;
   close(): void;
 }
 
 export interface HubApi {
   listNodes(): Promise<NodeSummary[]>;
   listAudit(): Promise<AuditEntry[]>;
+  /** Persisted 10 s vitals rollups of one node from `fromMs` (the sidebar sparklines). */
+  nodeVitals(nodeId: string, fromMs: number): Promise<VitalsSample[]>;
   /** `stackMembers`: how many containers a stack restart will restart (scales the wait). */
   submitAction(nodeId: string, submission: ActionSubmission, opts?: { stackMembers?: number }): Promise<AuditEntry>;
   connect(handlers: LiveHandlers): LiveConnection;
@@ -81,6 +86,9 @@ export const CONTAINER_ACTION_TIMEOUT_MS = 30_000;
  * and the read of the helper's records, P3-M1), so the request may take that long.
  */
 export const FIREWALL_ACTION_TIMEOUT_MS = 75_000;
+
+/** Skeleton (P4 UI red). */
+export const DOCKER_PRUNE_TIMEOUT_MS = 0;
 
 /** How long to wait for the hub's answer to an action (5 s above the hub's own wait). */
 export function actionTimeoutMs(request: ActionSubmission["request"], opts: { stackMembers?: number } = {}): number {
@@ -147,6 +155,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
   return {
     listNodes: () => json<NodeSummary[]>("/api/nodes"),
     listAudit: () => json<AuditEntry[]>("/api/audit?limit=200"),
+    nodeVitals: () => Promise.reject(new Error("not implemented")),
     submitAction: (nodeId, submission, opts) =>
       json<AuditEntry>(
         `/api/nodes/${encodeURIComponent(nodeId)}/actions`,
@@ -285,6 +294,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
           topics.delete(key);
           send({ type: "Unsubscribe", data: { node_id: nodeId, topic: held.topic } });
         },
+        refreshSmart() {},
         close() {
           closed = true;
           if (retry) clearTimeout(retry);

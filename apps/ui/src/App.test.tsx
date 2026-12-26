@@ -15,6 +15,7 @@ function fakeApi() {
     subscribed: [],
     topics: [],
     listNodes: vi.fn(async () => NODES),
+    nodeVitals: vi.fn(async () => []),
     listAudit: vi.fn(async () => [...log].sort((a, b) => b.created_at_ms - a.created_at_ms)),
     submitAction: vi.fn(async (nodeId, submission) => {
       const entry = audit({
@@ -42,6 +43,7 @@ function fakeApi() {
           const i = api.topics.indexOf(`${id} ${topicKey(topic)}`);
           if (i >= 0) api.topics.splice(i, 1);
         },
+        refreshSmart: () => {},
         close: () => {},
       };
     }),
@@ -130,7 +132,7 @@ describe("App", () => {
 
   it("says Connecting before the hub socket has ever opened", async () => {
     const api = fakeApi();
-    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, subscribeTopic: () => {}, unsubscribeTopic: () => {}, close: () => {} }));
+    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, subscribeTopic: () => {}, unsubscribeTopic: () => {}, refreshSmart: () => {}, close: () => {} }));
     render(<App api={api} />);
     await screen.findByTestId("node-card-n-1");
     expect(screen.getByTestId("hub-conn")).toHaveTextContent("Connecting to hub…");
@@ -151,7 +153,7 @@ describe("App", () => {
 
   it("does not claim a live stream before the hub socket has ever opened", async () => {
     const api = fakeApi();
-    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, subscribeTopic: () => {}, unsubscribeTopic: () => {}, close: () => {} }));
+    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, subscribeTopic: () => {}, unsubscribeTopic: () => {}, refreshSmart: () => {}, close: () => {} }));
     render(<App api={api} />);
     await screen.findByTestId("node-card-n-1");
     expect(screen.queryByText(/On-demand stream active/)).toBeNull();
@@ -433,7 +435,7 @@ describe("App", () => {
     api.listNodes = vi.fn(async () => {
       throw Object.assign(new Error("500 could not read the fleet"), { status: 500 });
     });
-    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, subscribeTopic: () => {}, unsubscribeTopic: () => {}, close: () => {} }));
+    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, subscribeTopic: () => {}, unsubscribeTopic: () => {}, refreshSmart: () => {}, close: () => {} }));
     render(<App api={api} />);
     expect(await screen.findByText(/Could not load the fleet from the hub/)).toBeInTheDocument();
     expect(screen.queryByText(/No nodes enrolled yet/)).toBeNull();

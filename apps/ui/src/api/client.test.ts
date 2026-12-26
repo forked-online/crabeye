@@ -3,6 +3,7 @@ import {
   actionTimeoutMs,
   CONTAINER_ACTION_TIMEOUT_MS,
   createHubApi,
+  DOCKER_PRUNE_TIMEOUT_MS,
   FIREWALL_ACTION_TIMEOUT_MS,
   HUB_RECONNECT_AFTER_MS,
   HUB_SILENT_AFTER_MS,
@@ -327,6 +328,22 @@ describe("live connection (ws-ticket)", () => {
     expect(entry).toMatchObject({ id: "chg-1", status: "pending", report: { kind: "FirewallPending" } });
   });
 
+  it("waits 125 s for a Docker prune (the hub waits 120 s for its verdict)", () => {
+    expect(DOCKER_PRUNE_TIMEOUT_MS).toBe(125_000);
+    expect(actionTimeoutMs({ kind: "DockerPrune", targets: ["stopped_containers", "dangling_images", "build_cache"] })).toBe(125_000);
+  });
+
+  it("reads a node's vitals history from the given time, URL-encoded, with the bearer header", async () => {
+    const rows = [{ ts_ms: 1, cpu_pct: 2, load_1m: 0, mem_used_bytes: 1, mem_total_bytes: 2, swap_used_bytes: 0, uptime_secs: 3 }];
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify(rows), { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = createHubApi("http://hub.test", "ce_ui_x");
+    expect(await api.nodeVitals("n 1/x", 1_798_000_000_000)).toEqual(rows);
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe("http://hub.test/api/nodes/n%201%2Fx/vitals?from=1798000000000");
+    expect((init.headers as Record<string, string>).Authorization).toBe("Bearer ce_ui_x");
+  });
+
   it("keeps the short timeout for unit actions", async () => {
     vi.useFakeTimers();
     vi.stubGlobal(
@@ -406,6 +423,16 @@ describe("live connection (ws-ticket)", () => {
       ws.readyState = FakeWebSocket.OPEN;
       ws.onopen?.();
       expect(frames(ws)).toEqual([{ type: "Subscribe", data: { node_id: "n-1", topic: { kind: "SystemdUnits" } } }]);
+      conn.close();
+    });
+
+    it("sends RefreshSmart for a node while the socket is open, and nothing while it is down", async () => {
+      const { conn, ws } = await openLive();
+      conn.refreshSmart("n-1");
+      expect(frames(ws)).toEqual([{ type: "RefreshSmart", data: { node_id: "n-1" } }]);
+      ws.readyState = 3;
+      conn.refreshSmart("n-1");
+      expect(frames(ws)).toHaveLength(1);
       conn.close();
     });
 

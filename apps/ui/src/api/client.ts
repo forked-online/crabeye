@@ -94,6 +94,12 @@ export const FIREWALL_ACTION_TIMEOUT_MS = 75_000;
  */
 export const DOCKER_PRUNE_TIMEOUT_MS = 125_000;
 
+/**
+ * A Fail2ban ban / unban / whitelist change: one helper call (up to 25 s plus
+ * the 2 s kill grace), so the hub waits 30 s for the verdict (P3R2-M5).
+ */
+export const FAIL2BAN_ACTION_TIMEOUT_MS = 35_000;
+
 /** How long to wait for the hub's answer to an action (5 s above the hub's own wait). */
 export function actionTimeoutMs(request: ActionSubmission["request"], opts: { stackMembers?: number } = {}): number {
   switch (request.kind) {
@@ -107,6 +113,11 @@ export function actionTimeoutMs(request: ActionSubmission["request"], opts: { st
       return FIREWALL_ACTION_TIMEOUT_MS;
     case "DockerPrune":
       return DOCKER_PRUNE_TIMEOUT_MS;
+    case "BanIp":
+    case "UnbanIp":
+    case "AddWhitelist":
+    case "RemoveWhitelist":
+      return FAIL2BAN_ACTION_TIMEOUT_MS;
     default:
       return REQUEST_TIMEOUT_MS;
   }

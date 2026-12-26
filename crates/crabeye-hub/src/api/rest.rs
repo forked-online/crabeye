@@ -201,6 +201,10 @@ async fn run_action(
         ActionRequest::FirewallChange { .. }
         | ActionRequest::ConfirmFirewallChange { .. }
         | ActionRequest::RollbackFirewallChange { .. } => st.opts.action_timeout_firewall,
+        ActionRequest::BanIp { .. }
+        | ActionRequest::UnbanIp { .. }
+        | ActionRequest::AddWhitelist { .. }
+        | ActionRequest::RemoveWhitelist { .. } => st.opts.action_timeout_fail2ban,
         _ => st.opts.action_timeout,
     };
     let is_firewall_change = matches!(request, ActionRequest::FirewallChange { .. });

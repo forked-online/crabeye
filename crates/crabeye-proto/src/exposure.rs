@@ -115,6 +115,9 @@ struct Verdict {
     level: Level,
     reason: String,
     rule_ids: Vec<String>,
+    /// `false` when a rule scoped to one interface took part: Crabeye does not
+    /// know which interface the traffic arrives on.
+    certain: bool,
 }
 
 enum Bind {
@@ -185,6 +188,7 @@ fn eval_chain(
     family: IpFamily,
 ) -> Verdict {
     let mut partial: Vec<(Level, &FirewallRule)> = Vec::new();
+    let mut uncertain = false;
     for r in rules {
         let Some(s) = &r.spec else { continue };
         if !s.proto.matches(proto)
@@ -198,6 +202,25 @@ fn eval_chain(
             continue;
         }
         let tailscale = iface == Some(TAILSCALE_INTERFACE);
+        // A rule on one other interface (`in on eth0`, `in on wg0`) says
+        // nothing about the rest: a deny does not decide the verdict, an allow
+        // is only a partial opening; either way the verdict is uncertain (P3R2-M4).
+        let scoped = iface.is_some() && !tailscale;
+        if scoped {
+            uncertain = true;
+            if s.action.blocks() {
+                continue;
+            }
+            let level = if s.from_anywhere() {
+                Some(Level::Internet)
+            } else {
+                s.source.as_ref().and_then(source_level)
+            };
+            if let Some(level) = level {
+                partial.push((level, r));
+            }
+            continue;
+        }
         if s.from_anywhere() && !tailscale {
             if s.action.blocks() {
                 let best = partial.iter().map(|(l, _)| *l).max();
@@ -206,11 +229,13 @@ fn eval_chain(
                         level,
                         reason: format!("open only to {} (then '{}')", names(&partial), r.raw),
                         rule_ids: ids(&partial, Some(r)),
+                        certain: !uncertain,
                     },
                     None => Verdict {
                         level: Level::Blocked,
                         reason: format!("blocked by '{}'", r.raw),
                         rule_ids: vec![r.id.clone()],
+                        certain: !uncertain,
                     },
                 };
             }
@@ -218,6 +243,7 @@ fn eval_chain(
                 level: Level::Internet,
                 reason: format!("allowed from anywhere by '{}'", r.raw),
                 rule_ids: vec![r.id.clone()],
+                certain: !uncertain,
             };
         }
         if s.action.blocks() {
@@ -237,6 +263,7 @@ fn eval_chain(
             level: Level::Internet,
             reason: "the default incoming policy is allow".to_string(),
             rule_ids: vec![],
+            certain: !uncertain,
         };
     }
     match partial.iter().map(|(l, _)| *l).max() {
@@ -244,11 +271,13 @@ fn eval_chain(
             level,
             reason: format!("open only to {}", names(&partial)),
             rule_ids: ids(&partial, None),
+            certain: !uncertain,
         },
         None => Verdict {
             level: Level::Blocked,
             reason: "the default incoming policy blocks it".to_string(),
             rule_ids: vec![],
+            certain: !uncertain,
         },
     }
 }
@@ -308,6 +337,7 @@ fn firewall_verdict(
         level: Level::Internet,
         reason: "no chain filters incoming traffic".to_string(),
         rule_ids: vec![],
+        certain: true,
     })
 }
 
@@ -391,8 +421,8 @@ pub fn classify_listener(
             vec![],
         );
     }
-    let certain = parsed && fw.unparsed_rules == 0 && fw.default_incoming.is_some();
     let v = firewall_verdict(fw, listener.proto, listener.port, &families);
+    let certain = parsed && fw.unparsed_rules == 0 && fw.default_incoming.is_some() && v.certain;
     if docker {
         let would = if v.level == Level::Internet {
             "would allow it anyway".to_string()
@@ -918,6 +948,61 @@ mod tests {
             }
             assert_eq!(e.port, l.port);
             assert_eq!(e.subject, l.subject);
+        }
+    }
+
+    #[test]
+    fn an_interface_scoped_rule_does_not_decide_for_other_interfaces() {
+        // P3R2-M4: `in on wg0` / `in on eth0` rules cover one interface only.
+        let l = proc_listener("0.0.0.0", 3306);
+        // (default, rule, expected class, needle)
+        let cases = [
+            (
+                PAllow,
+                "deny tcp 3306 any wg0",
+                InternetReachable,
+                "default incoming policy is allow",
+            ),
+            (
+                PAllow,
+                "deny tcp 3306 any eth0",
+                InternetReachable,
+                "default incoming policy is allow",
+            ),
+            (
+                PDeny,
+                "deny tcp 3306 any eth0",
+                FirewallBlocked,
+                "default incoming policy blocks",
+            ),
+            (
+                PDeny,
+                "allow tcp 3306 any eth0",
+                InternetReachable,
+                "open only to",
+            ),
+            (
+                PDeny,
+                "allow tcp 3306 any wg0",
+                InternetReachable,
+                "open only to",
+            ),
+            (
+                PDeny,
+                "allow tcp 3306 10.0.0.0/8 eth0",
+                PrivateNetworkOnly,
+                "open only to",
+            ),
+        ];
+        for (i, (default, rule, class, needle)) in cases.iter().enumerate() {
+            let e = classify_listener(&l, Some(&ufw(*default, &[rule])));
+            assert_eq!(e.class, *class, "case {i} {rule}: {}", e.reason);
+            assert!(!e.certain, "case {i} {rule} is uncertain: {}", e.reason);
+            assert!(
+                e.reason.contains(needle),
+                "case {i}: {:?} lacks {needle:?}",
+                e.reason
+            );
         }
     }
 

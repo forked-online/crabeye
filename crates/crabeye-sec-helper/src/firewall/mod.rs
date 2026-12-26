@@ -123,6 +123,11 @@ pub fn read(ctx: &Ctx) -> Read {
     let mut ufw_present = false;
     let mut restricted: Option<String> = None;
     let mut ufw_state = None;
+    // A UFW host whose `ufw status` fails (xtables lock, iptables error,
+    // timeout, refusal) never falls back to nft: iptables-nft answers
+    // `nft -j list ruleset` there, and a change would create a table UFW
+    // does not know (P3R2-M3).
+    let mut ufw_failed: Option<String> = None;
     match ufw(ctx, &tool::argv(["status", "verbose"])) {
         Ok(o) if o.ok() => {
             ufw_present = true;
@@ -133,14 +138,17 @@ pub fn read(ctx: &Ctx) -> Read {
             if denied_text(&o) {
                 restricted = Some(format!("ufw: {}", o.why()));
             }
+            ufw_failed = Some(format!("ufw status failed: {}", o.why()));
         }
         Err(ToolError::Missing(_)) => {}
         Err(ToolError::Denied(m)) => {
             ufw_present = true;
+            ufw_failed = Some(format!("ufw status failed: {m}"));
             restricted = Some(m);
         }
         Err(e) => {
             ufw_present = true;
+            ufw_failed = Some(format!("ufw status failed: {e}"));
             out.status.warnings.push(format!("ufw status: {e}"));
         }
     }
@@ -213,7 +221,7 @@ pub fn read(ctx: &Ctx) -> Read {
                 spec: r.spec.clone(),
             });
         }
-    } else if let Some(rs) = out.ruleset.clone() {
+    } else if let Some(rs) = out.ruleset.clone().filter(|_| ufw_failed.is_none()) {
         out.status.state = ModuleState::Available;
         out.status.backend = FirewallBackend::Nftables;
         let mut any_drop = false;
@@ -272,7 +280,9 @@ pub fn read(ctx: &Ctx) -> Read {
         return out;
     } else {
         out.status.state = ModuleState::Unavailable;
-        out.status.detail = Some(if ufw_present {
+        out.status.detail = Some(if let Some(why) = ufw_failed {
+            why
+        } else if ufw_present {
             "UFW is installed but inactive and nft is not installed".to_string()
         } else if nft_present {
             "nft could not list the ruleset".to_string()
@@ -339,7 +349,7 @@ pub fn ensure_state_dirs(ctx: &Ctx) -> Result<PathBuf, HelperFailure> {
             return Err(err(
                 HelperErrorKind::Failed,
                 format!(
-                    "state directory {} must be a directory owned by uid {euid} that no other user can write                      (install -d -m 0700 -o root -g root {SEC_STATE_DIR}); refusing to use it",
+                    "state directory {} must be a directory owned by uid {euid} that no other user can write (install -d -m 0700 -o root -g root {SEC_STATE_DIR}); refusing to use it",
                     d.display()
                 ),
             ));
@@ -794,7 +804,22 @@ fn verify(ctx: &Ctx, before: &Read, change: &FirewallChange, id: &ChangeId) -> R
             .as_ref()
             .is_some_and(|rs| rs.rules.iter().any(|r| r.table == NFT_MANAGED_TABLE && r.comment.as_deref() == Some(comment.as_str()))),
         (FirewallBackend::Nftables, FirewallChange::DeleteRule { rule_id, .. }) => {
-            !after.status.rules.iter().any(|r| &r.id == rule_id)
+            // By the rule's `crabeye:<id>` comment, not its handle: applying
+            // recreates the table, so every handle is renumbered (P3R2-M2).
+            let handle = rule_id.rsplit(':').next().and_then(|h| h.parse::<u64>().ok());
+            let old_comment = before.ruleset.as_ref().and_then(|rs| {
+                rs.rules
+                    .iter()
+                    .find(|r| r.table == NFT_MANAGED_TABLE && Some(r.handle) == handle)
+                    .and_then(|r| r.comment.clone())
+            });
+            match old_comment {
+                Some(c) => !after
+                    .ruleset
+                    .as_ref()
+                    .is_some_and(|rs| rs.rules.iter().any(|r| r.table == NFT_MANAGED_TABLE && r.comment.as_deref() == Some(c.as_str()))),
+                None => false,
+            }
         }
         (FirewallBackend::Ufw, FirewallChange::SetDefaultIncoming { policy }) => {
             after.status.default_incoming == Some(*policy)

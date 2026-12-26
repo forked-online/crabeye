@@ -56,13 +56,13 @@ Showcase guide: `docs/guides/showcase.md`.
 Round 2 findings are in `reviews/phase3-round2-findings.md`.
 - **P3R2-M1:** fixed in e21d2e4 (tests pass, not re-reviewed). A stale status could re-adopt a change
   that was just confirmed.
-- **P3R2-M2 (open):** on the nftables backend, deleting a managed rule fails unless it is the last
+- **P3R2-M2 (fixed, not re-reviewed):** on the nftables backend, deleting a managed rule fails unless it is the last
   one. Verify by the `crabeye:<id>` comment, not the handle.
-- **P3R2-M3 (open):** a failing `ufw status` makes a UFW host fall back to the nftables backend.
-- **P3R2-M4 (open):** Effective Exposure treats an interface-scoped rule (`in on wg0`) as applying to
+- **P3R2-M3 (fixed, not re-reviewed):** a failing `ufw status` makes a UFW host fall back to the nftables backend.
+- **P3R2-M4 (fixed, not re-reviewed):** Effective Exposure treats an interface-scoped rule (`in on wg0`) as applying to
   every interface.
-- **P3R2-M5 (open):** Fail2ban actions keep the hub's 10 s wait while the helper may take 20 s.
-- The cheap round 2 lows listed there, and the KNOWN-GAPS lows.
+- **P3R2-M5 (fixed, not re-reviewed; late-result replacement left in KNOWN-GAPS):** Fail2ban actions keep the hub's 10 s wait while the helper may take 20 s.
+- The cheap round 2 lows (A-L5, G3-L1, G3-L2) are fixed; the rest are in KNOWN-GAPS. Red d23ba0b, green 24570b6.
 - Then Gate 2 and Gate 3 until two clean passes, then Gate 4.
 
 ### Phase 4 (#15): reviews not done

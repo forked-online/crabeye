@@ -149,4 +149,13 @@ describe("App: dead-man's switch countdown (E78, E61)", () => {
     expect(within(dialog).getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
     expect(dialog).toHaveTextContent(/already ended.*Rolled back: no confirmation arrived in time/);
   });
+
+  it("the Rollback dialog speaks in the future tense before anything is dispatched (G3-L2)", async () => {
+    const { api } = await boot();
+    api.push(pendingFrame());
+    fireEvent.click(screen.getByRole("button", { name: "Rollback now" }));
+    const dialog = screen.getByRole("dialog", { name: "Confirm Rollback" });
+    expect(dialog).toHaveTextContent("Rolls the change back now: the previous rules are restored");
+    expect(dialog).not.toHaveTextContent(/Rolled back/);
+  });
 });

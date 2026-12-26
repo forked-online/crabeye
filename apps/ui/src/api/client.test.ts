@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   actionTimeoutMs,
+  FAIL2BAN_ACTION_TIMEOUT_MS,
   CONTAINER_ACTION_TIMEOUT_MS,
   createHubApi,
   DOCKER_PRUNE_TIMEOUT_MS,
@@ -305,15 +306,23 @@ describe("live connection (ws-ticket)", () => {
     expect(((await outcome) as Error).message).toMatch(new RegExp(`no answer within ${CONTAINER_ACTION_TIMEOUT_MS / 1000} s`));
   });
 
-  it("waits 75 s for firewall applies, confirms and rollbacks (the hub waits 70 s, P3-M1); Fail2ban keeps the short timeout", () => {
+  it("waits 75 s for firewall applies, confirms and rollbacks (the hub waits 70 s, P3-M1); Fail2ban actions wait 35 s (the hub waits 30 s, P3R2-M5)", () => {
     expect(FIREWALL_ACTION_TIMEOUT_MS).toBe(75_000);
     const rule = { action: "allow", proto: "tcp", port: { start: 443, end: 443 }, source: null, interface: null } as const;
     expect(actionTimeoutMs({ kind: "FirewallChange", change: { op: "AddRule", rule } })).toBe(75_000);
     expect(actionTimeoutMs({ kind: "FirewallChange", change: { op: "SetDefaultIncoming", policy: "deny" } })).toBe(75_000);
     expect(actionTimeoutMs({ kind: "ConfirmFirewallChange", change_id: "c-1" })).toBe(75_000);
     expect(actionTimeoutMs({ kind: "RollbackFirewallChange", change_id: "c-1" })).toBe(75_000);
-    expect(actionTimeoutMs({ kind: "BanIp", jail: "sshd", ip: "203.0.113.7" })).toBe(REQUEST_TIMEOUT_MS);
-    expect(actionTimeoutMs({ kind: "AddWhitelist", scope: { kind: "Global" }, cidr: "100.64.0.0/10" })).toBe(REQUEST_TIMEOUT_MS);
+    // P3R2-M5: Fail2ban actions wait for the helper's whole path (the hub waits 30 s).
+    expect(FAIL2BAN_ACTION_TIMEOUT_MS).toBe(35_000);
+    for (const request of [
+      { kind: "BanIp", jail: "sshd", ip: "203.0.113.7" },
+      { kind: "UnbanIp", jail: "sshd", ip: "203.0.113.7" },
+      { kind: "AddWhitelist", scope: { kind: "Global" }, cidr: "100.64.0.0/10" },
+      { kind: "RemoveWhitelist", scope: { kind: "Global" }, cidr: "100.64.0.0/10" },
+    ] as const) {
+      expect(actionTimeoutMs(request as never)).toBe(35_000);
+    }
   });
 
   it("returns the pending row of a 202 firewall apply", async () => {

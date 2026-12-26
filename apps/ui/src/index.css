@@ -323,6 +323,7 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
 .ex-local { background: var(--slate-bg); border-color: var(--slate-b); color: #cbd5e1; }
 .ex-unknown, .ex-uncertain { background: transparent; border: 1px dashed var(--amber-b); color: var(--amber); }
 .ex-uncertain { margin-left: 4px; }
+.exp-row .badge { white-space: normal; max-width: 100%; overflow-wrap: anywhere; text-align: left; }
 .chip.ex-chip { background: var(--surface); }
 .chip.ex-chip.on { box-shadow: inset 0 0 0 1px currentColor; }
 .chip.ex-internet { color: var(--red); } .chip.ex-docker { color: #fb923c; } .chip.ex-private { color: var(--violet); }

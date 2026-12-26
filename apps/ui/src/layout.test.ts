@@ -44,4 +44,10 @@ describe("layout CSS contract", () => {
     expect(rule(".ban-item .btn")).toMatch(/white-space:\s*nowrap/);
     expect(css).toMatch(/@media \(max-width: 640px\) \{[^@]*\.ban-item \{[^}]*grid-template-columns:\s*minmax\(0, 1fr\) auto/);
   });
+
+  it("phones: the Exposure class badges wrap instead of overlapping their neighbour (G3-L1)", () => {
+    // DOCKER_BYPASSES_UFW (nowrap) ran into the "uncertain" badge at 390/360 px.
+    expect(rule(".exp-row .badge")).toMatch(/white-space:\s*normal/);
+    expect(rule(".exp-row .badge")).toMatch(/max-width:\s*100%/);
+  });
 });

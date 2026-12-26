@@ -748,6 +748,33 @@ fn the_hub_waits_longer_for_a_firewall_action_than_the_agent_can_take() {
 }
 
 #[tokio::test]
+async fn a_fail2ban_action_outlives_the_generic_wait() {
+    // P3R2-M5: BanIp/UnbanIp/AddWhitelist/RemoveWhitelist ran with the generic
+    // 10 s wait while the helper may take 20 s (+ the agent's margin): audit
+    // "timed out" for a change that completes. They wait for the helper's
+    // whole path; the generic wait is shortened here to see which one applies.
+    let hub = start_hub_with(HubOptions {
+        action_timeout: Duration::from_millis(300),
+        ..HubOptions::default()
+    })
+    .await;
+    let mut agent = fake_agent(&hub).await;
+    let task = post(&hub, ActionRequest::BanIp { jail: sshd(), ip: "203.0.113.9".parse().expect("ip") }, None);
+    let (id, _, _) = next_security_action(&mut agent).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    send(&mut agent, &reply(&id, ActionStatus::Succeeded, "banned 203.0.113.9", None)).await;
+    let (_, entry) = task.await.expect("join");
+    assert_eq!(entry.status, ActionStatus::Succeeded, "{entry:?}");
+}
+
+#[test]
+fn the_hub_waits_longer_for_a_fail2ban_action_than_the_helper_can_take() {
+    use crabeye_proto::sec_helper::{SEC_HELPER_KILL_GRACE_MS, SEC_HELPER_TIMEOUT_MS};
+    let wait = HubOptions::default().action_timeout_fail2ban;
+    assert!(wait >= Duration::from_millis(SEC_HELPER_TIMEOUT_MS + SEC_HELPER_KILL_GRACE_MS + 3_000), "{wait:?}");
+}
+
+#[tokio::test]
 async fn a_resolution_the_database_refused_is_acked_but_never_announced() {
     // B-L1 (P3R2-M1's false broadcast): a resolution for a row that is
     // already final (Conflict) or for no row at all (NotFound) is acked so the

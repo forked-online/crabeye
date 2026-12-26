@@ -4,6 +4,7 @@ import { App } from "./App";
 import { audit } from "./test/fixtures";
 import { fakeApi } from "./test/fakeApi";
 import { pruneReport, storageSnapshot } from "./test/storageFixtures";
+import type { VitalsSample } from "./types/generated/VitalsSample";
 
 const STORAGE = { kind: "Storage" } as const;
 
@@ -97,3 +98,65 @@ describe("App: Storage & SMART tab", () => {
     expect(screen.getByRole("button", { name: "Prune…" })).toBeDisabled();
   });
 });
+
+describe("App: fleet sidebar history", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    window.location.hash = "";
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it("reads each node's last 15 minutes of vitals, two requests at a time, and again after a reconnect", async () => {
+    const many = Array.from({ length: 6 }, (_, i) => ({ ...NODES_TEMPLATE(i) }));
+    const api = fakeApi(many);
+    const pending: (() => void)[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    api.nodeVitals = vi.fn(
+      () =>
+        new Promise<VitalsSample[]>((resolve) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          pending.push(() => {
+            inFlight -= 1;
+            resolve([]);
+          });
+        }),
+    );
+    const before = Date.now();
+    render(<App api={api} />);
+    await screen.findByTestId("node-card-n-0");
+    await waitFor(() => expect(api.nodeVitals).toHaveBeenCalledTimes(2));
+    const [id, from] = (api.nodeVitals as ReturnType<typeof vi.fn>).mock.calls[0] as [string, number];
+    expect(id).toBe("n-0");
+    expect(from).toBeGreaterThanOrEqual(before - 15 * 60_000 - 1000);
+    expect(from).toBeLessThanOrEqual(Date.now() - 15 * 60_000 + 1000);
+    // Each answer lets the next node go; never more than two at once.
+    while (pending.length) {
+      pending.shift()!();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    await waitFor(() => expect(api.nodeVitals).toHaveBeenCalledTimes(6));
+    while (pending.length) {
+      pending.shift()!();
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    expect(maxInFlight).toBe(2);
+    api.drop();
+    api.reopen();
+    await waitFor(() => expect((api.nodeVitals as ReturnType<typeof vi.fn>).mock.calls.length).toBeGreaterThan(6));
+    while (pending.length) pending.shift()!();
+  });
+});
+
+function NODES_TEMPLATE(i: number) {
+  return {
+    id: `n-${i}`,
+    name: `node-${i}`,
+    online: true,
+    last_seen_ms: 1,
+    host_info: null,
+    capabilities: null,
+    latest_vitals: null,
+  };
+}

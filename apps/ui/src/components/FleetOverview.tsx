@@ -1,6 +1,7 @@
 import type { ModuleState } from "../types/generated/ModuleState";
 import type { NodeCapabilities } from "../types/generated/NodeCapabilities";
 import type { NodeSummary } from "../types/generated/NodeSummary";
+import type { VitalsSample } from "../types/generated/VitalsSample";
 import { formatUptime, gib } from "../lib/format";
 import type { PendingView } from "../lib/useNow";
 import { CountdownChip } from "./FirewallCountdown";
@@ -15,6 +16,10 @@ interface Props {
   loadFailed?: boolean;
   /** Phase 3: pending firewall changes per node (a counting chip on the card). */
   pending?: Record<string, PendingView>;
+  /** Phase 4: persisted vitals per node (sidebar sparklines). Skeleton (P4 UI red). */
+  history?: Record<string, { rows: VitalsSample[]; error: string | null }>;
+  /** The time the sparkline window ends at (tests); default now. */
+  now?: number;
 }
 
 const MODULES: { label: string; key: keyof NodeCapabilities; name: string }[] = [

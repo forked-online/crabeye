@@ -65,3 +65,6 @@
   - The log sheet of a unit with no journal entries says "Waiting for log lines…" forever (no "no entries" state). Once, autoscroll paused itself after a socket drop (not reproduced).
   - Start stays enabled on running units/containers and Stop on exited ones (the agent answers with a no-op).
   - Opening the Audit drawer closes an open log panel; a `#token=…&tab=…&node=…` link drops `tab` and `node` after sign-in.
+
+## Phase 4 (Epic #11)
+- Docker df is mapped from the Engine API 1.52+ `/system/df` shape that bollard 0.22 decodes (`ImageUsage`/`ContainerUsage`/`VolumeUsage`/`BuildCacheUsage` + `Items`). An older Engine answering the legacy shape (`LayersSize`, `Images`, `Containers`, ...) would show zero categories and no candidates; the prune itself does not depend on df. Related, pre-existing since Phase 2: the bollard client pins API version 1.57 without negotiation, so an Engine older than API 1.57 may refuse requests ("client version is too new"); verify on the VPS's Docker version and add `negotiate_version` if needed.

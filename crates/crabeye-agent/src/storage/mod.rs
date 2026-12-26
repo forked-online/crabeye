@@ -150,9 +150,17 @@ impl StorageModule {
 
     /// The df for a snapshot: cached for `df_every` unless a reclaim ran since.
     async fn docker_usage(&self) -> Option<crabeye_proto::DockerDiskUsage> {
-        self.docker.as_ref()?;
-        let _ = &self.df_cache;
-        todo!("P4-M3 StorageModule::docker_usage")
+        let docker = self.docker.as_ref()?;
+        let generation = crate::docker::reclaim::generation();
+        if let Some((at, g, df)) = self.df_cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *g == generation && at.elapsed() < self.df_every {
+                return Some(df.clone());
+            }
+        }
+        let df = crate::docker::reclaim::disk_usage(docker).await;
+        *self.df_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::time::Instant::now(), generation, df.clone()));
+        Some(df)
     }
 
     /// SMART through this helper.

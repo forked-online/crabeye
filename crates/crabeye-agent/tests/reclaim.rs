@@ -143,8 +143,8 @@ async fn df_maps_every_category_and_the_candidates() {
     assert_eq!(
         candidates,
         vec![
-            ("created-one", false),
             ("crabeye-backup", true),
+            ("created-one", false),
             ("db-snapshot", true),
             ("dead-one", false),
             ("linked", true),

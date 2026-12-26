@@ -363,6 +363,17 @@ prune at a time per agent; a second waits).
   fresh df and a Storage snapshot (and a Docker topic snapshot) are sent.
 - No unused-network prune: networks hold no disk space (decision D7).
 
+As built (P4-M3): bollard 0.22 decodes `/system/df` in the Engine API 1.52+ shape (`ImageUsage`,
+`ContainerUsage`, `VolumeUsage`, `BuildCacheUsage` with `ActiveCount`/`TotalCount`/`TotalSize`/
+`Reclaimable`), so the category totals are the Engine's own and the per-image and per-container rows
+come from `Items` (`verbose=true`); an older Engine's legacy df shape is not mapped (KNOWN-GAPS).
+The Engine methods are named `disk_usage`, `inspect_sized`, `delete_stopped_container`,
+`reclaim_dangling_images` and `reclaim_build_cache` so the scan's `prune_` rule holds. Protection
+is checked against every listed name and link alias plus the fresh inspect's name, with the fresh
+labels and the listed labels (either protects). One reclaim runs at a time per agent process; after
+each run a generation counter makes the Storage snapshot re-read df at once (otherwise df is cached
+60 s) and running Storage topics are woken.
+
 ### 6.3 Why not `/containers/prune`
 
 `POST /containers/prune` filters only by `until` and `label`/`label!`. `label!=crabeye.protected`
@@ -604,21 +615,21 @@ needs only the contract; the UI needs the hub frames; M5 needs all.
 | E51 | SMART cache: second snapshot within 10 min runs no smartctl | A,D | cached result, `calls.log` unchanged | M3/M5 | A done `agent smart::results_are_cached_for_the_ttl_standby_included` |
 | E52 | RefreshSmart twice within 60 s | A,H,D | second does not run smartctl; hub forwards at most 1/10 s | M3/M4/M5 | A done `agent smart::check_now_respects_the_60_second_floor`, `the_topic_reads_smart_and_sends_the_results` |
 | E53 | SmartRead while a firewall apply holds the state lock | S | not blocked (no lock) | M3 | S done `sec-helper smart::a_smart_read_never_waits_for_the_state_lock` |
-| E54 | df maps images/containers/volumes/build cache incl. dangling and shared cache | A,D | categories as section 6.1 | M3/M5 | |
-| E55 | df when Docker is Unavailable / Restricted / not configured | A | `docker` Some(state) / None | M3 | |
+| E54 | df maps images/containers/volumes/build cache incl. dangling and shared cache | A,D | categories as section 6.1 | M3/M5 | A done `agent reclaim::df_maps_every_category_and_the_candidates` |
+| E55 | df when Docker is Unavailable / Restricted / not configured | A | `docker` Some(state) / None | M3 | A done `agent reclaim::df_without_docker_carries_the_state` |
 | E56 | prune targets: empty, duplicate, `volumes`, `unused_images`, not a list | P,H | 422 / decode refused, no audit row | M1/M4 | P done `hostile_prune_requests_do_not_decode`, `targets_have_stable_wire_names_and_no_volume_target` |
-| E57 | prune run order whatever the request order | P,A | containers → dangling images → build cache | M1/M3 | P done `target_lists_are_validated_and_ordered`, `docker_prune_label_floor_and_lane` |
-| E58 | stopped `crabeye-*` container | A,D | skipped_protected, still there | M3/M5 | |
-| E59 | stopped container with `crabeye.protected=true` / `Crabeye.Protected=yes` / `=false` | A,D | kept / kept / removed | M3/M5 | |
-| E60 | stopped container named in `extra_protected_containers` (or by a link alias) | A | kept | M3 | |
-| E61 | container started between list and remove (fresh inspect running, or 409) | A | skipped_not_stopped, never forced | M3 | |
-| E62 | paused / restarting container | A | not a candidate | M3 | |
-| E63 | container removed meanwhile (404) | A | ignored | M3 | |
-| E64 | one removal fails (500) | A | failed entry, other targets still run, status failed | M3 | P done `report_status_rule` (status rule) |
-| E65 | image used by a stopped container / running container | A,D | never deleted (dangling filter, Engine rule) | M3/M5 | |
-| E66 | volumes never touched (no `/volumes*` call, `v=false`) | A,D | asserted on the fake Engine and `calls.log` | M3/M5 | |
-| E67 | source scan: forbidden calls, exactly-once exceptions, option literal, no `force: true` | A | test fails on any violation | M3 | |
-| E68 | two prunes at once | A | serialized by the mutex | M3 | |
+| E57 | prune run order whatever the request order | P,A | containers → dangling images → build cache | M1/M3 | P done `target_lists_are_validated_and_ordered`, `docker_prune_label_floor_and_lane`; A done `agent reclaim::the_run_order_is_fixed_whatever_the_request_order` |
+| E58 | stopped `crabeye-*` container | A,D | skipped_protected, still there | M3/M5 | A done `agent reclaim::a_prune_removes_only_unprotected_stopped_containers_and_dangling_images` |
+| E59 | stopped container with `crabeye.protected=true` / `Crabeye.Protected=yes` / `=false` | A,D | kept / kept / removed | M3/M5 | A done (same test: `crabeye.protected=true` and `Crabeye.Protected=yes` kept, `=false` removed) |
+| E60 | stopped container named in `extra_protected_containers` (or by a link alias) | A | kept | M3 | A done (same test: `vault` in the extra list and the link alias `/web/crabeye-cache` kept) |
+| E61 | container started between list and remove (fresh inspect running, or 409) | A | skipped_not_stopped, never forced | M3 | A done `agent reclaim::a_container_that_started_meanwhile_is_skipped_never_forced` |
+| E62 | paused / restarting container | A | not a candidate | M3 | A done (prune and df tests: paused/restarting are not candidates) |
+| E63 | container removed meanwhile (404) | A | ignored | M3 | A done `agent reclaim::a_container_removed_meanwhile_is_ignored` |
+| E64 | one removal fails (500) | A | failed entry, other targets still run, status failed | M3 | P done `report_status_rule` (status rule); A done `agent reclaim::one_failure_is_recorded_and_the_other_targets_still_run` |
+| E65 | image used by a stopped container / running container | A,D | never deleted (dangling filter, Engine rule) | M3/M5 | A done (prune test: the dangling image a kept stopped container uses, the running container's image and a tagged rollback image all stay) |
+| E66 | volumes never touched (no `/volumes*` call, `v=false`) | A,D | asserted on the fake Engine and `calls.log` | M3/M5 | A done (prune tests: DELETE with v/force/link false, no `/volumes` or `/networks` request, fake allowlist clean) |
+| E67 | source scan: forbidden calls, exactly-once exceptions, option literal, no `force: true` | A | test fails on any violation | M3 | A done `agent docker::only_allowlisted_docker_calls_exist_in_the_agent` (plan 6.4 exactly) |
+| E68 | two prunes at once | A | serialized by the mutex | M3 | A done `agent reclaim::two_prunes_at_once_run_one_after_the_other` |
 | E69 | prune report summary/status/totals (nothing to do, all protected, failures) | P | as documented | M1 | P done `report_summary_names_what_was_removed_and_kept`, `report_totals_saturate`, `report_status_rule` |
 | E70 | DockerPrune is not a security action; floor 4 | P,H | ExecuteAction; protocol-3 agent → failed "agent too old", no dispatch | M1/M4 | P done `docker_prune_label_floor_and_lane` |
 | E71 | audit pending before dispatch; report persisted; 120 s wait | H | pending row first, `result_report_json` set | M4 | |

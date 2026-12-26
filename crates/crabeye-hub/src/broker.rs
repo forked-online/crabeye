@@ -522,6 +522,9 @@ impl Broker {
         })
     }
 
+    /// How long after its own deadline a cached countdown is kept.
+    pub fn set_firewall_pending_grace(&self, _grace: std::time::Duration) {}
+
     /// The countdown of a node's pending change (to every UI socket).
     pub fn on_firewall_pending(&self, node_id: &str, pending: PendingFirewallChange) {
         self.lock()

@@ -647,4 +647,102 @@ async fn the_startup_sweep_leaves_live_firewall_changes_to_their_resolution() {
         .expect("finalized by the resolution");
     assert_eq!(e.status, ActionStatus::RolledBack, "{e:?}");
     assert_eq!(e.report, Some(ActionReport::FirewallResolution(res)));
+
+    // The aged row the sweep failed still takes a late resolution (P3-M1).
+    let late = FirewallChangeResolution {
+        change_id: ChangeId::parse(&ids[2]).expect("id"),
+        change: allow(7443),
+        outcome: FirewallChangeOutcome::RolledBackAgentRestart,
+        message: "rolled back (the agent restarted); previous rules restored".into(),
+        finished_at_ms: 8_000,
+    };
+    send(&mut agent, &AgentMessage::FirewallResolved(late.clone())).await;
+    let e = row_when(&hub, &ids[2], Duration::from_secs(3), |e| e.status == ActionStatus::RolledBack)
+        .await
+        .expect("a late resolution replaces the sweep's failure");
+    assert_eq!(e.report, Some(ActionReport::FirewallResolution(late)));
+}
+
+#[tokio::test]
+async fn a_resolution_replaces_a_hub_timeout_and_a_failed_rollback_but_never_a_real_verdict() {
+    // P3-M1: the hub waited 30 s, less than the agent's path (status + apply
+    // + lock wait); the row was finalized "timed out" while the change was
+    // applied, and the later FirewallResolved hit Conflict and was dropped.
+    // G2-L1: a sweeper success after rollback_failed was dropped the same way.
+    let hub = start_hub_with(HubOptions {
+        action_timeout_firewall: Duration::from_millis(300),
+        hub_ips: vec!["203.0.113.250".parse().expect("ip")],
+        ..HubOptions::default()
+    })
+    .await;
+    let mut agent = fake_agent(&hub).await;
+    let task = post(&hub, ActionRequest::FirewallChange { change: allow(8443) }, None);
+    let (id, _, _) = next_security_action(&mut agent).await;
+    let (_, entry) = task.await.expect("join");
+    assert_eq!(entry.status, ActionStatus::Failed);
+    assert!(entry.result_message.as_deref().unwrap_or_default().contains("timed out"), "{entry:?}");
+    // The agent applied it after all (countdown), then it was confirmed.
+    let res = FirewallChangeResolution {
+        change_id: ChangeId::parse(&id).expect("id"),
+        change: allow(8443),
+        outcome: FirewallChangeOutcome::Confirmed,
+        message: "confirmed: the change is kept".into(),
+        finished_at_ms: 9_000,
+    };
+    send(&mut agent, &AgentMessage::FirewallResolved(res.clone())).await;
+    let e = row_when(&hub, &id, Duration::from_secs(3), |e| e.status == ActionStatus::Succeeded)
+        .await
+        .expect("the resolution replaces the hub's timeout");
+    assert_eq!(e.report, Some(ActionReport::FirewallResolution(res.clone())));
+    assert!(e.result_message.as_deref().unwrap_or_default().contains("timed out"), "the earlier note is kept: {e:?}");
+
+    // rollback_failed, then the sweeper's restore: replaced.
+    let task = post(&hub, ActionRequest::FirewallChange { change: allow(9443) }, None);
+    let (id2, _, _) = next_security_action(&mut agent).await;
+    let failed = FirewallChangeResolution {
+        change_id: ChangeId::parse(&id2).expect("id"),
+        change: allow(9443),
+        outcome: FirewallChangeOutcome::RollbackFailed,
+        message: "rollback failed: manual check needed".into(),
+        finished_at_ms: 10_000,
+    };
+    send(&mut agent, &reply(&id2, ActionStatus::Failed, "apply failed", Some(ActionReport::FirewallResolution(failed.clone())))).await;
+    let (_, entry) = task.await.expect("join");
+    assert_eq!(entry.status, ActionStatus::Failed);
+    let swept = FirewallChangeResolution { outcome: FirewallChangeOutcome::RolledBackBySweeper, message: "restored by the sweeper".into(), finished_at_ms: 11_000, ..failed.clone() };
+    send(&mut agent, &AgentMessage::FirewallResolved(swept.clone())).await;
+    let e = row_when(&hub, &id2, Duration::from_secs(3), |e| e.status == ActionStatus::RolledBack)
+        .await
+        .expect("the sweeper's restore replaces rollback_failed");
+    assert_eq!(e.report, Some(ActionReport::FirewallResolution(swept)));
+
+    // A final verdict stays: a repeat, a denied row, another node's row.
+    let again = FirewallChangeResolution { outcome: FirewallChangeOutcome::RolledBackTimeout, ..res };
+    send(&mut agent, &AgentMessage::FirewallResolved(again)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows = audit_rows(&hub).await;
+    assert_eq!(rows.iter().find(|r| r.id == id).map(|r| r.status), Some(ActionStatus::Succeeded));
+    let (_, denied) = post(&hub, ActionRequest::FirewallChange { change: deny(22) }, None).await.expect("join");
+    assert_eq!(denied.status, ActionStatus::Denied);
+    let bogus = FirewallChangeResolution {
+        change_id: ChangeId::parse(&denied.id).expect("id"),
+        change: deny(22),
+        outcome: FirewallChangeOutcome::Confirmed,
+        message: "confirmed".into(),
+        finished_at_ms: 12_000,
+    };
+    send(&mut agent, &AgentMessage::FirewallResolved(bogus)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let rows = audit_rows(&hub).await;
+    assert_eq!(rows.iter().find(|r| r.id == denied.id).map(|r| r.status), Some(ActionStatus::Denied), "a denial is never replaced");
+}
+
+#[test]
+fn the_hub_waits_longer_for_a_firewall_action_than_the_agent_can_take() {
+    // P3-M1: status + apply (each up to the agent's helper wait plus the kill
+    // grace) + the pending-list read after a timeout, plus a margin.
+    use crabeye_proto::sec_helper::{SEC_HELPER_KILL_GRACE_MS, SEC_HELPER_TIMEOUT_MS};
+    let per_call = SEC_HELPER_TIMEOUT_MS + SEC_HELPER_KILL_GRACE_MS;
+    let wait = HubOptions::default().action_timeout_firewall;
+    assert!(wait >= Duration::from_millis(2 * per_call + 10_000), "{wait:?}");
 }

@@ -60,22 +60,46 @@ async fn set_online(st: &AppState, node: &NodeRow, online: bool) -> Result<(), c
     st.db(move |db| db.set_online(&id, online, now_ms())).await
 }
 
+/// What the hub does with an agent's `FirewallResolved` once its audit row
+/// was written (or not).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionDisposition {
+    /// Send `FirewallResolvedAck` (the agent and the helper forget it).
+    pub ack: bool,
+    /// Tell every UI (`FirewallResolved`: banner, countdown closes).
+    pub announce: bool,
+}
+
+/// `write`: the audit row's update; `countdown_cached`: the hub still holds
+/// this change's countdown.
+pub fn resolution_disposition(
+    _write: &Result<crabeye_proto::AuditEntry, crate::db::DbError>,
+    _countdown_cached: bool,
+) -> ResolutionDisposition {
+    ResolutionDisposition { ack: true, announce: true }
+}
+
 /// Record a firewall change's resolution on its audit row: finalizes a
 /// pending row, replaces a provisional failure (P3-M1) or a rollback_failed
 /// (G2-L1), otherwise changes nothing (a repeat).
-async fn finalize_firewall_change(st: &AppState, node: &NodeRow, r: FirewallChangeResolution) {
+async fn finalize_firewall_change(
+    st: &AppState,
+    node: &NodeRow,
+    r: FirewallChangeResolution,
+) -> Result<crabeye_proto::AuditEntry, crate::db::DbError> {
     let id = r.change_id.as_str().to_string();
     let node_id = node.id.clone();
     let result = st
         .db(move |db| db.audit_resolve_firewall_change(&id, &node_id, &r))
         .await;
-    match result {
-        Ok(entry) => st.broker.publish(UiServerMessage::Audit(entry)),
+    match &result {
+        Ok(entry) => st.broker.publish(UiServerMessage::Audit(entry.clone())),
         Err(crate::db::DbError::Conflict(m)) => {
             tracing::debug!(node = %node.name, "firewall resolution already recorded: {m}");
         }
         Err(e) => tracing::warn!(node = %node.name, "could not record a firewall resolution: {e}"),
     }
+    result
 }
 
 async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
@@ -202,11 +226,16 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                     Ok(AgentMessage::SecuritySnapshot(s)) => st.broker.on_security(&node.id, *s),
                     Ok(AgentMessage::FirewallPending(p)) => st.broker.on_firewall_pending(&node.id, p),
                     Ok(AgentMessage::FirewallResolved(r)) => {
-                        finalize_firewall_change(&st, &node, r.clone()).await;
-                        st.broker.on_firewall_resolved(&node.id, r.clone());
-                        // Acknowledged even when the row was already final: the
-                        // agent re-sends until it hears this.
-                        let _ = ack_tx.send(HubMessage::FirewallResolvedAck { change_id: r.change_id });
+                        let write = finalize_firewall_change(&st, &node, r.clone()).await;
+                        let cached = st.broker.firewall_pending(&node.id).is_some_and(|p| p.change_id == r.change_id);
+                        let d = resolution_disposition(&write, cached);
+                        if d.announce {
+                            st.broker.on_firewall_resolved(&node.id, r.clone());
+                        }
+                        // The agent re-sends until it hears this.
+                        if d.ack {
+                            let _ = ack_tx.send(HubMessage::FirewallResolvedAck { change_id: r.change_id });
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(node = %node.name, "invalid agent frame: {e}");

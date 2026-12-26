@@ -746,3 +746,105 @@ fn the_hub_waits_longer_for_a_firewall_action_than_the_agent_can_take() {
     let wait = HubOptions::default().action_timeout_firewall;
     assert!(wait >= Duration::from_millis(2 * per_call + 10_000), "{wait:?}");
 }
+
+#[tokio::test]
+async fn a_resolution_the_database_refused_is_acked_but_never_announced() {
+    // B-L1 (P3R2-M1's false broadcast): a resolution for a row that is
+    // already final (Conflict) or for no row at all (NotFound) is acked so the
+    // agent forgets it, but no UI is told a change ended.
+    let hub = start_hub().await;
+    let mut agent = fake_agent(&hub).await;
+    let mut ui = ui_connect(&hub).await;
+    let task = post(&hub, ActionRequest::FirewallChange { change: allow(8443) }, None);
+    let (id, _, _) = next_security_action(&mut agent).await;
+    let p = pending(&id, allow(8443), 60_000);
+    send(&mut agent, &reply(&id, ActionStatus::Pending, "applied", Some(ActionReport::FirewallPending(p)))).await;
+    assert_eq!(task.await.expect("join").0, 202);
+    let res = FirewallChangeResolution {
+        change_id: ChangeId::parse(&id).expect("id"),
+        change: allow(8443),
+        outcome: FirewallChangeOutcome::Confirmed,
+        message: "confirmed: the change is kept".into(),
+        finished_at_ms: 5_000,
+    };
+    send(&mut agent, &AgentMessage::FirewallResolved(res.clone())).await;
+    let first = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_secs(3), |m| matches!(m, UiServerMessage::FirewallResolved { .. })).await;
+    assert!(first.is_some(), "the accepted resolution is announced");
+    assert!(recv_until::<HubMessage, _>(&mut agent, Duration::from_secs(3), |m| matches!(m, HubMessage::FirewallResolvedAck { .. })).await.is_some());
+
+    // A late, contradicting one (a zombie's "rollback failed"): Conflict.
+    let zombie = FirewallChangeResolution {
+        outcome: FirewallChangeOutcome::RollbackFailed,
+        message: "rollback failed: manual check needed (no pending firewall change)".into(),
+        finished_at_ms: 9_000,
+        ..res.clone()
+    };
+    send(&mut agent, &AgentMessage::FirewallResolved(zombie)).await;
+    let ack = recv_until::<HubMessage, _>(&mut agent, Duration::from_secs(3), |m| matches!(m, HubMessage::FirewallResolvedAck { .. })).await;
+    assert!(ack.is_some(), "acked so the agent stops re-sending");
+    // One for a change the hub never saw: NotFound.
+    let unknown = FirewallChangeResolution {
+        change_id: ChangeId::parse("7d0e2a11-5b6c-4d7e-8f90-a1b2c3d4e5f6").expect("id"),
+        ..res.clone()
+    };
+    send(&mut agent, &AgentMessage::FirewallResolved(unknown)).await;
+    assert!(recv_until::<HubMessage, _>(&mut agent, Duration::from_secs(3), |m| matches!(m, HubMessage::FirewallResolvedAck { .. })).await.is_some());
+    let none = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_millis(700), |m| matches!(m, UiServerMessage::FirewallResolved { .. })).await;
+    assert!(none.is_none(), "no UI hears of a resolution the database refused: {none:?}");
+    let row = audit_rows(&hub).await.into_iter().find(|r| r.id == id).expect("row");
+    assert_eq!(row.status, ActionStatus::Succeeded);
+}
+
+#[test]
+fn a_resolution_is_acked_only_when_the_database_settled_it() {
+    // B-L2: busy / I/O errors leave the row pending; without an ack the agent
+    // keeps the resolution and sends it again.
+    use crabeye_hub::api::agent_ws::{resolution_disposition, ResolutionDisposition};
+    use crabeye_hub::db::DbError;
+    let busy: Result<AuditEntry, DbError> = Err(DbError::Sqlite(rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+        Some("database is locked".into()),
+    )));
+    assert_eq!(resolution_disposition(&busy, true), ResolutionDisposition { ack: false, announce: true });
+    let task: Result<AuditEntry, DbError> = Err(DbError::Task("cancelled".into()));
+    assert!(!resolution_disposition(&task, false).ack);
+    let conflict: Result<AuditEntry, DbError> = Err(DbError::Conflict("final".into()));
+    assert_eq!(resolution_disposition(&conflict, false), ResolutionDisposition { ack: true, announce: false });
+    // A countdown still cached for it must close on the UIs.
+    assert_eq!(resolution_disposition(&conflict, true), ResolutionDisposition { ack: true, announce: true });
+    let missing: Result<AuditEntry, DbError> = Err(DbError::NotFound("x".into()));
+    assert_eq!(resolution_disposition(&missing, false), ResolutionDisposition { ack: true, announce: false });
+}
+
+#[tokio::test]
+async fn a_countdown_for_a_row_already_final_is_neither_cached_nor_announced() {
+    // B-L3: the resolution overtook the apply's Pending verdict (a fast
+    // rollback); recording the countdown afterwards must not bring it back.
+    let hub = start_hub().await;
+    let mut agent = fake_agent(&hub).await;
+    let mut ui = ui_connect(&hub).await;
+    let task = post(&hub, ActionRequest::FirewallChange { change: allow(8443) }, None);
+    let (id, _, _) = next_security_action(&mut agent).await;
+    let res = FirewallChangeResolution {
+        change_id: ChangeId::parse(&id).expect("id"),
+        change: allow(8443),
+        outcome: FirewallChangeOutcome::RolledBackByOperator,
+        message: "rolled back".into(),
+        finished_at_ms: 5_000,
+    };
+    send(&mut agent, &AgentMessage::FirewallResolved(res)).await;
+    assert!(row_when(&hub, &id, Duration::from_secs(3), |e| e.status == ActionStatus::RolledBack).await.is_some());
+    let p = pending(&id, allow(8443), 60_000);
+    send(&mut agent, &reply(&id, ActionStatus::Pending, "applied", Some(ActionReport::FirewallPending(p)))).await;
+    let (_, entry) = task.await.expect("join");
+    assert_eq!(entry.status, ActionStatus::RolledBack, "{entry:?}");
+    let frame = recv_until::<UiServerMessage, _>(&mut ui, Duration::from_millis(700), |m| matches!(m, UiServerMessage::FirewallPending { .. })).await;
+    assert!(frame.is_none(), "no countdown for a final row: {frame:?}");
+    let mut late = ui_connect(&hub).await;
+    let frame = recv_until::<UiServerMessage, _>(&mut late, Duration::from_millis(500), |m| matches!(m, UiServerMessage::FirewallPending { .. })).await;
+    assert!(frame.is_none(), "nothing cached: {frame:?}");
+    // The next change is dispatched, not refused as "awaiting confirmation".
+    let _next = post(&hub, ActionRequest::FirewallChange { change: allow(9443) }, None);
+    let (_, req, _) = next_security_action(&mut agent).await;
+    assert!(matches!(req, ActionRequest::FirewallChange { .. }));
+}

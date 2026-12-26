@@ -32,6 +32,16 @@ struct Fake {
     calls: Mutex<Vec<HelperOp>>,
     answer: Answer,
     confirm_delay: Duration,
+    /// The records the default answers keep (P3R2-M1: the pending list and
+    /// the status agree with what the default apply / confirm / rollback /
+    /// ack did, as the real helper's do).
+    records: Mutex<Records>,
+}
+
+#[derive(Default)]
+struct Records {
+    pending: Vec<PendingFirewallChange>,
+    resolved: Vec<FirewallChangeResolution>,
 }
 
 fn outcome(cause: RollbackCause) -> FirewallChangeOutcome {
@@ -110,7 +120,33 @@ impl Fake {
             calls: Mutex::new(Vec::new()),
             answer,
             confirm_delay: Duration::ZERO,
+            records: Mutex::new(Records::default()),
         })
+    }
+
+    /// The default answer, kept in the records like the real helper.
+    fn default_with_records(&self, op: &HelperOp) -> Result<HelperResult, CallError> {
+        let mut rec = self.records.lock().expect("lock");
+        let ans = default_answer(op);
+        match (op, &ans) {
+            (HelperOp::FirewallApply { .. }, Ok(HelperResult::Applied(p))) => rec.pending.push(p.clone()),
+            (HelperOp::FirewallConfirm { .. } | HelperOp::FirewallRollback { .. }, Ok(HelperResult::Resolved(r))) => {
+                rec.pending.retain(|p| p.change_id != r.change_id);
+                rec.resolved.retain(|x| x.change_id != r.change_id);
+                rec.resolved.push(r.clone());
+            }
+            (HelperOp::FirewallAck { change_id }, _) => rec.resolved.retain(|r| &r.change_id != change_id),
+            (HelperOp::FirewallPendingList, _) => {
+                return Ok(HelperResult::PendingList { pending: rec.pending.clone(), resolved: rec.resolved.clone() })
+            }
+            (HelperOp::FirewallStatus, _) => {
+                let mut s = fw_status(&[22]);
+                s.pending = rec.pending.first().cloned();
+                return Ok(HelperResult::Firewall(s));
+            }
+            _ => {}
+        }
+        ans
     }
 
     fn calls(&self) -> Vec<HelperOp> {
@@ -133,7 +169,7 @@ impl SecHelper for Fake {
             if matches!(op, HelperOp::FirewallConfirm { .. }) && !self.confirm_delay.is_zero() {
                 tokio::time::sleep(self.confirm_delay).await;
             }
-            (self.answer)(&op, n).unwrap_or_else(|| default_answer(&op))
+            (self.answer)(&op, n).unwrap_or_else(|| self.default_with_records(&op))
         })
     }
 }
@@ -412,6 +448,7 @@ async fn confirm_and_deadline_racing_resolve_exactly_once() {
         calls: Mutex::new(Vec::new()),
         answer: Box::new(|_, _| None),
         confirm_delay: Duration::from_millis(300),
+        records: Mutex::new(Records::default()),
     });
     let dm = deadman(fake.clone());
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -865,6 +902,11 @@ async fn an_outcome_that_cannot_be_read_blocks_changes_until_a_snapshot_reconcil
     let fake = Fake::with(Box::new(|op, n| match op {
         HelperOp::FirewallApply { .. } => Some(Err(timed_out())),
         HelperOp::FirewallPendingList if n <= 2 => Some(Err(timed_out())),
+        // The helper's list agrees with its status (P3R2-M1: the agent
+        // adopts only what a fresh read of the list shows).
+        HelperOp::FirewallPendingList => {
+            Some(Ok(HelperResult::PendingList { pending: vec![pending(ID, 40_000, 60_000)], resolved: vec![] }))
+        }
         HelperOp::FirewallStatus => {
             let mut s = fw_status(&[22]);
             s.pending = Some(pending(ID, 40_000, 60_000));
@@ -899,6 +941,9 @@ async fn a_pending_record_the_agent_does_not_know_is_adopted_and_rolls_back() {
             let mut s = fw_status(&[22]);
             s.pending = Some(pending(ID, 0, 60_000));
             Some(Ok(HelperResult::Firewall(s)))
+        }
+        HelperOp::FirewallPendingList => {
+            Some(Ok(HelperResult::PendingList { pending: vec![pending(ID, 0, 60_000)], resolved: vec![] }))
         }
         _ => None,
     }));

@@ -87,8 +87,12 @@ export const CONTAINER_ACTION_TIMEOUT_MS = 30_000;
  */
 export const FIREWALL_ACTION_TIMEOUT_MS = 75_000;
 
-/** Skeleton (P4 UI red). */
-export const DOCKER_PRUNE_TIMEOUT_MS = 0;
+/**
+ * A Docker prune (stopped containers one by one, then dangling images and
+ * build cache): the hub waits 120 s for the agent's verdict
+ * (`DOCKER_PRUNE_WAIT_MS`), so the request may take that long.
+ */
+export const DOCKER_PRUNE_TIMEOUT_MS = 125_000;
 
 /** How long to wait for the hub's answer to an action (5 s above the hub's own wait). */
 export function actionTimeoutMs(request: ActionSubmission["request"], opts: { stackMembers?: number } = {}): number {
@@ -101,6 +105,8 @@ export function actionTimeoutMs(request: ActionSubmission["request"], opts: { st
     case "ConfirmFirewallChange":
     case "RollbackFirewallChange":
       return FIREWALL_ACTION_TIMEOUT_MS;
+    case "DockerPrune":
+      return DOCKER_PRUNE_TIMEOUT_MS;
     default:
       return REQUEST_TIMEOUT_MS;
   }
@@ -155,7 +161,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
   return {
     listNodes: () => json<NodeSummary[]>("/api/nodes"),
     listAudit: () => json<AuditEntry[]>("/api/audit?limit=200"),
-    nodeVitals: () => Promise.reject(new Error("not implemented")),
+    nodeVitals: (nodeId, fromMs) => json<VitalsSample[]>(`/api/nodes/${encodeURIComponent(nodeId)}/vitals?from=${Math.floor(fromMs)}`),
     submitAction: (nodeId, submission, opts) =>
       json<AuditEntry>(
         `/api/nodes/${encodeURIComponent(nodeId)}/actions`,
@@ -294,7 +300,11 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
           topics.delete(key);
           send({ type: "Unsubscribe", data: { node_id: nodeId, topic: held.topic } });
         },
-        refreshSmart() {},
+        refreshSmart(nodeId) {
+          // Not queued while the socket is down: the next snapshot after a
+          // reconnect is fresh anyway, and a late check would surprise.
+          send({ type: "RefreshSmart", data: { node_id: nodeId } });
+        },
         close() {
           closed = true;
           if (retry) clearTimeout(retry);

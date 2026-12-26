@@ -767,6 +767,13 @@ async fn a_fail2ban_action_outlives_the_generic_wait() {
     assert_eq!(entry.status, ActionStatus::Succeeded, "{entry:?}");
 }
 
+#[test]
+fn the_hub_waits_longer_for_a_fail2ban_action_than_the_helper_can_take() {
+    use crabeye_proto::sec_helper::{SEC_HELPER_KILL_GRACE_MS, SEC_HELPER_TIMEOUT_MS};
+    let wait = HubOptions::default().action_timeout_fail2ban;
+    assert!(wait >= Duration::from_millis(SEC_HELPER_TIMEOUT_MS + SEC_HELPER_KILL_GRACE_MS + 3_000), "{wait:?}");
+}
+
 #[tokio::test]
 async fn a_resolution_the_database_refused_is_acked_but_never_announced() {
     // B-L1 (P3R2-M1's false broadcast): a resolution for a row that is

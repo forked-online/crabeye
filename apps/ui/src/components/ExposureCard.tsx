@@ -101,7 +101,7 @@ export function ExposureCard({ entries, truncated, firewallUnknown, onPid, onCon
                       {info.label}
                     </span>
                     {!e.certain && (
-                      <span className="badge ex-uncertain" title="The firewall has rules Crabeye cannot read, or its state is unknown: check by hand">
+                      <span className="badge ex-uncertain" title="The firewall has rules Crabeye cannot read, a rule limited to one interface, or its state is unknown: check by hand">
                         uncertain
                       </span>
                     )}

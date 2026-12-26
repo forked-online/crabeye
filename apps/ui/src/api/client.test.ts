@@ -305,7 +305,7 @@ describe("live connection (ws-ticket)", () => {
     expect(((await outcome) as Error).message).toMatch(new RegExp(`no answer within ${CONTAINER_ACTION_TIMEOUT_MS / 1000} s`));
   });
 
-  it("waits 75 s for firewall applies, confirms and rollbacks (the hub waits 70 s, P3-M1); Fail2ban keeps the short timeout", () => {
+  it("waits 75 s for firewall applies, confirms and rollbacks (the hub waits 70 s, P3-M1); Fail2ban actions wait 35 s (the hub waits 30 s, P3R2-M5)", () => {
     expect(FIREWALL_ACTION_TIMEOUT_MS).toBe(75_000);
     const rule = { action: "allow", proto: "tcp", port: { start: 443, end: 443 }, source: null, interface: null } as const;
     expect(actionTimeoutMs({ kind: "FirewallChange", change: { op: "AddRule", rule } })).toBe(75_000);

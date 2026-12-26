@@ -54,6 +54,8 @@ pub struct HubOptions {
     pub vitals_retention_ms: i64,
     /// Firewall apply / confirm / rollback ([`firewall_action_timeout`]).
     pub action_timeout_firewall: Duration,
+    /// Fail2ban ban / unban / whitelist ([`fail2ban_action_timeout`]).
+    pub action_timeout_fail2ban: Duration,
     /// The hub's own addresses (its bound address, `--public-ip`): passed
     /// with every security action and never banned or denied.
     pub hub_ips: Vec<std::net::IpAddr>,
@@ -82,6 +84,7 @@ impl Default for HubOptions {
             fleet_push_every: Duration::from_secs(2),
             vitals_retention_ms: 7 * 24 * 60 * 60 * 1000,
             action_timeout_firewall: firewall_action_timeout(),
+            action_timeout_fail2ban: fail2ban_action_timeout(),
             hub_ips: Vec::new(),
             shutdown_grace: Duration::from_secs(10),
         }
@@ -111,6 +114,15 @@ pub fn firewall_action_timeout() -> Duration {
     };
     let per_call = SEC_HELPER_TIMEOUT_MS + SEC_HELPER_KILL_GRACE_MS;
     Duration::from_millis(2 * per_call + SEC_HELPER_RECONCILE_TIMEOUT_MS + 6_000)
+}
+
+/// How long the hub waits for a Fail2ban action's verdict (P3R2-M5): one
+/// helper call, up to its wait plus the kill grace, plus a margin. 30 s with
+/// the defaults (the generic 10 s ended the row "timed out" for a ban that
+/// then completed).
+pub fn fail2ban_action_timeout() -> Duration {
+    use crabeye_proto::sec_helper::{SEC_HELPER_KILL_GRACE_MS, SEC_HELPER_TIMEOUT_MS};
+    Duration::from_millis(SEC_HELPER_TIMEOUT_MS + SEC_HELPER_KILL_GRACE_MS + 3_000)
 }
 
 /// The audit message of a row the startup sweep finalizes (R4-L1).

@@ -113,7 +113,7 @@ export function rollbackChangeTarget(view: PendingView): SecurityTarget {
     kind: "security",
     title: "Confirm Rollback",
     request: { kind: "RollbackFirewallChange", change_id: view.pending.change_id },
-    meta: [`Change: ${describeFirewallChange(view.pending.change)}`, `Change id: ${view.pending.change_id}`, `Result: ${outcomeText("rolled_back_by_operator")}`],
+    meta: [`Change: ${describeFirewallChange(view.pending.change)}`, `Change id: ${view.pending.change_id}`, "Result: Rolls the change back now: the previous rules are restored"],
     placeholder: "Why roll it back?",
     prefillReason: "Rolling the change back from the Crabeye UI",
     countdown: view,

@@ -103,6 +103,16 @@ state. If the agent dies and never comes back, only the sweeper
 restores the change; without the timer that case needs a manual
 `/usr/local/libexec/crabeye-sec-helper --sweep`.
 
+Each helper run bounds itself (20 s, lock wait included; a firewall change is
+applied only with enough of that left to restore it). The agent waits 25 s,
+then sends SIGTERM (sudo relays it; the helper stops its tool and exits) and
+SIGKILL 2 s later, so no helper is left running. If an apply got no answer,
+the agent reads the helper's records: an applied change is adopted (its
+countdown and rollback work as usual), and every 10 s snapshot reconciles with
+the helper (a change the agent does not know is adopted or rolled back; a
+restore the sweeper made is reported). Records are written atomically; an
+unreadable record counts as a pending change whose time is up.
+
 ## Agent config
 
 ```

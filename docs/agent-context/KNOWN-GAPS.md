@@ -72,3 +72,18 @@
   - Modal text breaks mid-word (container names, `UnitInactive`) with `overflow-wrap: anywhere`; `break-word`, with `anywhere` only for long tokens, would read better.
   - A `#token=` that is not first in the hash is ignored and stays in the URL.
   - Single Docker container actions are bounded by the hub's 25 s wait, not by an agent-side deadline like unit actions (R4-L2 covers systemd only).
+- **Phase 3 review round 1 (fixed: P3-B1..B4, P3-M1..M6; lows G2-L1, G2-L3, G2-L6, G2-L10, G2-L11, G3-L3, G3-L5, G3-L7, G3-L9). Deferred lows (owner's rule) and what the fixes leave open**:
+  - Hub loss during an in-flight apply binds the change to no session, so it rolls back at its deadline, not at once (G2-L2).
+  - Adding a managed rule identical to a foreign UFW rule may relabel the foreign one as Crabeye's (G2-L4); UFW deny rules Crabeye prepends also hit `tailscale0`/tailnet sources (the nft preamble prevents that; UFW has no equivalent, G2-L5).
+  - The agent's own hub address is captured from plain TCP connections only, not TLS (G2-L7).
+  - The README overstates protection against a compromised `crabeye` user: it can confirm its own changes (600 s helper maximum), open the firewall within the guards, and with `NoNewPrivileges=no` setuid binaries work in the agent's sandbox; `/run` is writable for root there, wider than sudo/xtables need (G2-L8). Decision record: the helper stays in the agent's namespace (ADR addendum); a socket-activated root unit would remove this.
+  - About two sudo invocations per 10 s show in the sudo log (`Defaults!CRABEYE_SEC !log_allowed` would quiet them, G2-L9).
+  - A per-jail whitelist remove can drop an address still listed globally from the live jail; a partial live-apply failure is audited FAILED although the file was written (G2-L12).
+  - The countdown bar shows only for the selected node (other nodes get the fleet-card chip, G2-L13); after an automatic rollback focus goes to `<body>` (G3-L1); the Exposure container link switches tabs without highlighting (G3-L2); the live region speaks every second of the last 10 s (G3-L4); a rule-chip highlight never clears (G3-L6); showcase sshd bans read "overdue" about 8 minutes after start and the recidive time has no date (G3-L8).
+  - A pending firewall change row of a node that never comes back stays pending until a hub restart more than 15 minutes later fails it (the startup sweep; a late resolution still replaces that failure).
+  - `/etc/default/ufw` is restored in place (write, truncate, fsync) when its directory is read-only, as `ufw` writes it: a crash inside that write can leave it torn. Only a changed file is written (rule changes never touch it).
+  - An unreadable pending record whose `change.json` is unreadable too is resolved with a placeholder change (`SetDefaultIncoming allow`) in its resolution; the audit row keeps the real request.
+  - SIGTERM relay through sudo and the 2 s kill grace were tested with the helper as the agent's direct child (direct mode); real sudo (with `use_pty`) was not available here.
+  - An apply whose outcome stays unknown (the helper's records unreadable) blocks new firewall changes on that node until a snapshot reconciles it or the agent restarts (then `recover` adopts or rolls back the record).
+  - Fail2ban jail settings (bantime/findtime/maxretry/ignoreip) arrive over the first few snapshots (3 jails per snapshot) and are up to 5 minutes old; jails beyond the helper's time budget are counted in `jails_truncated` with a note.
+  - The firewall action wait is 70 s (UI 75 s) in the worst case; Rollback retries stop starting after 40 s, so an operator rollback that keeps failing can still outlast the hub's wait (its row says "timed out"; the change row is finalized by the resolution).

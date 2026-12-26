@@ -96,7 +96,7 @@ pub fn run_smartctl(path: &Path, device: &SmartDevice, timeout: Duration, max_st
     let code = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status.code().unwrap_or(-1),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if crate::tool::terminated() || Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
                 break -1;
@@ -119,6 +119,12 @@ pub fn read(ctx: &Ctx, device: &SmartDevice) -> Result<HelperResult, HelperFailu
     let Some(path) = ctx.tools.smartctl.as_deref().filter(|p| p.is_file()) else {
         return Err(err(HelperErrorKind::Unavailable, SMARTCTL_MISSING));
     };
-    let (code, out) = run_smartctl(path, device, SMARTCTL_TIMEOUT, SMARTCTL_MAX_STDOUT)?;
+    // Inside the run's own budget (SEC_HELPER_DEADLINE_MS): the agent stops
+    // waiting a little after that.
+    let timeout = SMARTCTL_TIMEOUT.min(ctx.time_left());
+    if ctx.out_of_time() || timeout.is_zero() {
+        return Err(err(HelperErrorKind::Failed, "smartctl: the helper ran out of time"));
+    }
+    let (code, out) = run_smartctl(path, device, timeout, SMARTCTL_MAX_STDOUT)?;
     Ok(HelperResult::Smart(smart_health_from_smartctl(device, &out, code, ctx.now_ms())))
 }

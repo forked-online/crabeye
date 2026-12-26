@@ -160,6 +160,21 @@ describe("firewall guards (client-side mirror of firewall_change_refusal)", () =
   });
 });
 
+describe("default deny guard: both families, tailscale0 TCP and UDP (P3-M5)", () => {
+  const ssh = (p: number, source: string | null = null) => rule(`ufw:${p}${source ?? ""}`, spec({ port: { start: p, end: p }, source }));
+  const ts = (proto: "tcp" | "udp" | "any", source: string | null = null) => rule(`ufw:ts-${proto}`, spec({ proto, interface: "tailscale0", source }));
+  it("an IPv4-only (0.0.0.0/0) or IPv6-only (::/0) SSH allow is not enough", () => {
+    expect(defaultIncomingRefusal("deny", status([ssh(22, "0.0.0.0/0"), ssh(2222), ts("any")]))).toMatch(/22\/tcp.*IPv6/);
+    expect(defaultIncomingRefusal("deny", status([ssh(22, "::/0"), ssh(2222), ts("any")]))).toMatch(/22\/tcp.*IPv4/);
+    expect(defaultIncomingRefusal("deny", status([ssh(22, "0.0.0.0/0"), ssh(22, "::/0"), ssh(2222), ts("any")]))).toBeNull();
+  });
+  it("tailscale0 needs TCP and UDP, from both families", () => {
+    expect(defaultIncomingRefusal("deny", status([ssh(22), ssh(2222), ts("tcp")]))).toMatch(/tailscale0.*UDP/);
+    expect(defaultIncomingRefusal("deny", status([ssh(22), ssh(2222), ts("tcp"), ts("udp")]))).toBeNull();
+    expect(defaultIncomingRefusal("deny", status([ssh(22), ssh(2222), ts("any", "100.64.0.0/10")]))).toMatch(/tailscale0/);
+  });
+});
+
 describe("dead-man's switch helpers", () => {
   it("counts down from remaining_ms at arrival, never below zero", () => {
     expect(remainingMs({ remaining_ms: 47_000 }, 1_000, 1_000)).toBe(47_000);

@@ -302,6 +302,7 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
 .prot-pill { white-space: nowrap; }
 .ban-list, .wl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .ban-item { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.5fr) minmax(0, 0.8fr) auto; gap: 4px 12px; align-items: center; padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 12px; }
+.ban-item .btn { white-space: nowrap; }
 .ban-main { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; min-width: 0; }
 .ban-ip { font-weight: 600; overflow-wrap: anywhere; }
 .ban-main .prot-reason { flex-basis: 100%; margin-top: 0; }
@@ -410,9 +411,14 @@ tr.hl td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 1px 0 va
   .cards-sm .cell-ports { max-width: none; }
   .cards-sm .ctr-image { max-width: none; white-space: normal; overflow-wrap: anywhere; }
   .tab kbd { display: none; }
-  .ban-item { grid-template-columns: 1fr 1fr; }
-  .ban-item .ban-main { grid-column: 1 / -1; }
-  .ban-item .btn { justify-self: start; }
+  /* A jail's banned list is one block across the whole card (P3-M6: the
+     sub-row's one cell sat in one column of the 2-column card grid). */
+  .cards-sm tr.sub-row { display: block; padding: 0 12px 12px; }
+  .cards-sm tr.sub-row td { display: block; padding: 0; }
+  .ban-item { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; }
+  .ban-item .ban-main, .ban-item .ban-when { grid-column: 1 / -1; }
+  .ban-item .ban-ttl { align-self: center; }
+  .ban-item .btn { justify-self: end; min-width: 88px; }
   .form-row .field, .form-row .field.grow { flex: 1 1 100%; }
   .form-row .field input.narrow { width: 100%; }
   .form-btn { width: 100%; }

@@ -144,7 +144,12 @@ pub async fn submit_action(
     // request future is dropped when the client goes away, and the row must
     // still end with the agent's verdict (or "timed out") rather than stay
     // pending forever (R3-M2). The handler only awaits the task's result.
-    let run = tokio::spawn(run_action(st, actor, node_id, peer, body.request, reason));
+    // The task is tracked so a graceful stop waits for it (R4-L1).
+    let tracked = st.actions.enter();
+    let run = tokio::spawn(async move {
+        let _tracked = tracked;
+        run_action(st, actor, node_id, peer, body.request, reason).await
+    });
     match run.await {
         Ok(Ok(RunOutcome::Final(entry))) => Json(*entry).into_response(),
         Ok(Ok(RunOutcome::FirewallPending(entry))) => {

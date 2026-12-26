@@ -333,6 +333,7 @@ fn missing_systemd(dir: &std::path::Path) -> Arc<SystemdModule> {
         job_timeout: Duration::from_secs(1),
         connect_timeout: Duration::from_secs(1),
         call_timeout: Duration::from_secs(1),
+        action_deadline: Duration::from_secs(9),
     }))
 }
 

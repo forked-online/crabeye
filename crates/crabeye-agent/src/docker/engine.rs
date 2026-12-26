@@ -160,6 +160,26 @@ impl Engine {
     /// Every container (running or not), optionally filtered by one label `k=v`.
     pub async fn list(&self, label: Option<&str>) -> Result<Vec<RawContainer>, EngineError> {
         let filters = label.map(|l| HashMap::from([("label".to_string(), vec![l.to_string()])]));
+        self.list_filtered(filters).await
+    }
+
+    /// Every name `GET /containers/json` lists for the container with this
+    /// full id (its own name and legacy link names like `web/db`), or `None`
+    /// when it is not listed. Protection checks use these, like the snapshot.
+    pub async fn names_of(&self, id: &str) -> Result<Option<Vec<String>>, EngineError> {
+        let filters = Some(HashMap::from([("id".to_string(), vec![id.to_string()])]));
+        Ok(self
+            .list_filtered(filters)
+            .await?
+            .into_iter()
+            .find(|c| c.id == id)
+            .map(|c| c.names))
+    }
+
+    async fn list_filtered(
+        &self,
+        filters: Option<HashMap<String, Vec<String>>>,
+    ) -> Result<Vec<RawContainer>, EngineError> {
         let rows = self
             .docker
             .list_containers(Some(ListContainersOptions {

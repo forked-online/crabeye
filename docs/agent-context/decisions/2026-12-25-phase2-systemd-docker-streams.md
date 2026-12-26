@@ -32,11 +32,14 @@ shell.
   labelled `crabeye.protected` (fail closed on any value but false/0/no/off) or
   in `extra_protected_containers` refuse stop/restart. A container action
   re-inspects by full id and is denied if the name differs from what the UI
-  showed (D5). Validated `UnitName`/`ContainerId`/`ComposeProjectName` reject
+  showed (D5); its protection check uses every name Docker lists for it (link
+  aliases included), like the snapshot and the stack restart (round 4). Validated `UnitName`/`ContainerId`/`ComposeProjectName` reject
   bad targets at decode (hub 422, nothing audited) (D1, D2).
 - **Outcomes**: polkit `AccessDenied` → denied; `NoSuchUnit` → failed; a job
   without `JobRemoved` in 8 s → failed "outcome unknown: the job was still
-  running; check the unit's state" (Q2). Docker 304 → succeeded "already ...".
+  running; check the unit's state" (Q2). Since round 4 one 9 s deadline bounds
+  the whole unit action (guard, every bus call, the job wait), below the
+  hub's 10 s wait. Docker 304 → succeeded "already ...".
   Stack restarts are sequential, skip protected members, continue after a
   failure and return a structured `StackRestartReport` persisted in
   `audit_log.result_report_json` (migration 2) (D9). The hub waits 25 s per
@@ -136,7 +139,8 @@ start `poweroff.target` / `systemd-reboot.service`. The polkit rule granted
   stop (and the stop half of a restart) walks reverse dependencies
   (`RequiredBy`, `RequisiteOf`, `BoundBy`, `ConsistsOf`, `PropagatesStopTo`)
   through stopped units too, and refuses if a protected unit (built-in or
-  `extra_protected_units`) is reached. At most 256 units and 1.5 s; past either
+  `extra_protected_units`) is reached while it is up or unreadable (round 4:
+  see the addendum below). At most 256 units and 1.5 s; past either
   the action is refused. Missing optional properties (older systemd) read as
   empty lists; a present property of the wrong type is refused.
 - **Same rules on the user scope**, where polkit does not apply at all.
@@ -183,5 +187,51 @@ containers (`crabeye-hub`, `crabeye.protected=true`) ran. Without Docker's
 then runs the pending audit row, dispatch, the wait and the finalize (and both
 broadcasts) in a spawned task that the handler awaits. A client that goes away
 drops only the handler: the row still ends with the agent's verdict, "timed
-out" or "agent disconnected", never pending. No other handler writes a
-pending row (the UI socket submits no actions).
+out" or "agent disconnected" while the hub runs. No other handler writes a
+pending row (the UI socket submits no actions). Round 4 (R4-L1): a hub stop
+or crash can still leave a row pending (a task dropped at exit), so the
+action tasks are tracked and a graceful stop waits up to `shutdown_grace`
+(10 s) for them, and at startup every row still pending is failed "hub
+restarted before the verdict; outcome unknown" before the hub serves.
+
+## Addendum (2026-12-25, review round 4): the stop walk judges protected units by state (R4-M2)
+Round 4 found the stop walk refusing a protected *name* before reading the
+unit, so a job that would stop nothing protected was denied: chronyd
+`Conflicts=ntpd.service systemd-timesyncd.service` (Arch, Fedora, RHEL)
+could not be restarted while timesyncd was inactive, and on a real host every
+start of a default-dependency service was denied, because each such service
+`Conflicts=shutdown.target` and `shutdown.target` is `RequiredBy=` the loaded,
+inactive `systemd-poweroff.service` (and reboot/halt).
+- The walk now reads each unit first. A protected unit (any name of it: the
+  requested one, `Id`, `Names`) refuses the job when its `ActiveState` is
+  anything but `inactive`/`failed` (`active`, `activating`, `deactivating`,
+  `reloading`, `refreshing`, `maintenance`, a state a later systemd adds),
+  whatever its `LoadState` (a unit whose file was removed while it runs is
+  `not-found` and `active`), or when it cannot be read (fail closed; the
+  reason names the protected unit). A protected unit that is down, or that
+  the bus answers `NoSuchUnit` for, stops nothing and does not refuse.
+- Down units, protected or not, are still expanded through `RequiredBy`/
+  `RequisiteOf`/`BoundBy`/`ConsistsOf`/`PropagatesStopTo`, so a cascade
+  through a stopped unit to an up protected unit stays refused.
+- Unchanged: the name rules (type allowlist, power units, protected
+  stop/restart of the requested unit and its aliases) run before any bus
+  call; the start side still refuses power pull-ins (`Requires=shutdown.target`
+  included) and emergency actions; same on the user scope.
+- `crabeye-sim` models `shutdown.target` `RequiredBy=systemd-poweroff/reboot/
+  halt.service` (graph-only, `DefaultDependencies=no`, `Requires=
+  shutdown.target`), so the showcase's nginx restart and every ordinary start
+  go through that shape.
+
+## Addendum (2026-12-25, review round 4): lows fixed
+- **R4-L1**: see the round 3 action-finalization addendum (startup sweep of
+  pending rows, graceful stop waits for tracked action tasks, bounded).
+- **R4-L2**: `SystemdSettings::action_deadline` (9 s) is one deadline for the
+  whole unit action: the guard gets `min(1.5 s, what is left)`, every bus
+  call `min(call_timeout, what is left)` and the job wait `min(8 s, what is
+  left)`. The verdicts keep their meaning ("did not answer ... nothing was
+  started" before the job call, "outcome unknown" once it went out) and say
+  when the deadline, not the call's own limit, ended them.
+- **R4-L3**: a single container stop/restart checks protection over the
+  inspect name plus every name `GET /containers/json` lists for that id (a
+  read-only list with an `id` filter), with `container_protection_any`; if
+  the names cannot be read, it is refused (fail closed).

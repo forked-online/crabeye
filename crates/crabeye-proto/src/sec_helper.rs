@@ -34,8 +34,25 @@ pub const SEC_HELPER_MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Largest response the agent reads from stdout.
 pub const SEC_HELPER_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// How long the agent waits for one helper run before killing it.
-pub const SEC_HELPER_TIMEOUT_MS: u64 = 20_000;
+/// The helper's own bound on one run (lock wait and every tool included):
+/// it answers by then (P3-M4).
+pub const SEC_HELPER_DEADLINE_MS: u64 = 20_000;
+
+/// An apply changes the firewall only with at least this much of the run
+/// left (at most half of it), so a failed change is restored in the run.
+pub const SEC_HELPER_RESTORE_RESERVE_MS: u64 = 8_000;
+
+/// How long the agent waits for one helper run: the helper's deadline plus a
+/// margin. Then it sends SIGTERM (sudo relays it; the helper stops its tool
+/// and answers or exits) and SIGKILL after [`SEC_HELPER_KILL_GRACE_MS`].
+pub const SEC_HELPER_TIMEOUT_MS: u64 = SEC_HELPER_DEADLINE_MS + 5_000;
+
+/// Between the agent's SIGTERM and SIGKILL of a helper run.
+pub const SEC_HELPER_KILL_GRACE_MS: u64 = 2_000;
+
+/// How long the agent waits for the helper's records after an apply that
+/// got no answer (P3-B1).
+pub const SEC_HELPER_RECONCILE_TIMEOUT_MS: u64 = 10_000;
 
 /// Environment variable naming a [`HelperTestConfig`] JSON file. Honoured only
 /// when the helper does not run as root; as root it is a hard error.
@@ -81,6 +98,13 @@ pub struct HelperTestConfig {
     /// Report `privileged: true` so states read Available (showcase).
     #[serde(default)]
     pub assume_privileged: bool,
+    /// Tests only: exit at once (code 86, no answer, no cleanup) when the run
+    /// reaches this named step, as a crash or power loss would.
+    #[serde(default)]
+    pub crash_at: Option<String>,
+    /// Tests only: the run's own deadline instead of [`SEC_HELPER_DEADLINE_MS`].
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
 }
 
 /// Why the agent asks for a rollback.
@@ -93,13 +117,21 @@ pub enum RollbackCause {
     AgentRestart,
 }
 
+/// Most extra SSH ports one `FirewallApply` may carry.
+pub const MAX_EXTRA_SSH_PORTS: usize = 16;
+
 /// One helper operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", deny_unknown_fields)]
 pub enum HelperOp {
     /// What the helper can do here (privilege, Fail2ban, firewall backend).
     Probe,
-    Fail2banStatus,
+    /// Jails, bans and the managed whitelist; the jail settings (bantime,
+    /// findtime, maxretry, ignoreip) only for `settings_for`.
+    Fail2banStatus {
+        #[serde(default)]
+        settings_for: Vec<JailName>,
+    },
     Fail2banBan {
         jail: JailName,
         ip: IpAddr,
@@ -128,6 +160,12 @@ pub enum HelperOp {
         #[serde(default)]
         protected: ProtectedIps,
         timeout_ms: u64,
+        /// SSH ports the agent sees (sshd's listening sockets in `/proc`),
+        /// added to the helper's own (`sshd -T`, config, `ssh.socket`) for
+        /// the guard and the nft preamble. They can only add protection; at
+        /// most [`MAX_EXTRA_SSH_PORTS`], never 0.
+        #[serde(default)]
+        extra_ssh_ports: Vec<u16>,
     },
     /// Keep the change; refused after the deadline (+2 s grace).
     FirewallConfirm {
@@ -322,9 +360,17 @@ mod tests {
             },
             protected: ProtectedIps::default(),
             timeout_ms: 60_000,
+            extra_ssh_ports: vec![2222],
         });
         let text = serde_json::to_string(&apply).expect("ser");
         assert_eq!(decode_request(&text).expect("decode"), apply);
+        // An agent without extra ports (older wire) still decodes.
+        let old = text.replace(r#","extra_ssh_ports":[2222]"#, "");
+        assert_ne!(old, text);
+        match decode_request(&old).expect("decode").call {
+            HelperOp::FirewallApply { extra_ssh_ports, .. } => assert!(extra_ssh_ports.is_empty()),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

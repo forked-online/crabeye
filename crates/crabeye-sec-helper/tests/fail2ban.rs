@@ -61,7 +61,9 @@ fn bips_schema_gives_times_ttl_permanent_and_overdue() {
     ))
     .expect("seed");
     drop(c);
-    let snap = status(&sb);
+    // Settings (bantime, findtime, maxretry, ignoreip) are read on request (P3-M4).
+    let resp = sb.call(json!({"op":"Fail2banStatus","settings_for":["sshd"]}));
+    let snap = ok_result(&resp).clone();
     assert_eq!(snap["state"], "Available");
     assert_eq!(snap["version"], "Fail2Ban v1.0.2");
     assert_eq!(snap["ban_times"], "Bips");
@@ -260,7 +262,11 @@ fn missing_down_and_forbidden_fail2ban_degrade() {
     let mut sb = Sandbox::new();
     sb.fake(
         "fail2ban_client",
-        vec![rule_exit(&["ping"], "", "ERROR  Failed to access socket path: /var/run/fail2ban/fail2ban.sock. Is fail2ban running?\n", 255)],
+        vec![
+            rule_exit(&["ping"], "", "ERROR  Failed to access socket path: /var/run/fail2ban/fail2ban.sock. Is fail2ban running?\n", 255),
+            // A snapshot no longer pings (P3-M4): `status` fails the same way.
+            rule_exit(&["status"], "", "ERROR  Failed to access socket path: /var/run/fail2ban/fail2ban.sock. Is fail2ban running?\n", 255),
+        ],
     );
     let snap = status(&sb);
     assert_eq!(snap["state"], "Unavailable");
@@ -277,4 +283,80 @@ fn missing_down_and_forbidden_fail2ban_degrade() {
     assert_eq!(snap["state"], "Restricted");
     let resp = sb.call(json!({"op":"Fail2banBan","jail":"sshd","ip":"203.0.113.9"}));
     assert_eq!(error_kind(&resp), "restricted");
+}
+
+fn many_jails(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("jail{i}")).collect()
+}
+
+#[test]
+fn a_snapshot_costs_one_call_per_jail_and_settings_only_on_request() {
+    // P3-M4: 3 + 5 per jail sequential fail2ban-client runs (python start-up
+    // each): 8 to 10 jails passed the 20 s timeout and the whole view went
+    // Restricted. Now: status + --version, one `status <jail>` per jail, and
+    // the four settings only for the jails the agent asks about.
+    let names = many_jails(8);
+    let jails: Vec<(&str, &[&str])> = names.iter().map(|n| (n.as_str(), &[][..])).collect();
+    let sb = sandbox_with(&jails, "v1.0.2");
+    let resp = sb.call(json!({"op":"Fail2banStatus","settings_for":["jail3"]}));
+    let snap = ok_result(&resp);
+    assert_eq!(snap["jails"].as_array().map(Vec::len), Some(8), "{snap}");
+    let calls = sb.calls("fail2ban_client");
+    assert!(calls.len() <= 2 + 8 + 4, "{} calls: {:?}", calls.len(), calls.iter().map(|c| c.args.clone()).collect::<Vec<_>>());
+    let gets: Vec<Vec<String>> = calls.iter().map(|c| c.args.clone()).filter(|a| a.first().map(String::as_str) == Some("get")).collect();
+    assert!(gets.iter().all(|a| a[1] == "jail3"), "settings only for jail3: {gets:?}");
+    assert_eq!(jail(snap, "jail3")["maxretry"], 5);
+    assert_eq!(jail(snap, "jail0")["maxretry"], Value::Null, "not asked for");
+    // An older agent (no field) gets no settings and the same few calls.
+    sb.clear_calls("fail2ban_client");
+    let resp = sb.call(json!({"op":"Fail2banStatus"}));
+    ok_result(&resp);
+    assert_eq!(sb.calls_with("fail2ban_client", &["get"]).len(), 0);
+}
+
+#[test]
+fn the_helper_answers_within_its_own_deadline_and_kills_a_hung_tool() {
+    // P3-M4: the helper bounds its own run (a deadline over every tool call),
+    // answers what it has with a note, and never leaves a tool running.
+    let names = many_jails(2);
+    let mut sb = Sandbox::new();
+    sb.now_ms = Some(NOW_S * 1000);
+    sb.deadline_ms = Some(1_500);
+    let mut rules = vec![
+        rule(&["ping"], PONG),
+        rule(&["--version"], "Fail2Ban v1.0.2\n"),
+        rule(&["status"], &jail_list(&names.iter().map(String::as_str).collect::<Vec<_>>())),
+    ];
+    for n in &names {
+        let mut r = rule(&["status", n], &jail_status(n, &[]));
+        r["sleep_ms"] = json!(30_000);
+        rules.push(r);
+    }
+    let tool = sb.fake("fail2ban_client", rules);
+    let started = std::time::Instant::now();
+    let resp = sb.call(json!({"op":"Fail2banStatus"}));
+    let took = started.elapsed();
+    let snap = ok_result(&resp);
+    assert!(took < std::time::Duration::from_millis(4_000), "answered after {took:?}");
+    assert!(snap["detail"].as_str().unwrap_or_default().contains("time"), "{snap}");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(running_with(&tool).is_empty(), "a hung tool is killed: {:?}", running_with(&tool));
+}
+
+/// Pids of live processes whose command line starts with `exe`.
+fn running_with(exe: &std::path::Path) -> Vec<u32> {
+    let want = exe.to_string_lossy().into_owned();
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+        .filter(|pid| {
+            let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let first = cmd.split(|b| *b == 0).next().unwrap_or_default();
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let zombie = stat.rsplit(") ").next().is_some_and(|r| r.starts_with('Z'));
+            first == want.as_bytes() && !zombie
+        })
+        .collect()
 }

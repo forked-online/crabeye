@@ -97,7 +97,7 @@ fn default_answer(op: &HelperOp) -> Result<HelperResult, CallError> {
         HelperOp::FirewallRollback { change_id, cause } => HelperResult::Resolved(resolution(change_id, outcome(*cause))),
         HelperOp::FirewallPendingList => HelperResult::PendingList { pending: vec![], resolved: vec![] },
         HelperOp::FirewallStatus => HelperResult::Firewall(fw_status(&[22])),
-        HelperOp::Fail2banStatus => HelperResult::Fail2ban(Fail2banSnapshot::unavailable(ModuleState::Available, "")),
+        HelperOp::Fail2banStatus { .. } => HelperResult::Fail2ban(Fail2banSnapshot::unavailable(ModuleState::Available, "")),
         _ => HelperResult::Done { message: "done".into() },
     })
 }
@@ -481,6 +481,14 @@ async fn a_failed_apply_is_a_failed_verdict_with_its_resolution() {
     }));
     let v = deadman(fake).apply(ID, allow(8443), ProtectedIps::default()).await;
     assert_eq!((v.status, v.message.as_str()), (ActionStatus::Failed, "helper did not answer"));
+    // No answer at all (P3-B1): the helper's records decide; none here.
+    let fake = Fake::with(Box::new(|op, _| match op {
+        HelperOp::FirewallApply { .. } => Some(Err(CallError::NoAnswer("helper did not answer".into()))),
+        _ => None,
+    }));
+    let v = deadman(fake).apply(ID, allow(8443), ProtectedIps::default()).await;
+    assert_eq!(v.status, ActionStatus::Failed);
+    assert!(v.message.starts_with("helper did not answer") && v.message.contains("nothing was applied"), "{v:?}");
 }
 
 fn hub_protected() -> ProtectedIps {
@@ -600,7 +608,7 @@ async fn without_a_helper_the_snapshot_says_unavailable_and_nothing_is_spawned()
 #[tokio::test]
 async fn the_snapshot_flags_a_banned_hub_and_shows_the_pending_change() {
     let fake = Fake::with(Box::new(|op, _| match op {
-        HelperOp::Fail2banStatus => Some(Ok(HelperResult::Fail2ban(Fail2banSnapshot {
+        HelperOp::Fail2banStatus { .. } => Some(Ok(HelperResult::Fail2ban(Fail2banSnapshot {
             state: ModuleState::Available,
             detail: None,
             version: Some("Fail2Ban v1.0.2".into()),
@@ -685,4 +693,254 @@ fn sec_helper_config_is_validated() {
         let err = parse_config(&format!("{base}{bad}")).expect_err(bad).to_string();
         assert!(err.contains(needle), "{bad}: {err}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_agents_own_ssh_ports_travel_with_the_apply() {
+    // P3-M2: the helper sees only sshd -T / config / ssh.socket; the agent's
+    // /proc view (sshd's listening sockets) goes with every apply.
+    let fake = Fake::new();
+    let dm = deadman(fake.clone());
+    let v = dm.apply_with_ssh(ID, allow(8443), ProtectedIps::default(), vec![2299, 22]).await;
+    assert_eq!(v.status, ActionStatus::Pending, "{v:?}");
+    let sent = fake
+        .calls()
+        .into_iter()
+        .find_map(|o| match o {
+            HelperOp::FirewallApply { extra_ssh_ports, .. } => Some(extra_ssh_ports),
+            _ => None,
+        })
+        .expect("an apply");
+    assert_eq!(sent, vec![2299, 22]);
+}
+
+fn jail_named(name: &str, with_settings: bool) -> Fail2banJail {
+    Fail2banJail {
+        name: JailName::parse(name).expect("jail"),
+        currently_failed: 0,
+        total_failed: 0,
+        currently_banned: 0,
+        total_banned: 0,
+        bantime_secs: with_settings.then_some(600),
+        findtime_secs: with_settings.then_some(300),
+        maxretry: with_settings.then_some(5),
+        banned: vec![],
+        banned_truncated: 0,
+        ignore_ips: if with_settings { vec!["127.0.0.1/8".into()] } else { vec![] },
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn jail_settings_are_cached_a_few_jails_per_snapshot_and_refreshed_after_whitelist_changes() {
+    // P3-M4: the helper reads bantime/findtime/maxretry/ignoreip only for the
+    // jails the agent names (at most 3 per snapshot); the agent keeps them,
+    // refreshes each after 5 minutes and after a whitelist change, and fills
+    // every snapshot from its cache.
+    const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
+    let fake = Fake::with(Box::new(|op, _| match op {
+        HelperOp::Fail2banStatus { settings_for } => Some(Ok(HelperResult::Fail2ban(Fail2banSnapshot {
+            state: ModuleState::Available,
+            detail: None,
+            version: Some("Fail2Ban v1.0.2".into()),
+            ban_times: BanTimeSource::Bips,
+            jails: NAMES.iter().map(|n| jail_named(n, settings_for.iter().any(|j| j.as_str() == *n))).collect(),
+            jails_truncated: 0,
+            whitelist: vec![],
+        }))),
+        _ => None,
+    }));
+    let sec = SecurityModule::new(fake.clone(), Duration::from_secs(60));
+    let asked = |fake: &Fake| -> Vec<Vec<String>> {
+        fake.calls()
+            .into_iter()
+            .filter_map(|o| match o {
+                HelperOp::Fail2banStatus { settings_for } => Some(settings_for.iter().map(|j| j.as_str().to_string()).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+    let s1 = sec.snapshot().await;
+    assert!(s1.fail2ban.jails.iter().all(|j| j.maxretry.is_none()), "names unknown before the first snapshot");
+    let s2 = sec.snapshot().await;
+    let s3 = sec.snapshot().await;
+    let s4 = sec.snapshot().await;
+    assert_eq!(asked(&fake), vec![vec![], vec!["a".to_string(), "b".into(), "c".into()], vec!["d".to_string(), "e".into()], vec![]]);
+    assert_eq!(s2.fail2ban.jails.iter().filter(|j| j.maxretry == Some(5)).count(), 3);
+    for s in [&s3, &s4] {
+        assert!(s.fail2ban.jails.iter().all(|j| j.maxretry == Some(5) && j.bantime_secs == Some(600) && j.ignore_ips.len() == 1), "{:?}", s.fail2ban.jails);
+    }
+    // A whitelist change refreshes ignoreip (Global: every jail, 3 at a time).
+    let v = sec
+        .execute(ID, &ActionRequest::AddWhitelist { scope: WhitelistScope::Global, cidr: Cidr::parse("198.51.100.0/24").expect("cidr") }, &ProtectedIps::default())
+        .await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    sec.snapshot().await;
+    assert_eq!(asked(&fake).last().map(Vec::len), Some(3));
+    // After 5 minutes every jail is refreshed again.
+    sec.snapshot().await;
+    tokio::time::advance(Duration::from_secs(301)).await;
+    sec.snapshot().await;
+    assert_eq!(asked(&fake).last().map(Vec::len), Some(3), "{:?}", asked(&fake));
+}
+
+// ---- P3-B1: applies without a definitive answer, reconciliation ----------
+
+fn timed_out() -> CallError {
+    CallError::NoAnswer("helper did not answer within 25 s".into())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_apply_that_outlives_the_helper_timeout_is_adopted_from_the_helpers_record() {
+    // P3-B1: the apply's Err arm recorded FAILED and started no timer while
+    // the (sudo) helper finished the apply with a pending record: the change
+    // stayed, every later change was refused and "Rollback now" said "no
+    // pending firewall change". On any non-definitive answer the agent asks
+    // the helper's pending list and adopts the record (its timer, its
+    // countdown) or reports what the helper resolved.
+    let fake = Fake::with(Box::new(|op, _| match op {
+        HelperOp::FirewallApply { .. } => Some(Err(timed_out())),
+        HelperOp::FirewallPendingList => Some(Ok(HelperResult::PendingList { pending: vec![pending(ID, 50_000, 60_000)], resolved: vec![] })),
+        _ => None,
+    }));
+    let dm = deadman(fake.clone());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    dm.attach(1, tx).await;
+    let v = dm.apply(ID, allow(8443), ProtectedIps::default()).await;
+    assert_eq!(v.status, ActionStatus::Pending, "{v:?}");
+    assert!(matches!(v.report, Some(ActionReport::FirewallPending(ref p)) if p.remaining_ms == 50_000), "{v:?}");
+    assert_eq!(dm.current().await.map(|p| p.change_id), Some(id()));
+    assert_eq!(pendings(&drain(&mut rx)).len(), 1, "the countdown goes to the hub");
+    // "Rollback now" works on it.
+    let v = dm.rollback(&id()).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    assert_eq!(rollbacks(&fake), vec![RollbackCause::Operator]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_adopted_change_still_rolls_back_at_its_deadline() {
+    let fake = Fake::with(Box::new(|op, _| match op {
+        HelperOp::FirewallApply { .. } => Some(Err(timed_out())),
+        HelperOp::FirewallPendingList => Some(Ok(HelperResult::PendingList { pending: vec![pending(ID, 30_000, 60_000)], resolved: vec![] })),
+        _ => None,
+    }));
+    let dm = deadman(fake.clone());
+    let (tx, _rx) = mpsc::unbounded_channel();
+    dm.attach(1, tx).await;
+    assert_eq!(dm.apply(ID, allow(8443), ProtectedIps::default()).await.status, ActionStatus::Pending);
+    tokio::time::sleep(Duration::from_millis(31_000)).await;
+    settle().await;
+    assert_eq!(rollbacks(&fake), vec![RollbackCause::Timeout]);
+    assert!(dm.current().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_apply_the_helper_never_recorded_is_a_plain_failure_and_one_it_resolved_reports_that() {
+    let fake = Fake::with(Box::new(|op, _| match op {
+        HelperOp::FirewallApply { .. } => Some(Err(timed_out())),
+        HelperOp::FirewallPendingList => Some(Ok(HelperResult::PendingList { pending: vec![], resolved: vec![] })),
+        _ => None,
+    }));
+    let dm = deadman(fake.clone());
+    let v = dm.apply(ID, allow(8443), ProtectedIps::default()).await;
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(v.message.contains("nothing was applied"), "{v:?}");
+    assert!(dm.current().await.is_none());
+    // The next change is not blocked.
+    let fake2 = Fake::with(Box::new(|op, _| match op {
+        HelperOp::FirewallApply { .. } => Some(Err(timed_out())),
+        HelperOp::FirewallPendingList => Some(Ok(HelperResult::PendingList {
+            pending: vec![],
+            resolved: vec![resolution(&id(), FirewallChangeOutcome::ApplyFailed)],
+        })),
+        _ => None,
+    }));
+    let v = deadman(fake2).apply(ID, allow(8443), ProtectedIps::default()).await;
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(matches!(v.report, Some(ActionReport::FirewallResolution(ref r)) if r.outcome == FirewallChangeOutcome::ApplyFailed), "{v:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outcome_that_cannot_be_read_blocks_changes_until_a_snapshot_reconciles_it() {
+    // The pending list could not be read either: the agent says the outcome
+    // is unknown, refuses new changes, and the next snapshot (the helper's
+    // status names the pending record) adopts it.
+    let fake = Fake::with(Box::new(|op, n| match op {
+        HelperOp::FirewallApply { .. } => Some(Err(timed_out())),
+        HelperOp::FirewallPendingList if n <= 2 => Some(Err(timed_out())),
+        HelperOp::FirewallStatus => {
+            let mut s = fw_status(&[22]);
+            s.pending = Some(pending(ID, 40_000, 60_000));
+            Some(Ok(HelperResult::Firewall(s)))
+        }
+        _ => None,
+    }));
+    let sec = SecurityModule::new(fake.clone(), Duration::from_secs(60));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    sec.deadman.attach(1, tx).await;
+    let v = sec.deadman.apply(ID, allow(8443), ProtectedIps::default()).await;
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    assert!(v.message.contains("outcome unknown"), "{v:?}");
+    let v = sec.deadman.apply("other-change", allow(9443), ProtectedIps::default()).await;
+    assert_eq!(v.status, ActionStatus::Denied, "{v:?}");
+    assert!(v.message.contains(ID), "{v:?}");
+    let snap = sec.snapshot().await;
+    assert_eq!(snap.firewall.pending.as_ref().map(|p| p.change_id.clone()), Some(id()));
+    assert_eq!(sec.deadman.current().await.map(|p| p.change_id), Some(id()), "adopted");
+    assert!(!pendings(&drain(&mut rx)).is_empty());
+    let v = sec.deadman.confirm(&id()).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_record_the_agent_does_not_know_is_adopted_and_rolls_back() {
+    // An orphaned helper (an earlier agent's) finished an apply later: its
+    // record shows in the helper's status. The agent adopts it; with its
+    // time up it is rolled back at once.
+    let fake = Fake::with(Box::new(|op, _| match op {
+        HelperOp::FirewallStatus => {
+            let mut s = fw_status(&[22]);
+            s.pending = Some(pending(ID, 0, 60_000));
+            Some(Ok(HelperResult::Firewall(s)))
+        }
+        _ => None,
+    }));
+    let sec = SecurityModule::new(fake.clone(), Duration::from_secs(60));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    sec.deadman.attach(1, tx).await;
+    sec.snapshot().await;
+    settle().await;
+    assert_eq!(rollbacks(&fake), vec![RollbackCause::Timeout]);
+    let r = resolutions(&drain(&mut rx));
+    assert_eq!(r.len(), 1, "{r:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resolution_the_helper_made_on_its_own_reaches_the_hub() {
+    // G2-L1: after rollback_failed the sweeper restores the change later; the
+    // agent learnt that only after a restart. A snapshot that shows the
+    // record gone asks for the resolution and sends it.
+    let fake = Fake::with(Box::new(|op, n| match op {
+        HelperOp::FirewallRollback { .. } => Some(Err(CallError::Helper(HelperError { kind: HelperErrorKind::Failed, message: "rollback failed: ufw reload failed".into() }))),
+        HelperOp::FirewallStatus if n < 1000 => {
+            let s = fw_status(&[22]);
+            Some(Ok(HelperResult::Firewall(s)))
+        }
+        HelperOp::FirewallPendingList => Some(Ok(HelperResult::PendingList {
+            pending: vec![],
+            resolved: vec![resolution(&id(), FirewallChangeOutcome::RolledBackBySweeper)],
+        })),
+        _ => None,
+    }));
+    let sec = SecurityModule::new(fake.clone(), Duration::from_secs(60));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    sec.deadman.attach(1, tx).await;
+    assert_eq!(sec.deadman.apply(ID, allow(8443), ProtectedIps::default()).await.status, ActionStatus::Pending);
+    let v = sec.deadman.rollback(&id()).await;
+    assert_eq!(v.status, ActionStatus::Failed, "{v:?}");
+    let r = resolutions(&drain(&mut rx));
+    assert_eq!(r.last().map(|r| r.outcome), Some(FirewallChangeOutcome::RollbackFailed));
+    sec.snapshot().await;
+    let r = resolutions(&drain(&mut rx));
+    assert_eq!(r.last().map(|r| r.outcome), Some(FirewallChangeOutcome::RolledBackBySweeper), "{r:?}");
+    assert_eq!(sec.deadman.unacked().await.iter().map(|r| r.outcome).collect::<Vec<_>>(), vec![FirewallChangeOutcome::RolledBackBySweeper]);
 }

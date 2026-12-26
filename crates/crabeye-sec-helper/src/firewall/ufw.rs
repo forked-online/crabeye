@@ -32,6 +32,19 @@ pub fn parse_status(text: &str) -> UfwStatus {
     }
 }
 
+/// `DEFAULT_INPUT_POLICY` of `/etc/default/ufw` (`"ACCEPT"`, `"DROP"`, `"REJECT"`).
+pub fn defaults_input_policy(text: &str) -> Option<FirewallPolicy> {
+    text.lines().find_map(|l| {
+        let v = l.trim().strip_prefix("DEFAULT_INPUT_POLICY=")?;
+        match v.trim().trim_matches('"') {
+            "ACCEPT" => Some(FirewallPolicy::Allow),
+            "DROP" => Some(FirewallPolicy::Deny),
+            "REJECT" => Some(FirewallPolicy::Reject),
+            _ => None,
+        }
+    })
+}
+
 fn policy_word(w: &str) -> Option<FirewallPolicy> {
     match w {
         "allow" => Some(FirewallPolicy::Allow),

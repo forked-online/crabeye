@@ -215,7 +215,7 @@ export function FirewallCard({ fw, pending, disabledReason, highlight, onAction 
               </div>
               <div className="field">
                 <label htmlFor="fw-port">Port or range</label>
-                <input id="fw-port" className="mono narrow" value={port} placeholder="443 or 6000:6007" autoComplete="off" aria-describedby="fw-add-hint" onChange={(e) => setPort(e.target.value)} />
+                <input id="fw-port" className="mono narrow" value={port} placeholder="443" autoComplete="off" aria-describedby="fw-add-hint" onChange={(e) => setPort(e.target.value)} />
               </div>
               <div className="field grow">
                 <label htmlFor="fw-source">Source</label>
@@ -236,7 +236,7 @@ export function FirewallCard({ fw, pending, disabledReason, highlight, onAction 
                   ? `Refused: ${refusal}`
                   : parsed?.ok
                     ? `Will apply: ${describeRule(parsed.rule)} (rolls back unless confirmed).`
-                    : "Every change runs under the dead-man's switch: confirm connectivity in time or it rolls back."}
+                    : "A port (443) or a range (6000:6007). Every change runs under the dead-man's switch: confirm connectivity in time or it rolls back."}
             </div>
             <div className="field-hint" data-testid="fw-ssh-note">
               SSH ports {ssh.join(", ")} are never denied ({SSH_SOURCE[fw.ssh_port_source]}); neither are lo, tailscale0 and the tailnet.

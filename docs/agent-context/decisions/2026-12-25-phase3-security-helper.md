@@ -104,3 +104,53 @@ action that can cut the operator off from the box they are fixing.
   direction). An agent that dies and never returns needs the sweeper timer.
 - The helper was verified against fakes only (no fail2ban/ufw/sudo here): see
   KNOWN-GAPS.
+
+## Addendum (2026-12-25, review round 1)
+
+**The helper keeps running in the agent's namespace (sudo child).** Considered: a
+socket-activated root unit (`crabeye-sec-helper.socket` + `@.service`, the agent
+connecting to a Unix socket), which would let the agent keep `NoNewPrivileges=yes`
+and its own narrow sandbox. Not taken now: it is a second transport for every
+helper call (and for Phase 4's SMART op built on the same runner), a second unit
+to install and sandbox, and the per-call sudo model already gives one typed,
+audited entry point. What makes apply AND rollback work under the shipped
+`ProtectSystem=strict` sandbox instead:
+- every write the helper or `ufw` makes lands on a path the drop-in names:
+  `-/var/lib/crabeye-sec -/etc/fail2ban/jail.d -/etc/ufw -/etc/default/ufw /run`
+  (`-` = skipped when missing, so the agent starts on hosts without Fail2ban or
+  UFW; `/run` always exists);
+- `/etc/default/ufw` is bind-mounted alone, so its directory stays read-only and a
+  rename onto it fails (EROFS/EBUSY): a restore writes a file only when it differs
+  from the snapshot, atomically where the directory is writable, otherwise in
+  place (as `ufw` itself does); `ufw` writes its own files via `/tmp` (private)
+  and copies in place, which the same paths allow;
+- the state directory cannot be created inside the sandbox: the README creates
+  it (0700, root) first, and the helper refuses one another user can write.
+A lint test checks every shipped unit for optional paths without `-`, and a
+restore test runs with a read-only parent directory.
+
+**Crash safety.** Records are atomic; `change.json` precedes the snapshot; a
+snapshot marks absent files explicitly; reads have no side effects and a locked
+`tidy` removes only resolved leftovers and directories without a record (nothing
+was applied before the record). An unreadable record fails closed: it is pending
+with its time up and its snapshot is restored. Test-only crash points prove each
+step of apply and rollback ends restored by the next run.
+
+**Timeouts, layered.** Helper: one deadline per run (20 s, lock wait included);
+tools get the time left (at most 15 s); an apply changes nothing once less than
+the restore reserve (8 s, at most half) is left; SIGTERM ends the current tool and
+the run. Agent: waits deadline + 5 s, then SIGTERM (sudo relays it) and SIGKILL
+after 2 s, always reaping; an apply with no answer reads the helper's records
+(10 s) and adopts, reports or fails; every snapshot reconciles with the helper's
+status (adopts unmanaged records, fetches resolutions the sweeper made). Hub:
+2 x (25 + 2) + 10 + 6 = 70 s; a later `FirewallResolved` replaces a provisional
+failure (hub timeout, startup sweep, outcome unknown) or a `rollback_failed`,
+never a denial or final verdict. The startup sweep leaves firewall change rows
+younger than 15 minutes pending.
+
+**Lockout surface.** The nft preamble also accepts IPv6 ND/RA (hop limit 255),
+MLD from link-local, ICMP/ICMPv6 errors and DHCP/DHCPv6 replies; UFW's
+`before*.rules` are never written. SSH ports add `sshd -T` ListenAddress ports,
+`ssh.socket`/`sshd.socket` ListenStream ports and the agent's `/proc` view
+(`extra_ssh_ports`, add-only). Default deny needs SSH from both families and
+`tailscale0` for TCP and UDP from both families.

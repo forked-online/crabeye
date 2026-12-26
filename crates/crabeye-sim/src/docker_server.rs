@@ -599,16 +599,19 @@ async fn handle(State(core): State<Arc<Core>>, req: Request) -> Response {
         }
         (&Method::GET, ["containers", "json"]) => {
             let all = q.get("all").is_some_and(|v| v == "true" || v == "1");
-            let labels: Vec<String> = q
+            let mut filters: HashMap<String, Vec<String>> = q
                 .get("filters")
                 .and_then(|f| serde_json::from_str::<HashMap<String, Vec<String>>>(f).ok())
-                .and_then(|mut f| f.remove("label"))
                 .unwrap_or_default();
+            let labels = filters.remove("label").unwrap_or_default();
+            // Like Docker: an id filter matches a prefix of the full id.
+            let ids = filters.remove("id").unwrap_or_default();
             let st = core.state();
             let rows = st
                 .containers
                 .iter()
                 .filter(|c| all || c.running)
+                .filter(|c| ids.is_empty() || ids.iter().any(|i| c.id.starts_with(i.as_str())))
                 .filter(|c| {
                     let m = c.spec.labels_map();
                     labels.iter().all(|l| match l.split_once('=') {

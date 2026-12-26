@@ -47,13 +47,36 @@ function CapChips({ caps, reveal }: { caps: string[]; reveal: boolean }) {
 }
 
 /** The element that scrolls `el` vertically: its nearest scrollable ancestor, else the window. */
-function scrollerOf(el: HTMLElement): { scrollBy(o: ScrollToOptions): void } {
+function scrollerOf(el: HTMLElement): HTMLElement | Window {
   for (let p = el.parentElement; p; p = p.parentElement) {
     const oy = getComputedStyle(p).overflowY;
     if ((oy === "auto" || oy === "scroll") && p.scrollHeight > p.clientHeight) return p;
   }
   return window;
 }
+
+/** The vertical scroll offset of a scroller from {@link scrollerOf}. */
+function scrollPos(s: HTMLElement | Window): number {
+  return s === window ? window.scrollY : (s as HTMLElement).scrollTop;
+}
+
+/** The largest vertical scroll offset a scroller can have right now. */
+function scrollMax(s: HTMLElement | Window): number {
+  if (s === window) {
+    const root = document.scrollingElement ?? document.documentElement;
+    return root.scrollHeight - window.innerHeight;
+  }
+  const el = s as HTMLElement;
+  return el.scrollHeight - el.clientHeight;
+}
+
+/** True when a scroll event's target is that scroller (the document stands for the window). */
+function isScrollOf(target: EventTarget | null, s: HTMLElement | Window): boolean {
+  return s === window ? target === document || target === document.documentElement || target === window : target === s;
+}
+
+/** A scroll position the pin did not leave is the operator's (fractional offsets on zoomed pages). */
+const OWN_SCROLL_SLACK_PX = 2;
 
 type Filter = "All" | RiskTier | "Public";
 const FILTERS: Filter[] = ["All", ...RISK_TIERS, "Public"];
@@ -126,36 +149,82 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
     if (nonce === null || !linkedVisible || scrolled.current === nonce || !deepLink) return;
     scrolled.current = nonce;
     const row = linkedRow();
-    row?.scrollIntoView?.({ block: "center" });
+    row?.scrollIntoView?.({ block: "center", behavior: "instant" });
     pinTop.current = row ? row.getBoundingClientRect().top : null;
+    pinPos.current = row ? scrollPos(scrollerOf(row)) : null;
   }, [nonce, linkedVisible, deepLink]);
 
   // R3-M3: while the highlight lasts, every 2 s snapshot re-sorts the list and
   // the row moves; scroll by exactly its move so it stays where it is on
-  // screen. pinTop is the row's viewport top after the last commit or scroll.
+  // screen. pinTop is the row's viewport top to hold; pinPos is where the
+  // pin's own last scroll left the scroller.
+  // R4-M1: the pin ends for good (the highlight stays) as soon as the operator
+  // scrolls themselves: a wheel or touch, or any scroll of the row's scroller
+  // that leaves it somewhere the pin did not put it (a scrollbar drag, a
+  // trackpad fling, keys that do not reach the document). Pointer and key
+  // presses end the whole highlight below.
   const pinTop = useRef<number | null>(null);
+  const pinPos = useRef<number | null>(null);
+  const pinEnded = useRef<number | null>(null);
   const pinning = nonce !== null && linkedVisible;
   useLayoutEffect(() => {
-    if (!pinning || scrolled.current !== nonce || pinTop.current === null) return;
+    if (!pinning || scrolled.current !== nonce || pinEnded.current === nonce || pinTop.current === null) return;
     const row = linkedRow();
     if (!row) return;
     // The target stays the same: an instant scroll by the move puts the row
     // back on it (clamped at the page ends, the next commit tries again).
     const delta = row.getBoundingClientRect().top - pinTop.current;
-    if (Math.abs(delta) >= 1) scrollerOf(row).scrollBy({ top: delta, behavior: "instant" });
+    if (Math.abs(delta) < 1) return;
+    const scroller = scrollerOf(row);
+    scroller.scrollBy({ top: delta, behavior: "instant" });
+    pinPos.current = scrollPos(scroller);
   });
   useEffect(() => {
     if (!pinning) {
       pinTop.current = null;
+      pinPos.current = null;
       return;
     }
-    // The operator's own scrolling (wheel, keys, scrollbar) moves the baseline.
-    const onScroll = () => {
-      const row = linkedRow();
-      if (row && pinTop.current !== null) pinTop.current = row.getBoundingClientRect().top;
+    // The browser's own scroll anchoring moves the page too near its end (it
+    // keeps an element below the list in place as rows come and go): that
+    // would read as a scroll the pin did not make, and after the operator
+    // scrolled away it would still move the page. Off at the root for as
+    // long as the deep-link lasts.
+    const root = document.documentElement;
+    const anchorBefore = root.style.overflowAnchor;
+    root.style.overflowAnchor = "none";
+    const end = () => {
+      pinEnded.current = nonce;
     };
-    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
-    return () => window.removeEventListener("scroll", onScroll, { capture: true });
+    const onScroll = (e: Event) => {
+      if (pinEnded.current === nonce || pinPos.current === null) return;
+      const row = linkedRow();
+      if (!row) return;
+      const scroller = scrollerOf(row);
+      if (!isScrollOf(e.target, scroller)) return;
+      const pos = scrollPos(scroller);
+      if (Math.abs(pos - pinPos.current) <= OWN_SCROLL_SLACK_PX) return;
+      // The list got shorter and the browser pulled the page back to its new
+      // end: not the operator. The pin goes on from there.
+      const max = scrollMax(scroller);
+      if (pinPos.current > max + OWN_SCROLL_SLACK_PX && Math.abs(pos - max) <= OWN_SCROLL_SLACK_PX) {
+        pinPos.current = pos;
+        return;
+      }
+      end();
+    };
+    const opts = { capture: true, passive: true } as const;
+    window.addEventListener("scroll", onScroll, opts);
+    window.addEventListener("wheel", end, opts);
+    window.addEventListener("touchstart", end, opts);
+    window.addEventListener("touchmove", end, opts);
+    return () => {
+      root.style.overflowAnchor = anchorBefore;
+      window.removeEventListener("scroll", onScroll, opts);
+      window.removeEventListener("wheel", end, opts);
+      window.removeEventListener("touchstart", end, opts);
+      window.removeEventListener("touchmove", end, opts);
+    };
   }, [pinning, nonce]);
 
   // R3-M4: a stale PID's notice sits above the list; bring it into view (the

@@ -18,15 +18,23 @@ Effective Exposure still classifies ports with an unknown firewall.
 ## Install
 
 ```
-# 1. The helper: root-owned, in a root-owned directory, not writable by crabeye.
+# 1. The helper: root-owned, in a root-owned directory, not writable by crabeye,
+#    and its state directory (snapshots, pending records): root-owned, 0700.
+#    The helper refuses a state directory any other user can write, and it
+#    cannot create it from inside the agent's sandbox. Do not use
+#    StateDirectory= for it (that makes it the crabeye user's).
 install -d -m 0755 -o root -g root /usr/local/libexec
 install -m 0755 -o root -g root crabeye-sec-helper /usr/local/libexec/crabeye-sec-helper
+install -d -m 0700 -o root -g root /var/lib/crabeye-sec
 
 # 2. The rule (check it before it goes live; a broken sudoers file locks sudo).
 install -m 0440 -o root -g root deploy/sudoers/crabeye-sec /etc/sudoers.d/crabeye-sec
 visudo -cf /etc/sudoers.d/crabeye-sec
 
 # 3. Let sudo work inside the agent's systemd sandbox (see the drop-in's comments).
+#    Optional paths are '-'-prefixed: a host without Fail2ban or UFW still starts
+#    the agent. If you install Fail2ban or UFW later, restart the agent so the
+#    sandbox picks up /etc/fail2ban/jail.d or /etc/ufw.
 install -D -m 0644 deploy/systemd/crabeye-agent.service.d/10-sec-helper.conf \
   /etc/systemd/system/crabeye-agent.service.d/10-sec-helper.conf
 systemctl daemon-reload && systemctl restart crabeye-agent
@@ -65,8 +73,16 @@ capability chip for the helper turns Available within 30 s.
   (atomic, refuses a file without Crabeye's header or a symlink). UFW: rules
   through `ufw` itself, plus `/etc/ufw/user.rules`/`user6.rules` and
   `/etc/default/ufw` (the default policy) restored byte-for-byte from the
-  snapshot on rollback. nftables: only the table
-  `inet crabeye_managed`. State: `/var/lib/crabeye-sec` (0700).
+  snapshot on rollback, and only when they differ from it (`/etc/default/ufw`
+  in place, as `ufw` writes it, because the sandbox bind-mounts that file
+  alone); `before.rules`/`before6.rules` (ICMP, neighbour discovery, DHCP)
+  are never written. nftables: only the table `inet crabeye_managed`, whose
+  preamble accepts loopback, established traffic, IPv6 neighbour/router
+  discovery, MLD, ICMP errors, DHCP/DHCPv6 replies, the tailnet and SSH
+  before any rule Crabeye adds. State: `/var/lib/crabeye-sec` (0700, root;
+  refused when anyone else can write it); records are written atomically
+  and an unreadable record counts as a pending change whose time is up (its
+  snapshot is restored).
 - **No pickle, no socket.** Fail2ban is read with `fail2ban-client` and a
   read-only SQLite open of its database.
 
@@ -86,6 +102,16 @@ state. If the agent dies and never comes back, only the sweeper
 (`crabeye-sec-sweep.timer`, root, every 15 s, 5 s grace past the deadline)
 restores the change; without the timer that case needs a manual
 `/usr/local/libexec/crabeye-sec-helper --sweep`.
+
+Each helper run bounds itself (20 s, lock wait included; a firewall change is
+applied only with enough of that left to restore it). The agent waits 25 s,
+then sends SIGTERM (sudo relays it; the helper stops its tool and exits) and
+SIGKILL 2 s later, so no helper is left running. If an apply got no answer,
+the agent reads the helper's records: an applied change is adopted (its
+countdown and rollback work as usual), and every 10 s snapshot reconciles with
+the helper (a change the agent does not know is adopted or rolled back; a
+restore the sweeper made is reported). Records are written atomically; an
+unreadable record counts as a pending change whose time is up.
 
 ## Agent config
 

@@ -354,6 +354,17 @@ pub fn render_table(rules: &[ManagedRule], policy: FirewallPolicy, ssh_ports: &[
     for line in [
         format!("iifname \"{LOOPBACK_INTERFACE}\" accept"),
         "ct state established,related accept".to_string(),
+        // P3-B4: what a host needs to stay on the network, which conntrack
+        // does not mark established: IPv6 neighbour/router discovery (only
+        // on-link, hop limit 255, RFC 4861), MLD from link-local (switches
+        // with MLD snooping stop forwarding NS otherwise), ICMP errors (PMTU,
+        // unreachable), DHCPv4 and DHCPv6 replies (lease renewals).
+        "icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } ip6 hoplimit 255 accept".to_string(),
+        "icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept".to_string(),
+        "ip6 saddr fe80::/10 icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } accept".to_string(),
+        "icmp type { destination-unreachable, time-exceeded, parameter-problem } accept".to_string(),
+        "meta nfproto ipv4 udp sport 67 udp dport 68 accept".to_string(),
+        "ip6 saddr fe80::/10 udp sport 547 udp dport 546 accept".to_string(),
         format!("iifname \"{TAILSCALE_INTERFACE}\" accept"),
         "ip saddr 100.64.0.0/10 accept".to_string(),
         "ip6 saddr fd7a:115c:a1e0::/48 accept".to_string(),

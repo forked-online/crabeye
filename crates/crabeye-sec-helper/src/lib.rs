@@ -54,7 +54,7 @@ pub fn lock(ctx: &Ctx) -> Result<StateLock, HelperFailure> {
         .write(true)
         .open(&path)
         .map_err(|e| err(HelperErrorKind::Failed, format!("{}: {e}", path.display())))?;
-    let deadline = Instant::now() + LOCK_WAIT;
+    let deadline = (Instant::now() + LOCK_WAIT).min(ctx.deadline);
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(StateLock { _file: file }),
@@ -114,16 +114,20 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
     if !ctx.can_act {
         return Err(err(HelperErrorKind::Restricted, NOT_ROOT));
     }
-    if let HelperOp::Fail2banStatus = op {
-        return Ok(HelperResult::Fail2ban(fail2ban::snapshot(ctx)));
+    if let HelperOp::Fail2banStatus { settings_for } = op {
+        return Ok(HelperResult::Fail2ban(fail2ban::snapshot(ctx, settings_for)));
     }
     // Read-only: never waits for (or holds) the state lock.
     if let HelperOp::SmartRead { device } = op {
         return smart::read(ctx, device);
     }
     let _lock = lock(ctx)?;
+    // What a crashed run left behind (only under the lock).
+    firewall::tidy(ctx);
     match op {
-        HelperOp::Probe | HelperOp::Fail2banStatus | HelperOp::SmartRead { .. } => unreachable_op(),
+        HelperOp::Probe | HelperOp::Fail2banStatus { .. } | HelperOp::SmartRead { .. } => {
+            unreachable_op()
+        }
         HelperOp::Fail2banBan { jail, ip, protected } => fail2ban::ban(ctx, jail, *ip, protected),
         HelperOp::Fail2banUnban { jail, ip } => fail2ban::unban(ctx, jail, *ip),
         HelperOp::WhitelistAdd { scope, cidr } => whitelist::add(ctx, scope, cidr),
@@ -138,7 +142,8 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
             change,
             protected,
             timeout_ms,
-        } => firewall::apply(ctx, change_id, change, protected, *timeout_ms),
+            extra_ssh_ports,
+        } => firewall::apply(ctx, change_id, change, protected, *timeout_ms, extra_ssh_ports),
         HelperOp::FirewallConfirm { change_id } => firewall::confirm(ctx, change_id),
         HelperOp::FirewallRollback { change_id, cause } => firewall::rollback(ctx, change_id, *cause),
         HelperOp::FirewallPendingList => Ok(firewall::pending_list(ctx)),
@@ -164,6 +169,7 @@ pub fn handle(ctx: &Ctx, text: &str) -> HelperResponse {
 
 /// Read stdin (capped), answer on stdout; returns the exit code.
 pub fn main_with_args(args: &[String]) -> i32 {
+    tool::watch_sigterm();
     let env_cfg = std::env::var_os(SEC_HELPER_TEST_CONFIG_ENV);
     let euid = nix::unistd::geteuid().as_raw();
     let uid = nix::unistd::getuid().as_raw();

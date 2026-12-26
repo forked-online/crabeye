@@ -628,6 +628,66 @@ pub fn blocking_rule_refusal(
     None
 }
 
+/// Which (family, protocol) pairs a set of allow rules reaches from
+/// anywhere: a rule with no source reaches both families, `0.0.0.0/0` only
+/// IPv4 and `::/0` only IPv6; a narrower source reaches neither.
+#[derive(Default)]
+struct Coverage {
+    v4: Vec<RuleProto>,
+    v6: Vec<RuleProto>,
+}
+
+impl Coverage {
+    fn add(&mut self, s: &FirewallRuleSpec) {
+        let protos: &[RuleProto] = match s.proto {
+            RuleProto::Any => &[RuleProto::Tcp, RuleProto::Udp],
+            RuleProto::Tcp => &[RuleProto::Tcp],
+            RuleProto::Udp => &[RuleProto::Udp],
+        };
+        let (v4, v6) = match s.source {
+            None => (true, true),
+            Some(c) if c.is_any() => (c.is_ipv4(), !c.is_ipv4()),
+            Some(_) => (false, false),
+        };
+        for p in protos {
+            if v4 {
+                self.v4.push(*p);
+            }
+            if v6 {
+                self.v6.push(*p);
+            }
+        }
+    }
+
+    /// Nothing at all reaches any of `protos`.
+    fn none(&self, protos: &[RuleProto]) -> bool {
+        !protos.iter().any(|p| self.v4.contains(p) || self.v6.contains(p))
+    }
+
+    fn missing_family(&self, protos: &[RuleProto]) -> Option<&'static str> {
+        if protos.iter().any(|p| !self.v4.contains(p)) {
+            Some("IPv4")
+        } else if protos.iter().any(|p| !self.v6.contains(p)) {
+            Some("IPv6")
+        } else {
+            None
+        }
+    }
+
+    /// The first uncovered pair, worded ("UDP over IPv6").
+    fn missing(&self, protos: &[RuleProto]) -> Option<String> {
+        for (family, have) in [("IPv4", &self.v4), ("IPv6", &self.v6)] {
+            for p in protos {
+                if !have.contains(p) {
+                    let name = if *p == RuleProto::Udp { "UDP" } else { "TCP" };
+                    return Some(format!("{name} over {family}"));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Why `change` is refused on a node whose firewall reads `status`, or `None`.
 /// Server-side lockout guard, run by the hub (early), the agent and the helper:
 /// one pending change at a time; never deny SSH, `tailscale0`, `lo`, the
@@ -676,24 +736,40 @@ pub fn firewall_change_refusal(
             if !policy.blocks() {
                 return None;
             }
-            let allows = |pred: &dyn Fn(&FirewallRuleSpec) -> bool| {
-                status
-                    .rules
-                    .iter()
-                    .filter_map(|r| r.spec.as_ref())
-                    .any(|s| !s.action.blocks() && pred(s))
+            // What the allow rules matching `pred` cover, per family and
+            // protocol (P3-M5: "from 0.0.0.0/0" is IPv4 only).
+            let covered = |pred: &dyn Fn(&FirewallRuleSpec) -> bool| {
+                let mut c = Coverage::default();
+                for s in status.rules.iter().filter_map(|r| r.spec.as_ref()) {
+                    if !s.action.blocks() && pred(s) {
+                        c.add(s);
+                    }
+                }
+                c
             };
             for p in ssh {
-                if !allows(&|s| s.covers_tcp_port(*p) && s.from_anywhere() && s.interface.is_none())
-                {
+                let c = covered(&|s| s.covers_tcp_port(*p) && s.interface.is_none());
+                if c.none(&[RuleProto::Tcp]) {
                     return Some(format!(
                         "default deny incoming needs an allow rule for SSH ({p}/tcp from anywhere) first"
                     ));
                 }
+                if let Some(family) = c.missing_family(&[RuleProto::Tcp]) {
+                    return Some(format!(
+                        "default deny incoming needs SSH ({p}/tcp) allowed from anywhere over {family} too (no source, or both 0.0.0.0/0 and ::/0)"
+                    ));
+                }
             }
-            if !allows(&|s| s.on_interface(TAILSCALE_INTERFACE) && s.port.is_none()) {
+            let both = [RuleProto::Tcp, RuleProto::Udp];
+            let c = covered(&|s| s.on_interface(TAILSCALE_INTERFACE) && s.port.is_none());
+            if c.none(&both) {
                 return Some(format!(
                     "default deny incoming needs an allow rule for all traffic on {TAILSCALE_INTERFACE} first"
+                ));
+            }
+            if let Some(missing) = c.missing(&both) {
+                return Some(format!(
+                    "default deny incoming needs all traffic on {TAILSCALE_INTERFACE} allowed for TCP and UDP from both families first ({missing} is not)"
                 ));
             }
             None
@@ -1074,6 +1150,64 @@ mod tests {
             policy: FirewallPolicy::Allow,
         };
         assert_eq!(firewall_change_refusal(&allow, &status(vec![]), &p), None);
+    }
+
+    #[test]
+    fn default_deny_needs_ssh_from_both_families_and_tailscale_tcp_and_udp() {
+        // P3-M5 / G2-L6: an IPv4-only SSH allow ("from 0.0.0.0/0") counted as
+        // "anywhere", so default deny locked SSH over IPv6 out; a TCP-only
+        // tailscale0 allow left the tailnet's UDP (WireGuard, DNS) dropped.
+        let deny = FirewallChange::SetDefaultIncoming { policy: FirewallPolicy::Deny };
+        let p = ops();
+        let tail = rule("ufw:9", on("tailscale0", Allow), false);
+        let ssh_both = |extra: Vec<FirewallRule>| {
+            let mut r = vec![
+                rule("ufw:1", spec(Allow, Tcp, Some(22), None), false),
+                rule("ufw:2", spec(Allow, Tcp, Some(2222), None), false),
+            ];
+            r.extend(extra);
+            status(r)
+        };
+        // SSH 22 only from 0.0.0.0/0: refused, naming IPv6.
+        let v4_only = status(vec![
+            rule("ufw:1", spec(Allow, Tcp, Some(22), Some("0.0.0.0/0")), false),
+            rule("ufw:2", spec(Allow, Tcp, Some(2222), None), false),
+            tail.clone(),
+        ]);
+        let why = firewall_change_refusal(&deny, &v4_only, &p);
+        assert!(why.as_deref().is_some_and(|w| w.contains("22/tcp") && w.contains("IPv6")), "{why:?}");
+        // Only from ::/0: refused, naming IPv4.
+        let v6_only = status(vec![
+            rule("ufw:1", spec(Allow, Tcp, Some(22), Some("::/0")), false),
+            rule("ufw:2", spec(Allow, Tcp, Some(2222), None), false),
+            tail.clone(),
+        ]);
+        let why = firewall_change_refusal(&deny, &v6_only, &p);
+        assert!(why.as_deref().is_some_and(|w| w.contains("22/tcp") && w.contains("IPv4")), "{why:?}");
+        // Both 0.0.0.0/0 and ::/0 (as UFW lists "Anywhere" and "Anywhere (v6)"): fine.
+        let split = status(vec![
+            rule("ufw:1", spec(Allow, Tcp, Some(22), Some("0.0.0.0/0")), false),
+            rule("ufw:2", spec(Allow, Tcp, Some(22), Some("::/0")), false),
+            rule("ufw:3", spec(Allow, Tcp, Some(2222), None), false),
+            tail.clone(),
+        ]);
+        assert_eq!(firewall_change_refusal(&deny, &split, &p), None);
+        // tailscale0 TCP only: refused, naming UDP.
+        let mut tcp_only = on("tailscale0", Allow);
+        tcp_only.proto = Tcp;
+        let why = firewall_change_refusal(&deny, &ssh_both(vec![rule("ufw:9", tcp_only.clone(), false)]), &p);
+        assert!(why.as_deref().is_some_and(|w| w.contains("tailscale0") && w.contains("UDP")), "{why:?}");
+        // tailscale0 TCP and UDP as two rules: fine; proto any: fine.
+        let mut udp_only = on("tailscale0", Allow);
+        udp_only.proto = Udp;
+        let both = ssh_both(vec![rule("ufw:9", tcp_only, false), rule("ufw:10", udp_only, false)]);
+        assert_eq!(firewall_change_refusal(&deny, &both, &p), None);
+        assert_eq!(firewall_change_refusal(&deny, &ssh_both(vec![tail]), &p), None);
+        // tailscale0 only from the IPv4 tailnet: IPv6 tailnet traffic would drop.
+        let mut v4_tail = on("tailscale0", Allow);
+        v4_tail.source = Some(cidr("100.64.0.0/10"));
+        let why = firewall_change_refusal(&deny, &ssh_both(vec![rule("ufw:9", v4_tail, false)]), &p);
+        assert!(why.as_deref().is_some_and(|w| w.contains("tailscale0")), "{why:?}");
     }
 
     #[test]

@@ -25,7 +25,7 @@ describe("App tab shell", () => {
     vi.restoreAllMocks();
   });
 
-  it("shows five accessible tabs; Processes is selected first; Security is live and Storage arrives in a later phase", async () => {
+  it("shows five accessible tabs; Processes is selected first; Security and Storage are live", async () => {
     await boot();
     const list = screen.getByRole("tablist", { name: "Node views" });
     const tabs = within(list).getAllByRole("tab");
@@ -39,8 +39,8 @@ describe("App tab shell", () => {
     fireEvent.click(tab("Security"));
     expect(screen.getByRole("tabpanel")).toHaveTextContent(/Waiting for the security snapshot/);
     fireEvent.click(tab("Storage & SMART"));
-    expect(screen.getByRole("tabpanel")).toHaveTextContent(/arrives in a later phase/);
-    expect(screen.getByRole("tabpanel")).toHaveTextContent(/Phase 4/);
+    // Phase 4 replaced the placeholder with the Storage & SMART tab.
+    expect(screen.getByRole("tabpanel")).toHaveTextContent(/Waiting for the storage snapshot/);
   });
 
   it("switches tabs with 1-5, ignores them while typing, with modifiers, or with the drawer open", async () => {
@@ -138,7 +138,8 @@ describe("App tab shell", () => {
     fireEvent.click(tab("Security"));
     expect(api.topics).toEqual([`n-2 {"kind":"Security"}`]);
     fireEvent.click(tab("Storage & SMART"));
-    expect(api.topics).toEqual([]);
+    // Phase 4: the Storage tab holds its own topic.
+    expect(api.topics).toEqual([`n-2 {"kind":"Storage"}`]);
   });
 
   it("acts on a unit through the confirm modal with a typed reason (protected Stop disabled with its reason)", async () => {

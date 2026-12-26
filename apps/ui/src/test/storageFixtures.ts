@@ -720,3 +720,27 @@ export function storageSnapshot(over: Partial<StorageSnapshot> = {}): StorageSna
 export function diskIo(over: Partial<DiskIoSample> = {}): DiskIoSample {
   return { ...(structuredClone(SHOWCASE_IO) as DiskIoSample), ...over };
 }
+
+/** The showcase prune's report (old-migration and restic-backup removed, protected ones kept). */
+export function pruneReport(over: Partial<import("../types/generated/DockerPruneReport").DockerPruneReport> = {}): import("../types/generated/DockerPruneReport").DockerPruneReport {
+  return {
+    targets: ["stopped_containers", "dangling_images", "build_cache"],
+    removed_containers: [
+      { id: "9228f0b5f65c91c09cbd2b202b2a9fd483f04b658fa5175519d5e6fb5de3044d", name: "old-migration" },
+      { id: "370a32037e18410a925bd58cf52c3beb427b7de47a8dbeaebe8ab18b82692767", name: "restic-backup" },
+    ],
+    skipped_protected: [
+      { id: "d3fffa69cfe566713585e676c2d9c0907331220c0b2758921cfbde61418d0b62", name: "crabeye-backup" },
+      { id: "943848e20292a2ba018c601d6724a3dc57b6711725db2a15011afce16497d1d1", name: "db-snapshot" },
+    ],
+    skipped_not_stopped: [],
+    failed: [],
+    containers_reclaimed_bytes: 205_520_896,
+    images_deleted: 2,
+    images_reclaimed_bytes: 644_874_240,
+    build_cache_records_deleted: 2,
+    build_cache_reclaimed_bytes: 432_013_312,
+    target_errors: [],
+    ...over,
+  };
+}

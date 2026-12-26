@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { audit, cid } from "../test/fixtures";
+import { pruneReport } from "../test/storageFixtures";
 import { AuditLogDrawer, statusClass } from "./AuditLogDrawer";
 
 const ENTRIES = [
@@ -153,5 +154,31 @@ describe("AuditLogDrawer", () => {
     const pd = screen.getByTestId("audit-entry-pd");
     expect(within(pd).getByTestId("fw-report")).toHaveTextContent(/Applied; rolls back unless confirmed within 10 s/);
     expect(within(pd).queryByText("awaiting agent verdict…")).toBeNull();
+  });
+
+  it("styles all five states distinctly: PENDING, SUCCEEDED, DENIED, FAILED, ROLLED_BACK (E84)", () => {
+    const states = ["pending", "succeeded", "denied", "failed", "rolled_back"] as const;
+    const entries = states.map((status, i) => audit({ id: `s-${status}`, created_at_ms: 10 + i, status }));
+    render(<AuditLogDrawer open entries={entries} nodeNames={{}} onClose={() => {}} />);
+    for (const st of states) {
+      const badge = within(screen.getByTestId(`audit-entry-s-${st}`)).getByText(st.toUpperCase());
+      expect(badge).toHaveClass("badge", `st-${st}`);
+    }
+    expect(new Set(states.map(statusClass)).size).toBe(5);
+  });
+
+  it("shows a Docker prune with its report (removed, kept, reclaimed; volumes never)", () => {
+    const entry = audit({
+      id: "prune",
+      status: "succeeded",
+      action_type: "DockerPrune(stopped_containers+dangling_images+build_cache)",
+      target: { kind: "DockerPrune", targets: ["stopped_containers", "dangling_images", "build_cache"] },
+      result_message: "removed 2 containers",
+      report: { kind: "DockerPrune", ...pruneReport() },
+    });
+    render(<AuditLogDrawer open entries={[entry]} nodeNames={{ "n-2": "vps-showcase" }} onClose={() => {}} />);
+    const item = screen.getByTestId("audit-entry-prune");
+    expect(item).toHaveTextContent("docker prune: stopped containers, dangling images, build cache (volumes never)");
+    expect(within(item).getByTestId("prune-report")).toHaveTextContent(/Kept, protected \(2\).*crabeye-backup, db-snapshot/);
   });
 });

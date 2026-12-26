@@ -173,6 +173,8 @@ function targetKey(t: ConfirmTarget): string {
       return `s-${t.stack.project}`;
     case "security":
       return `sec-${JSON.stringify(t.request)}`;
+    case "prune":
+      return "prune";
   }
 }
 

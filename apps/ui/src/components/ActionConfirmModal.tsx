@@ -4,6 +4,7 @@ import type { AuditEntry } from "../types/generated/AuditEntry";
 import type { ComposeStack } from "../types/generated/ComposeStack";
 import type { DockerContainerAction } from "../types/generated/DockerContainerAction";
 import type { DockerContainerInfo } from "../types/generated/DockerContainerInfo";
+import type { DockerDiskUsage } from "../types/generated/DockerDiskUsage";
 import type { PendingFirewallChange } from "../types/generated/PendingFirewallChange";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { Signal } from "../types/generated/Signal";
@@ -60,6 +61,11 @@ export type ConfirmTarget =
       prefillReason?: string;
       /** The change's live countdown, shown in the dialog. */
       countdown?: { pending: PendingFirewallChange; receivedAt: number };
+    }
+  | {
+      /** Phase 4: Docker reclaim (stopped containers, dangling images, build cache; volumes never). */
+      kind: "prune";
+      docker: DockerDiskUsage;
     };
 
 interface Props {
@@ -197,6 +203,9 @@ function view(target: ConfirmTarget, nodeName: string): View {
         blocked: target.blocked ?? null,
         placeholder: target.placeholder,
       };
+    case "prune":
+      // Skeleton (P4 UI red).
+      return { title: "", note: null, meta: [], blocked: null, placeholder: "" };
   }
 }
 
@@ -212,6 +221,9 @@ function request(target: ConfirmTarget, signal: Signal): ActionRequest {
       return { kind: "DockerStackRestart", project: target.stack.project };
     case "security":
       return target.request;
+    case "prune":
+      // Skeleton (P4 UI red).
+      return { kind: "DockerPrune", targets: [] };
   }
 }
 

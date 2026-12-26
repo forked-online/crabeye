@@ -108,6 +108,12 @@ pub struct StorageModule {
     /// Cache lifetime and the "Check now" floor (shortened by tests).
     pub smart_ttl_ms: u64,
     pub smart_refresh_min_ms: u64,
+    /// Phase 4 Docker df (none = no Docker module: `docker` stays `None`).
+    docker: Option<Arc<crate::docker::DockerModule>>,
+    /// The last df, when it was read and the reclaim generation it saw.
+    df_cache: StdMutex<Option<(std::time::Instant, u64, crabeye_proto::DockerDiskUsage)>>,
+    /// df at most this often while the topic is on (Q6).
+    pub df_every: Duration,
 }
 
 impl StorageModule {
@@ -130,7 +136,23 @@ impl StorageModule {
             topics: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             smart_ttl_ms: SMART_CACHE_TTL_MS,
             smart_refresh_min_ms: SMART_REFRESH_MIN_INTERVAL_MS,
+            docker: None,
+            df_cache: StdMutex::new(None),
+            df_every: Duration::from_millis(crabeye_proto::DOCKER_DF_INTERVAL_MS),
         }
+    }
+
+    /// Docker df in snapshots through this module.
+    pub fn with_docker(mut self, docker: Arc<crate::docker::DockerModule>) -> Self {
+        self.docker = Some(docker);
+        self
+    }
+
+    /// The df for a snapshot: cached for `df_every` unless a reclaim ran since.
+    async fn docker_usage(&self) -> Option<crabeye_proto::DockerDiskUsage> {
+        self.docker.as_ref()?;
+        let _ = &self.df_cache;
+        todo!("P4-M3 StorageModule::docker_usage")
     }
 
     /// SMART through this helper.
@@ -338,6 +360,7 @@ impl StorageModule {
             snap.state = ModuleState::Restricted;
             snap.detail = Some(NO_SYS_BLOCK_DETAIL.into());
         }
+        snap.docker = self.docker_usage().await;
         snap.pools = pools.into_iter().map(|p| p.pool).collect();
         snap.hidden_mounts = set.hidden_mounts;
         snap.pools_truncated = set.pools_truncated;
@@ -478,6 +501,10 @@ pub async fn run_topic(module: Arc<StorageModule>, send: impl Fn(AgentMessage) +
                 send(AgentMessage::StorageSnapshot(Box::new(module.snapshot().await)));
                 module.schedule_smart(module.smart_ttl_ms);
                 snap_tick.reset();
+            }
+            () = crate::docker::reclaim::reclaimed().notified() => {
+                // A reclaim ran: the next snapshot reads a fresh df.
+                send(AgentMessage::StorageSnapshot(Box::new(module.snapshot().await)));
             }
             () = refresh.notified() => {
                 // "Check now": disks at least the floor old are re-read (a

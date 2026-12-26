@@ -66,10 +66,12 @@ impl AgentRuntime {
         let docker = Arc::new(DockerModule::new(DockerSettings::from_config(cfg)));
         let mut rt = Self::with_modules(Some(systemd.clone()), Some(docker.clone()));
         let security = Arc::new(SecurityModule::for_config(cfg, rt.fs.clone(), rt.me, Some(docker.clone())));
-        let mut streams = StreamContext::new(Some(systemd), Some(docker));
+        let mut streams = StreamContext::new(Some(systemd), Some(docker.clone()));
         streams.journalctl = cfg.journalctl_path.clone().into_os_string();
         streams.security = Some(security.clone());
-        let storage = Arc::new(StorageModule::for_root(cfg.storage.test_root.clone()).with_helper(security.helper()));
+        let storage = Arc::new(StorageModule::for_root(cfg.storage.test_root.clone())
+                .with_helper(security.helper())
+                .with_docker(docker.clone()));
         if let Some(root) = &cfg.storage.test_root {
             tracing::warn!(
                 "storage reads a SIMULATED tree at {} ([storage] test_root, showcase only)",

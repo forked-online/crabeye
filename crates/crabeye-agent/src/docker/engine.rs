@@ -15,6 +15,7 @@ use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 
 use super::model::{bare_name, canonical_name, RawContainer, RawInspect, RawPort};
+use super::reclaim::RawDiskUsage;
 
 /// Timeout for one Engine request (response headers; streams keep going).
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -340,5 +341,33 @@ impl Engine {
             .take_while(|e| std::future::ready(e.is_ok()))
             .map(|_| ())
             .boxed()
+    }
+
+    /// Phase 4 read: `GET /system/df?verbose=true`.
+    pub async fn disk_usage(&self) -> Result<RawDiskUsage, EngineError> {
+        todo!("P4-M3 Engine::disk_usage")
+    }
+
+    /// Phase 4: a fresh inspect with `size=true` (state, labels, `SizeRw`).
+    pub async fn inspect_sized(&self, id: &str) -> Result<(RawInspect, Option<u64>), EngineError> {
+        let _ = id;
+        todo!("P4-M3 Engine::inspect_sized")
+    }
+
+    /// Phase 4 write: delete one stopped container (the Engine refuses a
+    /// running one with 409; anonymous volumes and links stay).
+    pub async fn delete_stopped_container(&self, id: &str) -> Result<(), EngineError> {
+        let _ = id;
+        todo!("P4-M3 Engine::delete_stopped_container")
+    }
+
+    /// Phase 4 write: dangling images only; `(images deleted, bytes)`.
+    pub async fn reclaim_dangling_images(&self) -> Result<(u64, u64), EngineError> {
+        todo!("P4-M3 Engine::reclaim_dangling_images")
+    }
+
+    /// Phase 4 write: the build cache (records in use stay); `(records, bytes)`.
+    pub async fn reclaim_build_cache(&self) -> Result<(u64, u64), EngineError> {
+        todo!("P4-M3 Engine::reclaim_build_cache")
     }
 }

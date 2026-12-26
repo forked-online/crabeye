@@ -67,4 +67,11 @@
   - Opening the Audit drawer closes an open log panel; a `#token=…&tab=…&node=…` link drops `tab` and `node` after sign-in.
 
 ## Phase 4 (Epic #11)
+- SMART runs only while a Storage topic is open (decision Q3): a disk that starts failing while nobody looks is not noticed until the tab opens. Phase 5 alerts can add a background sweep.
+- tmpfs mounts are hidden (decision Q5), so a full `/tmp` tmpfs is not shown; memory is in vitals.
+- Docker df runs at most every 60 s while the tab is open (Q6); on a large host the volume sizing inside `/system/df` can be slow. If the Engine load is a problem, request only image/container/build-cache usage and show volumes as a count.
+- Only `DanglingImages` is a prune target (Q1): tagged but unused images (a possible rollback point) are never pruned. An opt-in target would need its own confirmation.
+- The sandbox has no helper and no smartctl, so the real-host demo shows SMART "crabeye-sec-helper is not installed"; the "smartctl is not installed (package smartmontools)" text and the no-sudo Restricted path are proven by the helper and agent tests only (matrix E37/E38).
+- The showcase's Effective Exposure rows for 9187 and 2222 need those wildcard ports free. When another worktree's showcase or sim tests hold them at the same moment, the Phase 3 exposure check fails (seen once in P4-M5, green on the rerun). Not a product issue; the simulator logs "cannot listen" and leaves the row out.
+- A showcase prune changes the simulator's state until the demo restarts (the removed containers and images do not come back).
 - Docker df is mapped from the Engine API 1.52+ `/system/df` shape that bollard 0.22 decodes (`ImageUsage`/`ContainerUsage`/`VolumeUsage`/`BuildCacheUsage` + `Items`). An older Engine answering the legacy shape (`LayersSize`, `Images`, `Containers`, ...) would show zero categories and no candidates; the prune itself does not depend on df. Related, pre-existing since Phase 2: the bollard client pins API version 1.57 without negotiation, so an Engine older than API 1.57 may refuse requests ("client version is too new"); verify on the VPS's Docker version and add `negotiate_version` if needed.

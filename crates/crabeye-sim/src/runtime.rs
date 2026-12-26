@@ -138,9 +138,90 @@ impl ContainerRt {
     }
 }
 
+/// Phase 4: one image in the Engine's store (`/system/df`, image prune).
+#[derive(Debug, Clone)]
+pub(crate) struct ImageRt {
+    pub id: String,
+    /// Empty for a dangling image.
+    pub tags: Vec<String>,
+    pub size: u64,
+}
+
+/// Phase 4: one build cache record (`/system/df`, build prune).
+#[derive(Debug, Clone)]
+pub(crate) struct CacheRt {
+    pub id: String,
+    pub size: u64,
+    pub in_use: bool,
+    pub shared: bool,
+}
+
+/// Phase 4: one named volume. Shown only: nothing ever removes one.
+#[derive(Debug, Clone)]
+pub(crate) struct VolumeRt {
+    pub name: &'static str,
+    pub size: u64,
+    pub ref_count: u64,
+}
+
 pub(crate) struct State {
     pub units: Vec<UnitRt>,
     pub containers: Vec<ContainerRt>,
+    pub images: Vec<ImageRt>,
+    pub build_cache: Vec<CacheRt>,
+    pub volumes: Vec<VolumeRt>,
+}
+
+const MB: u64 = 1024 * 1024;
+
+/// The image store: one tagged image per distinct container image, sized
+/// from its name so runs are repeatable, plus two dangling layers left by
+/// rebuilds.
+fn image_inventory(containers: &[ContainerRt]) -> Vec<ImageRt> {
+    let mut out: Vec<ImageRt> = Vec::new();
+    for c in containers {
+        if out.iter().any(|i| i.tags.iter().any(|t| t == c.spec.image)) {
+            continue;
+        }
+        let spread = c.spec.image.bytes().map(u64::from).sum::<u64>() % 480;
+        out.push(ImageRt {
+            id: format!("sha256:{}", container_id(c.spec.image)),
+            tags: vec![c.spec.image.to_string()],
+            size: (40 + spread) * MB,
+        });
+    }
+    for (seed, mb) in [("dangling-blog-build-1", 318), ("dangling-blog-build-2", 297)] {
+        out.push(ImageRt {
+            id: format!("sha256:{}", container_id(seed)),
+            tags: Vec::new(),
+            size: mb * MB,
+        });
+    }
+    out
+}
+
+fn build_cache_inventory() -> Vec<CacheRt> {
+    [
+        ("blog-npm-ci", 412, false, false),
+        ("blog-base-layer", 96, false, true),
+        ("blog-current-build", 37, true, false),
+    ]
+    .into_iter()
+    .map(|(seed, mb, in_use, shared)| CacheRt {
+        id: container_id(seed)[..25].to_string(),
+        size: mb * MB,
+        in_use,
+        shared,
+    })
+    .collect()
+}
+
+fn volume_inventory() -> Vec<VolumeRt> {
+    vec![
+        VolumeRt { name: "blog_pgdata", size: 1_840 * MB, ref_count: 1 },
+        VolumeRt { name: "monitoring_prometheus", size: 2_310 * MB, ref_count: 1 },
+        VolumeRt { name: "old_uploads", size: 655 * MB, ref_count: 0 },
+    ]
 }
 
 /// Shared by the D-Bus objects, the Engine API and the background tasks.
@@ -436,6 +517,9 @@ async fn boot(core: &Arc<Core>) -> anyhow::Result<()> {
         ctr_rts.push(c);
     }
     let mut st = core.state();
+    st.images = image_inventory(&ctr_rts);
+    st.build_cache = build_cache_inventory();
+    st.volumes = volume_inventory();
     st.units = unit_rts;
     st.containers = ctr_rts;
     Ok(())
@@ -736,6 +820,8 @@ pub async fn run(opts: SimOptions, shutdown: impl Future<Output = ()>) -> anyhow
     }
     std::os::unix::fs::symlink(&opts.journalctl_exe, &paths.journalctl)
         .with_context(|| format!("linking {}", paths.journalctl.display()))?;
+    let storage = crate::storage::StoragePaths::new(&paths.dir);
+    crate::storage::seed(&storage).context("seeding the storage pillar")?;
     let _exposure = match &opts.sectool_exe {
         Some(exe) => {
             crate::security::seed(&crate::security::SecPaths::new(&paths.dir), exe)
@@ -755,6 +841,9 @@ pub async fn run(opts: SimOptions, shutdown: impl Future<Output = ()>) -> anyhow
         state: Mutex::new(State {
             units: Vec::new(),
             containers: Vec::new(),
+            images: Vec::new(),
+            build_cache: Vec::new(),
+            volumes: Vec::new(),
         }),
         docker_events: broadcast::channel(256).0,
         docker_logs: broadcast::channel(1024).0,
@@ -787,10 +876,19 @@ pub async fn run(opts: SimOptions, shutdown: impl Future<Output = ()>) -> anyhow
         let core = core.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(300));
+            let booted = Instant::now();
+            let mut last_io = booted;
             loop {
                 tick.tick().await;
                 chatter_tick(&core);
                 supervise_tick(&core).await;
+                if last_io.elapsed() >= Duration::from_secs(1) {
+                    last_io = Instant::now();
+                    let ms = u64::try_from(booted.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    if let Err(e) = crate::storage::write_diskstats(&storage, ms) {
+                        eprintln!("crabeye-sim: diskstats: {e}");
+                    }
+                }
             }
         })
     };

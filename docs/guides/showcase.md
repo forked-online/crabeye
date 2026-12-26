@@ -35,6 +35,9 @@ config points at simulated endpoints served by `crabeye-sim`
 | host identity | `Hello` | `[host_info_override]`: hostname `vps-showcase`, Debian 12, kernel `6.1.0-28-cloud-amd64`, Tailscale IP `100.88.12.34` |
 | Fail2ban | the REAL `crabeye-sec-helper` (direct mode, test config): `fail2ban-client` argv, read-only SQLite `bips` read, managed whitelist file, guards | `crabeye-sim-sectool` copied to `$TMP/sim/sec-bin/fail2ban-client` (jails sshd / nginx-http-auth / recidive, state in `sec-root/var/lib/crabeye-sim/f2b.json`, a real database at `sec-root/var/lib/fail2ban/fail2ban.sqlite3` kept in step) |
 | firewall | the same helper: UFW parsing, strict argv, snapshot → apply → verify → restore, dead-man's switch in the agent (10 s here) | `sec-bin/ufw` (rules in `sec-root/etc/ufw/user.rules`, default policy in `sec-root/etc/default/ufw`), `sec-bin/nft` (Docker's chains only), `sec-bin/sshd` (`-T`: ports 22 and 2222) |
+| storage pools, disks, I/O (Phase 4) | the REAL storage collector: mountinfo parsing and filter, dedupe by `major:minor` + Btrfs fsid, subvolumes and bind mounts, device chains from `/sys`, two-sample diskstats rates | `[storage] test_root = '$TMP/sim/storage-root'` (refused unless it holds the `CRABEYE-SIMULATED-STORAGE` marker, is owned by the agent's uid and is absolute; the agent logs a warning when it is set): `proc/self/mountinfo`, `proc/diskstats` (rewritten atomically every second with growing counters), `sys/block`, `sys/class/block`, `sys/dev/block`, `sys/fs/btrfs/<fsid>`, `dev/mapper`, `dev/disk/by-uuid`, and `statvfs.json` in place of `statvfs(2)` |
+| SMART (Phase 4) | the REAL helper's `SmartRead` (exact argv `smartctl --json=c -n standby -a /dev/<disk>`, whole-disk check, timeout, output cap) and the shared classification in `crabeye-proto` | `sec-bin/smartctl` (a copy of `crabeye-sim-sectool`) answering only that argv with canned JSON; `sec-root/sys/block/<disk>` for the whole-disk check; every read goes to `calls.log` |
+| Docker reclaim (Phase 4) | the REAL `/system/df` mapping and `DockerPrune` (stopped containers one by one after a sized inspect, `v=false, force=false, link=false`; images `dangling=true`; build cache `all=true`) | the same Engine socket gains `GET /system/df`, `GET /containers/{id}/json?size=true`, `DELETE /containers/{id}` (409 when running, 400 + `REFUSED` in `calls.log` for `force`/`v`/`link`), `POST /images/prune` (400 unless the filter is exactly `dangling=true`), `POST /build/prune`; any volume call answers 404 and is logged |
 | processes, vitals | unchanged | **not simulated**: this host's real `/proc` (the simulator adds two wildcard listeners, 9187 and 2222, for Effective Exposure) |
 
 Two agent config keys make this possible (both validated at load, both useful
@@ -110,6 +113,15 @@ written by `demo.sh`):
 | Dead-man's switch | an applied change answers 202 and counts down 10 s; Confirm keeps it, Rollback now or doing nothing restores `user.rules` byte for byte (audit `rolled_back`) |
 | Effective Exposure | blog-web 8080 `DOCKER_BYPASSES_UFW`, postgres 5432 `LOCALHOST_ONLY`, grafana on the Tailscale IP `TAILNET_ONLY`, prometheus on 10.0.0.5 `PRIVATE_NETWORK_ONLY`, the simulator's 9187 `FIREWALL_BLOCKED` and 2222 `INTERNET_REACHABLE` (plus this host's own sockets) |
 
+**Storage & SMART** (Phase 4; needs `[storage] test_root`, written by `demo.sh`)
+
+| Part | What you see |
+|---|---|
+| Pools | ONE Btrfs pool at `/` on `nvme0n1 → nvme0n1p2 → dm-0` (LUKS2), 41 % used, inodes N/A, with 4 subvolume mounts (`/@` `/`, `/@home` `/home`, `/@log` `/var/log`, `/@pkg` `/var/cache/pacman/pkg`) and the bind mount `/srv/my data` of `/@home/me/data`; ext4 `/data` on `sda1` (87 % of bytes, 93 % of inodes); xfs `/archive` on `sdb1`; ext4 `/cold` on `sdc1`; ext4 `/boot` on `vda1`; 7 pseudo mounts (proc, sysfs, devtmpfs, tmpfs, cgroup2, overlay, squashfs) hidden and counted |
+| Disk I/O | read/write rates every 2 s for the whole disks `nvme0n1`, `sda`, `sdb`, `sdc`, `vda` (never `loop0`, partitions or `dm-0`) |
+| SMART | `nvme0n1` Healthy, `sda` Warning (hot in the past), `sdb` Failing (reallocated + pending, FAILED), `sdc` Standby (not woken: `-n standby`), `vda` UnsupportedVirtual (never sent to smartctl). Read when the Storage tab opens, cached 10 min; "Check now" inside the 60 s floor answers from the cache |
+| Docker reclaim | df with reclaimable images / containers / build cache, 2 dangling images, 3 volumes (`blog_pgdata`, `monitoring_prometheus`, `old_uploads`: shown, never touched); stopped candidates `old-migration` and `restic-backup` (removed by a prune), `crabeye-backup` (protected by name) and `db-snapshot` (`crabeye.protected=true`) kept. A prune changes the simulator's state until the demo restarts |
+
 ## `--showcase --check`
 
 Runs every existing demo check against `local-demo` (unchanged), then 20
@@ -145,6 +157,21 @@ with nothing reaching the simulated ufw; the security audit rows count 3 denied
 Security topic on `local-demo` answers with the helper Unavailable (not
 installed) and an unknown firewall.
 
+Then 12 storage checks (Phase 4): `storage` / `smart` Available; one Btrfs pool
+shown once with 4 subvolumes, the bind mount and the LUKS2 chain, inodes N/A;
+ext4 `/data` with 87 % bytes and 93 % inodes; the 7 pseudo mounts hidden and
+counted; DiskIo samples with non-zero rates for whole disks only; SMART through
+the real helper (Healthy / Warning / Failing / Standby / UnsupportedVirtual); a
+RefreshSmart inside the 60 s floor answered from the cache (smartctl ran 4 times
+in all, by `calls.log`); df (reclaimable space, 2 dangling images, 3 volumes,
+candidates and protected containers); `DockerPrune` succeeded with
+`old-migration` removed and both protected containers kept in its report; the
+next df has 0 dangling images, only the protected stopped containers and the 3
+volumes unchanged; no volume call and no protected removal in `calls.log`; the
+audit row succeeded with its report. Plain `demo.sh --check` gains one more: the
+Storage topic on `local-demo` (this host's pools, SMART Unavailable/Restricted
+without a helper, DiskIo samples).
+
 ## Safety
 
 - Unprivileged; no sudo; nothing touches `/etc`, the system or session bus, or a
@@ -167,7 +194,9 @@ journal/system/<unit>.jsonl   journal/user-<uid>/<unit>.jsonl
 helpers/<daemon>    -> crabeye-sim              (idle helper symlinks)
 sec-root/           stands in for / for crabeye-sec-helper (etc/ufw, etc/default/ufw,
                     etc/fail2ban/jail.d, etc/ssh, var/lib/fail2ban, var/lib/crabeye-sec)
-sec-bin/<tool>      copies of crabeye-sim-sectool (fail2ban-client, ufw, nft, sshd)
+sec-bin/<tool>      copies of crabeye-sim-sectool (fail2ban-client, ufw, nft, sshd, smartctl)
+storage-root/       the showcase agent's [storage] test_root (marker file, proc/self/mountinfo,
+                    proc/diskstats, sys/..., dev/..., statvfs.json)
 sec-helper-test.json  the helper's test config (root, tools, assume_privileged)
 calls.log           every state-changing call that reached the simulator
 agent.pid           written by demo.sh: crabeye-agent.service's MainPID

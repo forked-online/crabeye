@@ -52,12 +52,13 @@ fn seeding_writes_a_valid_helper_test_config_and_the_tree() {
     let cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p.config).expect("cfg")).expect("json");
     assert_eq!(cfg["root"], serde_json::json!(std::fs::canonicalize(&p.root).expect("root")));
     assert_eq!(cfg["assume_privileged"], true);
-    for key in ["fail2ban_client", "ufw", "nft", "sshd"] {
+    for key in ["fail2ban_client", "ufw", "nft", "sshd", "smartctl"] {
         let tool = cfg[key].as_str().expect(key);
         assert!(Path::new(tool).is_file(), "{tool}");
     }
     let cfg_keys: Vec<&String> = cfg.as_object().expect("obj").keys().collect();
-    assert_eq!(cfg_keys.len(), 6, "only HelperTestConfig keys: {cfg_keys:?}");
+    // Phase 4 added `smartctl` to HelperTestConfig.
+    assert_eq!(cfg_keys.len(), 7, "only HelperTestConfig keys: {cfg_keys:?}");
     assert!(p.path("/etc/fail2ban/jail.d").is_dir());
     assert!(!p.path("/etc/fail2ban/jail.d/99-crabeye-whitelist.local").exists());
     assert!(std::fs::read_to_string(p.ufw_rules()).expect("rules").contains(EARLIER_MANAGED_RULE));

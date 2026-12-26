@@ -34,6 +34,9 @@ export function frameTopic(msg: UiServerMessage): { nodeId: string; topic: Strea
       return { nodeId: msg.data.node_id, topic: { kind: "ContainerStats", id: msg.data.stats.id } };
     case "SecuritySnapshot":
       return { nodeId: msg.data.node_id, topic: { kind: "Security" } };
+    case "StorageSnapshot":
+    case "DiskIo":
+      return { nodeId: msg.data.node_id, topic: { kind: "Storage" } };
     case "StreamError":
       return { nodeId: msg.data.node_id, topic: msg.data.topic };
     default:
@@ -80,6 +83,11 @@ export class StreamHub {
       if (!this.regs.delete(id)) return;
       this.conn?.unsubscribeTopic(nodeId, topic);
     };
+  }
+
+  /** Phase 4 "Check now" for a node (sent only on a live connection). */
+  refreshSmart(nodeId: string): void {
+    this.conn?.refreshSmart(nodeId);
   }
 
   dispatch(msg: UiServerMessage): boolean {

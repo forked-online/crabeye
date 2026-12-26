@@ -12,6 +12,7 @@
 pub mod ctx;
 pub mod fail2ban;
 pub mod firewall;
+pub mod smart;
 pub mod tool;
 pub mod whitelist;
 
@@ -84,10 +85,13 @@ pub fn probe(ctx: &Ctx) -> HelperProbe {
             firewall: ModuleState::Restricted,
             firewall_detail: Some(NOT_ROOT.into()),
             backend: crabeye_proto::firewall::FirewallBackend::None,
+            smart: ModuleState::Restricted,
+            smart_detail: Some(NOT_ROOT.into()),
         };
     }
     let (fail2ban, fail2ban_detail) = fail2ban::probe(ctx);
     let (firewall, firewall_detail, backend) = firewall::probe(ctx);
+    let (smart, smart_detail) = smart::probe(ctx);
     HelperProbe {
         helper_version: env!("CARGO_PKG_VERSION").to_string(),
         privileged: ctx.privileged,
@@ -97,6 +101,8 @@ pub fn probe(ctx: &Ctx) -> HelperProbe {
         firewall,
         firewall_detail,
         backend,
+        smart,
+        smart_detail,
     }
 }
 
@@ -111,11 +117,17 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
     if let HelperOp::Fail2banStatus { settings_for } = op {
         return Ok(HelperResult::Fail2ban(fail2ban::snapshot(ctx, settings_for)));
     }
+    // Read-only: never waits for (or holds) the state lock.
+    if let HelperOp::SmartRead { device } = op {
+        return smart::read(ctx, device);
+    }
     let _lock = lock(ctx)?;
     // What a crashed run left behind (only under the lock).
     firewall::tidy(ctx);
     match op {
-        HelperOp::Probe | HelperOp::Fail2banStatus { .. } => unreachable_op(),
+        HelperOp::Probe | HelperOp::Fail2banStatus { .. } | HelperOp::SmartRead { .. } => {
+            unreachable_op()
+        }
         HelperOp::Fail2banBan { jail, ip, protected } => fail2ban::ban(ctx, jail, *ip, protected),
         HelperOp::Fail2banUnban { jail, ip } => fail2ban::unban(ctx, jail, *ip),
         HelperOp::WhitelistAdd { scope, cidr } => whitelist::add(ctx, scope, cidr),

@@ -92,6 +92,8 @@ struct LatestSlots {
     units: Option<AgentMessage>,
     docker: Option<AgentMessage>,
     security: Option<AgentMessage>,
+    storage: Option<AgentMessage>,
+    disk_io: Option<AgentMessage>,
     replaced: u64,
 }
 
@@ -100,7 +102,8 @@ impl LatestLane {
         Self::default()
     }
 
-    /// Queue `msg` (a `SystemdUnits`, `DockerSnapshot` or `SecuritySnapshot`), replacing a waiting
+    /// Queue `msg` (a `SystemdUnits`, `DockerSnapshot`, `SecuritySnapshot`,
+    /// `StorageSnapshot` or `DiskIo`), replacing a waiting
     /// one of the same kind. Any other message is refused (returned).
     pub fn put(&self, msg: AgentMessage) -> Result<(), Box<AgentMessage>> {
         {
@@ -109,6 +112,8 @@ impl LatestLane {
                 AgentMessage::SystemdUnits(_) => &mut slots.units,
                 AgentMessage::DockerSnapshot(_) => &mut slots.docker,
                 AgentMessage::SecuritySnapshot(_) => &mut slots.security,
+                AgentMessage::StorageSnapshot(_) => &mut slots.storage,
+                AgentMessage::DiskIo(_) => &mut slots.disk_io,
                 _ => return Err(Box::new(msg)),
             };
             let replaced = slot.replace(msg).is_some();
@@ -129,6 +134,8 @@ impl LatestLane {
             .into_iter()
             .chain(slots.docker.take())
             .chain(slots.security.take())
+            .chain(slots.storage.take())
+            .chain(slots.disk_io.take())
             .collect()
     }
 
@@ -198,6 +205,8 @@ pub struct StreamContext {
     pub docker: Option<Arc<DockerModule>>,
     /// Phase 3: the `Security` topic's producer.
     pub security: Option<Arc<crate::security::SecurityModule>>,
+    /// Phase 4: the `Storage` topic's producer.
+    pub storage: Option<Arc<crate::storage::StorageModule>>,
     /// The journalctl program (`journalctl`, found on `PATH`).
     pub journalctl: OsString,
     pub agent_uid: u32,
@@ -219,6 +228,7 @@ impl StreamContext {
             systemd,
             docker,
             security: None,
+            storage: None,
             journalctl: OsString::from(crate::systemd::journal::JOURNALCTL),
             batch_interval: Duration::from_millis(LOG_BATCH_INTERVAL_MS),
             batch_max_bytes: LOG_BATCH_MAX_BYTES,
@@ -322,6 +332,13 @@ impl TopicManager {
 
 async fn run_topic(ctx: Arc<StreamContext>, lanes: Lanes, sink: SnapshotSink, topic: StreamTopic) {
     match topic.clone() {
+        StreamTopic::Storage => {
+            let Some(m) = ctx.storage.clone() else {
+                stream_error(&lanes, topic, "storage is not available on this agent");
+                return;
+            };
+            crate::storage::run_topic(m, move |msg| sink.send(msg)).await;
+        }
         StreamTopic::Security => {
             let Some(sec) = ctx.security.clone() else {
                 stream_error(&lanes, topic, "security is not available on this agent");

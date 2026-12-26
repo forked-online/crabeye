@@ -511,13 +511,57 @@ fn only_allowlisted_docker_calls_exist_in_the_agent() {
         "init_swarm",
         "join_swarm",
     ];
+    // Phase 4 (plan 6.4): strict, counted exceptions in docker/engine.rs only.
+    let engine_exactly_once = ["remove_container", "prune_images", "prune_build"];
+    // Forbidden everywhere, engine.rs included, with no exception.
+    let always_forbidden = [
+        "prune_volumes",
+        "remove_volume",
+        "prune_containers",
+        "prune_networks",
+        "prune_system",
+        "remove_image",
+        "force: true",
+        "v: true",
+        "link: true",
+    ];
     for f in &files {
         let text = std::fs::read_to_string(f).expect("read");
+        let rel = f.strip_prefix(&src).expect("rel");
+        let is_engine = rel == Path::new("docker/engine.rs");
         for word in forbidden {
+            if is_engine && (word == "prune_" || engine_exactly_once.contains(&word)) {
+                continue;
+            }
             assert!(!text.contains(word), "{} mentions {word}", f.display());
         }
-        let rel = f.strip_prefix(&src).expect("rel");
-        if rel != Path::new("docker/engine.rs") {
+        for word in always_forbidden {
+            assert!(!text.contains(word), "{} mentions {word}", f.display());
+        }
+        for line in text.lines() {
+            if let Some(at) = line.find("\"dangling\"") {
+                assert!(!line[at..].contains("\"false\""), "{}: dangling=false: {line}", f.display());
+            }
+        }
+        if is_engine {
+            for word in engine_exactly_once {
+                assert_eq!(text.matches(word).count(), 1, "docker/engine.rs must mention {word} exactly once");
+            }
+            assert_eq!(
+                text.matches("RemoveContainerOptions { v: false, force: false, link: false }").count(),
+                1,
+                "the one container removal uses v=false, force=false, link=false"
+            );
+            for (i, _) in text.match_indices("prune_") {
+                let rest = &text[i..];
+                assert!(
+                    rest.starts_with("prune_images(") || rest.starts_with("prune_build("),
+                    "docker/engine.rs: prune_ must be prune_images( or prune_build(: {}",
+                    &rest[..rest.len().min(40)]
+                );
+            }
+        }
+        if !is_engine {
             assert!(
                 !text.contains("bollard::") && !text.contains("use bollard"),
                 "{} imports bollard; only docker/engine.rs may",

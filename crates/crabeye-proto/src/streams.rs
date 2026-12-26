@@ -50,6 +50,9 @@ pub enum StreamTopic {
     ContainerStats { id: ContainerId },
     /// Phase 3: Fail2ban, firewall and Effective Exposure (`SecuritySnapshot`).
     Security,
+    /// Phase 4: pools, disks, SMART, Docker df (`StorageSnapshot`) and live
+    /// disk I/O (`DiskIo`).
+    Storage,
 }
 
 impl StreamTopic {
@@ -58,6 +61,7 @@ impl StreamTopic {
     pub fn min_protocol(&self) -> u32 {
         match self {
             StreamTopic::Security => crate::MIN_PROTOCOL_PHASE3,
+            StreamTopic::Storage => crate::MIN_PROTOCOL_PHASE4,
             _ => crate::MIN_PROTOCOL_PHASE2,
         }
     }

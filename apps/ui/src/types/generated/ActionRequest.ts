@@ -3,6 +3,7 @@ import type { ChangeId } from "./ChangeId";
 import type { Cidr } from "./Cidr";
 import type { ContainerId } from "./ContainerId";
 import type { DockerContainerAction } from "./DockerContainerAction";
+import type { DockerPruneTarget } from "./DockerPruneTarget";
 import type { DockerStackRestart } from "./DockerStackRestart";
 import type { FirewallChange } from "./FirewallChange";
 import type { JailName } from "./JailName";
@@ -19,4 +20,4 @@ export type ActionRequest = { "kind": "SignalProcess", pid: number, start_time_t
  * Validated at decode: Docker's name charset, at most 255 characters,
  * an optional leading '/'.
  */
-name: string, action: DockerContainerAction, } | { "kind": "DockerStackRestart" } & DockerStackRestart | { "kind": "UnbanIp", jail: JailName, ip: string, } | { "kind": "BanIp", jail: JailName, ip: string, } | { "kind": "AddWhitelist", scope: WhitelistScope, cidr: Cidr, } | { "kind": "RemoveWhitelist", scope: WhitelistScope, cidr: Cidr, } | { "kind": "FirewallChange", change: FirewallChange, } | { "kind": "ConfirmFirewallChange", change_id: ChangeId, } | { "kind": "RollbackFirewallChange", change_id: ChangeId, };
+name: string, action: DockerContainerAction, } | { "kind": "DockerStackRestart" } & DockerStackRestart | { "kind": "UnbanIp", jail: JailName, ip: string, } | { "kind": "BanIp", jail: JailName, ip: string, } | { "kind": "AddWhitelist", scope: WhitelistScope, cidr: Cidr, } | { "kind": "RemoveWhitelist", scope: WhitelistScope, cidr: Cidr, } | { "kind": "FirewallChange", change: FirewallChange, } | { "kind": "ConfirmFirewallChange", change_id: ChangeId, } | { "kind": "RollbackFirewallChange", change_id: ChangeId, } | { "kind": "DockerPrune", targets: Array<DockerPruneTarget>, };

@@ -25,6 +25,7 @@ use crate::docker::{DockerActionHandler, DockerModule, DockerSettings};
 use crate::procfs::vitals::VitalsSampler;
 use crate::procfs::{ProcFs, ProcessCollector, SelfIdentity};
 use crate::security::SecurityModule;
+use crate::storage::StorageModule;
 use crate::streams::{LatestLane, Lanes, StreamContext, TopicManager, STREAM_LANE_CAPACITY};
 use crate::systemd::{SystemdActionHandler, SystemdModule, SystemdSettings};
 
@@ -46,6 +47,8 @@ pub struct AgentRuntime {
     pub host_info_override: Option<HostInfoOverride>,
     /// Phase 3: Fail2ban, firewall and Effective Exposure through the helper.
     pub security: Option<Arc<SecurityModule>>,
+    /// Phase 4: storage pools, disk I/O (and SMART, Docker df).
+    pub storage: Option<Arc<StorageModule>>,
 }
 
 /// Session ids for the dead-man's switch (a change belongs to the session that applied it).
@@ -63,9 +66,20 @@ impl AgentRuntime {
         let docker = Arc::new(DockerModule::new(DockerSettings::from_config(cfg)));
         let mut rt = Self::with_modules(Some(systemd.clone()), Some(docker.clone()));
         let security = Arc::new(SecurityModule::for_config(cfg, rt.fs.clone(), rt.me, Some(docker.clone())));
-        let mut streams = StreamContext::new(Some(systemd), Some(docker));
+        let mut streams = StreamContext::new(Some(systemd), Some(docker.clone()));
         streams.journalctl = cfg.journalctl_path.clone().into_os_string();
         streams.security = Some(security.clone());
+        let storage = Arc::new(StorageModule::for_root(cfg.storage.test_root.clone())
+                .with_helper(security.helper())
+                .with_docker(docker.clone()));
+        if let Some(root) = &cfg.storage.test_root {
+            tracing::warn!(
+                "storage reads a SIMULATED tree at {} ([storage] test_root, showcase only)",
+                root.display()
+            );
+        }
+        streams.storage = Some(storage.clone());
+        rt.storage = Some(storage);
         rt.streams = Arc::new(streams);
         rt.host_info_override = cfg.host_info_override.clone();
         rt.security = Some(security);
@@ -98,6 +112,7 @@ impl AgentRuntime {
             reprobe_every: REPROBE_EVERY,
             host_info_override: None,
             security: None,
+            storage: None,
         }
     }
 
@@ -125,12 +140,19 @@ impl AgentRuntime {
             None => ModuleState::Unavailable,
         };
         let phase2 = NodeCapabilities::phase2(processes, sys, user, docker);
-        match &self.security {
+        let phase3 = match &self.security {
             Some(sec) => {
                 let p = sec.probe().await;
+                if let Some(st) = &self.storage {
+                    st.set_smart_probe(p.smart, p.smart_detail.clone());
+                }
                 NodeCapabilities::phase3(phase2, p.helper, p.fail2ban, p.firewall)
             }
             None => phase2,
+        };
+        match &self.storage {
+            Some(st) => NodeCapabilities::phase4(phase3, st.capability().await, st.smart_capability().await),
+            None => phase3,
         }
     }
 
@@ -393,6 +415,10 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                         });
                     }
                     Ok(HubMessage::Welcome { .. }) => {}
+                    Ok(HubMessage::RefreshSmart) => match &rt.storage {
+                        Some(st) => st.refresh_smart(),
+                        None => tracing::debug!("RefreshSmart: no storage module on this agent"),
+                    },
                     Ok(HubMessage::FirewallResolvedAck { change_id }) => {
                         tracing::debug!(%change_id, "firewall resolution acknowledged");
                         if let Some(sec) = rt.security.clone() {

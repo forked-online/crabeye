@@ -7,6 +7,7 @@ import type { UiServerMessage } from "../types/generated/UiServerMessage";
 export function testStreams() {
   const hub = new StreamHub();
   const held: string[] = [];
+  const refreshes: string[] = [];
   hub.attach({
     subscribe: () => {},
     unsubscribe: () => {},
@@ -15,11 +16,13 @@ export function testStreams() {
       const i = held.indexOf(`${n} ${topicKey(t)}`);
       if (i >= 0) held.splice(i, 1);
     },
+    refreshSmart: (n) => refreshes.push(n),
     close: () => {},
   });
   return {
     hub,
     held,
+    refreshes,
     holds: (node: string, topic: StreamTopic) => held.includes(`${node} ${topicKey(topic)}`),
     push: (m: UiServerMessage) =>
       act(() => {

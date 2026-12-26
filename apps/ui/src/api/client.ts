@@ -4,6 +4,7 @@ import type { NodeSummary } from "../types/generated/NodeSummary";
 import type { StreamTopic } from "../types/generated/StreamTopic";
 import type { UiClientMessage } from "../types/generated/UiClientMessage";
 import type { UiServerMessage } from "../types/generated/UiServerMessage";
+import type { VitalsSample } from "../types/generated/VitalsSample";
 import type { WsTicket } from "../types/generated/WsTicket";
 import { topicKey } from "../lib/streams";
 
@@ -37,12 +38,16 @@ export interface LiveConnection {
    */
   subscribeTopic(nodeId: string, topic: StreamTopic): void;
   unsubscribeTopic(nodeId: string, topic: StreamTopic): void;
+  /** Phase 4 "Check now": ask the node's agent for fresh SMART results (the hub forwards it only for a held Storage topic). */
+  refreshSmart(nodeId: string): void;
   close(): void;
 }
 
 export interface HubApi {
   listNodes(): Promise<NodeSummary[]>;
   listAudit(): Promise<AuditEntry[]>;
+  /** Persisted 10 s vitals rollups of one node from `fromMs` (the sidebar sparklines). */
+  nodeVitals(nodeId: string, fromMs: number): Promise<VitalsSample[]>;
   /** `stackMembers`: how many containers a stack restart will restart (scales the wait). */
   submitAction(nodeId: string, submission: ActionSubmission, opts?: { stackMembers?: number }): Promise<AuditEntry>;
   connect(handlers: LiveHandlers): LiveConnection;
@@ -83,6 +88,13 @@ export const CONTAINER_ACTION_TIMEOUT_MS = 30_000;
 export const FIREWALL_ACTION_TIMEOUT_MS = 75_000;
 
 /**
+ * A Docker prune (stopped containers one by one, then dangling images and
+ * build cache): the hub waits 120 s for the agent's verdict
+ * (`DOCKER_PRUNE_WAIT_MS`), so the request may take that long.
+ */
+export const DOCKER_PRUNE_TIMEOUT_MS = 125_000;
+
+/**
  * A Fail2ban ban / unban / whitelist change: one helper call (up to 25 s plus
  * the 2 s kill grace), so the hub waits 30 s for the verdict (P3R2-M5).
  */
@@ -99,6 +111,8 @@ export function actionTimeoutMs(request: ActionSubmission["request"], opts: { st
     case "ConfirmFirewallChange":
     case "RollbackFirewallChange":
       return FIREWALL_ACTION_TIMEOUT_MS;
+    case "DockerPrune":
+      return DOCKER_PRUNE_TIMEOUT_MS;
     case "BanIp":
     case "UnbanIp":
     case "AddWhitelist":
@@ -158,6 +172,7 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
   return {
     listNodes: () => json<NodeSummary[]>("/api/nodes"),
     listAudit: () => json<AuditEntry[]>("/api/audit?limit=200"),
+    nodeVitals: (nodeId, fromMs) => json<VitalsSample[]>(`/api/nodes/${encodeURIComponent(nodeId)}/vitals?from=${Math.floor(fromMs)}`),
     submitAction: (nodeId, submission, opts) =>
       json<AuditEntry>(
         `/api/nodes/${encodeURIComponent(nodeId)}/actions`,
@@ -295,6 +310,11 @@ export function createHubApi(baseUrl: string, token: string): HubApi {
           if (held.count > 0) return;
           topics.delete(key);
           send({ type: "Unsubscribe", data: { node_id: nodeId, topic: held.topic } });
+        },
+        refreshSmart(nodeId) {
+          // Not queued while the socket is down: the next snapshot after a
+          // reconnect is fresh anyway, and a late check would surprise.
+          send({ type: "RefreshSmart", data: { node_id: nodeId } });
         },
         close() {
           closed = true;

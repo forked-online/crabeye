@@ -20,6 +20,8 @@ pub const TOOLS: &[(&str, &str)] = &[
     ("ufw", "ufw"),
     ("nft", "nft"),
     ("sshd", "sshd"),
+    // Phase 4: the SMART stand-in (see `crate::storage`).
+    ("smartctl", "smartctl"),
 ];
 
 /// SSH ports `sshd -T` reports on the simulated VPS.
@@ -151,6 +153,11 @@ pub fn seed(paths: &SecPaths, sectool_exe: &Path) -> anyhow::Result<()> {
     ] {
         std::fs::create_dir_all(paths.path(d)).with_context(|| format!("creating {d}"))?;
     }
+    // Phase 4: the whole disks the helper's SmartRead check looks for.
+    for disk in crate::storage::SMART_DISKS {
+        std::fs::create_dir_all(paths.path(&format!("/sys/block/{disk}")))
+            .with_context(|| format!("creating sys/block/{disk}"))?;
+    }
     std::fs::create_dir_all(&paths.bin)?;
     for (_, name) in TOOLS {
         let target = paths.bin.join(name);
@@ -252,6 +259,17 @@ pub fn run_tool(paths: &SecPaths, tool: &str, args: &[String]) -> Output {
                 SSH_PORTS[0], SSH_PORTS[1]
             )),
             _ => refused(paths, tool, args),
+        },
+        "smartctl" => match crate::storage::smartctl(args) {
+            Some((stdout, code)) => {
+                record(paths, &format!("smartctl {}", args.last().map(String::as_str).unwrap_or("")));
+                Output {
+                    stdout,
+                    stderr: String::new(),
+                    code,
+                }
+            }
+            None => refused(paths, tool, args),
         },
         _ => refused(paths, tool, args),
     }

@@ -124,6 +124,9 @@ pub struct ProbeStates {
     pub helper_detail: Option<String>,
     pub fail2ban: ModuleState,
     pub firewall: ModuleState,
+    /// Phase 4: SMART through the helper (an older helper reads Unavailable).
+    pub smart: ModuleState,
+    pub smart_detail: Option<String>,
 }
 
 impl ProbeStates {
@@ -135,18 +138,30 @@ impl ProbeStates {
                     .then(|| p.fail2ban_detail.clone().unwrap_or_else(|| "crabeye-sec-helper is not running as root".into())),
                 fail2ban: p.fail2ban,
                 firewall: p.firewall,
+                // An older helper has no smart fields (Unavailable, no detail).
+                smart_detail: match (&p.smart, &p.smart_detail) {
+                    (ModuleState::Unavailable, None) => {
+                        Some(crate::storage::smart::SMART_HELPER_TOO_OLD.to_string())
+                    }
+                    (_, d) => d.clone(),
+                },
+                smart: p.smart,
             },
             Err(CallError::Unavailable(m)) => Self {
                 helper: ModuleState::Unavailable,
-                helper_detail: Some(m),
+                helper_detail: Some(m.clone()),
                 fail2ban: ModuleState::Unavailable,
                 firewall: ModuleState::Unavailable,
+                smart: ModuleState::Unavailable,
+                smart_detail: Some(m.clone()),
             },
             Err(e) => Self {
                 helper: ModuleState::Restricted,
                 helper_detail: Some(e.message()),
                 fail2ban: ModuleState::Restricted,
                 firewall: ModuleState::Restricted,
+                smart: ModuleState::Restricted,
+                smart_detail: Some(e.message()),
             },
         }
     }

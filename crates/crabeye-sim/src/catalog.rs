@@ -93,6 +93,8 @@ pub struct ContainerSpec {
     pub cpu_pct: f64,
     pub mem_mb: u64,
     pub pids: u32,
+    /// Phase 4: the writable layer (`SizeRw`, `/system/df`).
+    pub size_rw_mb: u64,
 }
 
 impl ContainerSpec {
@@ -771,6 +773,7 @@ pub fn containers() -> Vec<ContainerSpec> {
         cpu_pct: 0.5,
         mem_mb: 32,
         pids: 1,
+        size_rw_mb: 12,
     };
     vec![
         ContainerSpec {
@@ -897,6 +900,39 @@ pub fn containers() -> Vec<ContainerSpec> {
                 "restic-backup",
                 "restic/restic:0.17.3",
                 proc("restic", "restic backup /data"),
+            )
+        },
+        // Phase 4 reclaim: a stopped one-off a prune removes, and two stopped
+        // containers it must keep (by name and by label).
+        ContainerSpec {
+            initial_running: false,
+            exit_code: 0,
+            size_rw_mb: 184,
+            ..base(
+                "old-migration",
+                "registry.example.net/app-migrate:2024-11",
+                proc("migrate", "migrate --apply"),
+            )
+        },
+        ContainerSpec {
+            initial_running: false,
+            exit_code: 0,
+            size_rw_mb: 61,
+            ..base(
+                "crabeye-backup",
+                "ghcr.io/forked-online/crabeye-backup:0.1.0",
+                proc("crabeye-backup", "crabeye-backup --once"),
+            )
+        },
+        ContainerSpec {
+            initial_running: false,
+            exit_code: 0,
+            labels: &[("crabeye.protected", "true")],
+            size_rw_mb: 433,
+            ..base(
+                "db-snapshot",
+                "postgres:16.4",
+                proc("pg_dump", "pg_dump --format=custom blog"),
             )
         },
         ContainerSpec {

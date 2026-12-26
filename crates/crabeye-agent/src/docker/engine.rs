@@ -1,20 +1,49 @@
 //! The ONLY file that imports bollard. `Engine` exposes the allowlist and
-//! nothing else: read = ping, version, info, list, inspect, stats, logs,
-//! events; write = start, stop, restart. There is no create, exec, remove,
-//! kill, rename, update or bind-mount path in this agent.
+//! nothing else: read = ping, version, info, list, inspect (also sized),
+//! stats, logs, events, df; write = start, stop, restart and, for the
+//! Phase 4 reclaim, deleting ONE stopped container (v, force and link all
+//! false), the dangling-image prune and the build-cache prune. There is no
+//! create, exec, kill, rename, update, image delete, volume or network
+//! write, or bind-mount path in this agent.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use bollard::query_parameters::{
-    EventsOptions, InspectContainerOptions, ListContainersOptions, LogsOptions,
-    RestartContainerOptions, StartContainerOptions, StatsOptions, StopContainerOptions,
+    DataUsageOptions, EventsOptions, InspectContainerOptions, ListContainersOptions, LogsOptions,
+    PruneBuildOptions, PruneImagesOptions, RemoveContainerOptions, RestartContainerOptions,
+    StartContainerOptions, StatsOptions, StopContainerOptions,
 };
 use bollard::Docker;
 use futures_util::stream::BoxStream;
 use futures_util::StreamExt;
 
 use super::model::{bare_name, canonical_name, RawContainer, RawInspect, RawPort};
+use super::reclaim::{RawDfContainer, RawDfImage, RawDfTotals, RawDiskUsage};
+
+fn totals(count: Option<i64>, active: Option<i64>, size: Option<i64>, reclaimable: Option<i64>) -> RawDfTotals {
+    RawDfTotals {
+        count: count.unwrap_or(0),
+        active: active.unwrap_or(0),
+        size: size.unwrap_or(0),
+        reclaimable: reclaimable.unwrap_or(0),
+    }
+}
+
+fn items(v: Option<Vec<serde_json::Value>>) -> Vec<serde_json::Value> {
+    v.unwrap_or_default()
+}
+
+fn str_list(v: &serde_json::Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(|t| t.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+fn text(v: &serde_json::Value, key: &str) -> String {
+    v.get(key).and_then(|x| x.as_str()).unwrap_or_default().to_string()
+}
 
 /// Timeout for one Engine request (response headers; streams keep going).
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -195,13 +224,18 @@ impl Engine {
 
     /// Fresh state of one container, by full id.
     pub async fn inspect(&self, id: &str) -> Result<RawInspect, EngineError> {
+        self.inspect_with(id, false).await.map(|(i, _)| i)
+    }
+
+    async fn inspect_with(&self, id: &str, size: bool) -> Result<(RawInspect, Option<u64>), EngineError> {
         let i = self
             .docker
-            .inspect_container(id, None::<InspectContainerOptions>)
+            .inspect_container(id, Some(InspectContainerOptions { size }))
             .await
             .map_err(err)?;
+        let size_rw = i.size_rw.and_then(|s| u64::try_from(s).ok());
         let state = i.state.unwrap_or_default();
-        Ok(RawInspect {
+        Ok((RawInspect {
             id: i.id.unwrap_or_default(),
             name: i.name.map(|n| bare_name(&n)).unwrap_or_default(),
             state: state.status.as_ref().map(enum_str).unwrap_or_default(),
@@ -219,7 +253,7 @@ impl Engine {
                 .map(|s| enum_str(&s))
                 .filter(|s| !s.is_empty() && s != "none"),
             labels: i.config.and_then(|c| c.labels).unwrap_or_default(),
-        })
+        }, size_rw))
     }
 
     pub async fn start(&self, id: &str) -> Result<Change, EngineError> {
@@ -364,5 +398,107 @@ impl Engine {
             .take_while(|e| std::future::ready(e.is_ok()))
             .map(|_| ())
             .boxed()
+    }
+
+    /// Phase 4 read: `GET /system/df?verbose=true` (API 1.52+ usage
+    /// objects; the per-item rows are read from `Items`).
+    pub async fn disk_usage(&self) -> Result<RawDiskUsage, EngineError> {
+        let df = self
+            .docker
+            .df(Some(DataUsageOptions { _type: None, verbose: true }))
+            .await
+            .map_err(err)?;
+        let mut out = RawDiskUsage::default();
+        if let Some(u) = df.image_usage {
+            out.images = totals(u.total_count, u.active_count, u.total_size, u.reclaimable);
+            out.image_items = items(u.items)
+                .iter()
+                .map(|v| RawDfImage {
+                    id: text(v, "Id"),
+                    tags: str_list(v, "RepoTags"),
+                    containers: v.get("Containers").and_then(|x| x.as_i64()).unwrap_or(0),
+                    size: v.get("Size").and_then(|x| x.as_i64()).unwrap_or(0),
+                })
+                .collect();
+        }
+        if let Some(u) = df.container_usage {
+            out.containers = totals(u.total_count, u.active_count, u.total_size, u.reclaimable);
+            out.container_items = items(u.items)
+                .iter()
+                .map(|v| RawDfContainer {
+                    id: text(v, "Id"),
+                    names: str_list(v, "Names").iter().map(|n| bare_name(n)).collect(),
+                    image: text(v, "Image"),
+                    state: text(v, "State"),
+                    size_rw: v.get("SizeRw").and_then(|x| x.as_i64()),
+                    labels: v
+                        .get("Labels")
+                        .and_then(|l| l.as_object())
+                        .map(|m| {
+                            m.iter()
+                                .filter_map(|(k, x)| x.as_str().map(|s| (k.clone(), s.to_string())))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .collect();
+        }
+        if let Some(u) = df.volume_usage {
+            out.volumes = totals(u.total_count, u.active_count, u.total_size, u.reclaimable);
+        }
+        if let Some(u) = df.build_cache_usage {
+            out.build_cache = totals(u.total_count, u.active_count, u.total_size, u.reclaimable);
+        }
+        Ok(out)
+    }
+
+    /// Phase 4: a fresh inspect with `size=true` (state, labels, `SizeRw`).
+    pub async fn inspect_sized(&self, id: &str) -> Result<(RawInspect, Option<u64>), EngineError> {
+        self.inspect_with(id, true).await
+    }
+
+    /// Phase 4 write: delete one stopped container. `force: false` makes the
+    /// Engine refuse a running one (409); `v: false` keeps its anonymous
+    /// volumes; `link: false` touches no link.
+    pub async fn delete_stopped_container(&self, id: &str) -> Result<(), EngineError> {
+        self.docker
+            .remove_container(id, Some(RemoveContainerOptions { v: false, force: false, link: false }))
+            .await
+            .map_err(err)
+    }
+
+    /// Phase 4 write: images with no tag and no container only (the
+    /// `dangling` filter, true); `(images deleted, bytes)`.
+    pub async fn reclaim_dangling_images(&self) -> Result<(u64, u64), EngineError> {
+        let filters = HashMap::from([("dangling".to_string(), vec!["true".to_string()])]);
+        let r = self
+            .docker
+            .prune_images(Some(PruneImagesOptions { filters: Some(filters) }))
+            .await
+            .map_err(err)?;
+        let deleted = r
+            .images_deleted
+            .unwrap_or_default()
+            .iter()
+            .filter(|d| d.deleted.is_some())
+            .count() as u64;
+        Ok((deleted, r.space_reclaimed.and_then(|b| u64::try_from(b).ok()).unwrap_or(0)))
+    }
+
+    /// Phase 4 write: the build cache, every record not in use (`all`);
+    /// `(records deleted, bytes)`.
+    pub async fn reclaim_build_cache(&self) -> Result<(u64, u64), EngineError> {
+        let r = self
+            .docker
+            .prune_build(Some(PruneBuildOptions {
+                all: Some(true),
+                ..Default::default()
+            }))
+            .await
+            .map_err(err)?;
+        Ok((
+            r.caches_deleted.unwrap_or_default().len() as u64,
+            r.space_reclaimed.and_then(|b| u64::try_from(b).ok()).unwrap_or(0),
+        ))
     }
 }

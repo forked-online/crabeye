@@ -80,6 +80,9 @@ fn topic_of(msg: &UiServerMessage) -> Option<(&str, StreamTopic)> {
         )),
         UiServerMessage::StreamError { node_id, topic, .. } => Some((node_id, topic.clone())),
         UiServerMessage::SecuritySnapshot { node_id, .. } => Some((node_id, StreamTopic::Security)),
+        UiServerMessage::StorageSnapshot { node_id, .. } | UiServerMessage::DiskIo { node_id, .. } => {
+            Some((node_id, StreamTopic::Storage))
+        }
         _ => None,
     }
 }
@@ -152,12 +155,36 @@ async fn session(st: AppState, socket: WebSocket, actor: String, peer: Option<st
                             None
                         } else {
                             topics.insert(key);
-                            st.broker.subscribe_topic(&node_id, &topic)
+                            // Every cached frame but the last goes out here
+                            // (Storage: the snapshot before the I/O sample).
+                            let mut replay = st.broker.subscribe_topic_replay(&node_id, &topic);
+                            let last = replay.pop();
+                            let mut closed = false;
+                            for msg in replay {
+                                let Some(f) = frame(&msg) else { continue };
+                                if sink.send(f).await.is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if closed {
+                                break;
+                            }
+                            last
                         }
                     }
                     Ok(UiClientMessage::Unsubscribe { node_id, topic }) => {
                         if topics.remove(&(node_id.clone(), topic.clone())) {
                             st.broker.unsubscribe_topic(&node_id, &topic);
+                        }
+                        None
+                    }
+                    // Only from a socket that holds the node's Storage topic.
+                    Ok(UiClientMessage::RefreshSmart { node_id }) => {
+                        if topics.contains(&(node_id.clone(), StreamTopic::Storage))
+                            && !st.broker.refresh_smart(&node_id, st.opts.refresh_smart_every)
+                        {
+                            tracing::debug!(actor = %actor, node = %node_id, "RefreshSmart not forwarded (agent too old or within the flood guard)");
                         }
                         None
                     }

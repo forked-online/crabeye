@@ -54,6 +54,11 @@ pub struct HubOptions {
     pub vitals_retention_ms: i64,
     /// Firewall apply / confirm / rollback ([`firewall_action_timeout`]).
     pub action_timeout_firewall: Duration,
+    /// Phase 4 `DockerPrune` (containers one by one, image and build-cache
+    /// prunes): `DOCKER_PRUNE_WAIT_MS`.
+    pub action_timeout_prune: Duration,
+    /// Phase 4: at most one `RefreshSmart` forwarded per node this often.
+    pub refresh_smart_every: Duration,
     /// Fail2ban ban / unban / whitelist ([`fail2ban_action_timeout`]).
     pub action_timeout_fail2ban: Duration,
     /// The hub's own addresses (its bound address, `--public-ip`): passed
@@ -84,6 +89,8 @@ impl Default for HubOptions {
             fleet_push_every: Duration::from_secs(2),
             vitals_retention_ms: 7 * 24 * 60 * 60 * 1000,
             action_timeout_firewall: firewall_action_timeout(),
+            action_timeout_prune: Duration::from_millis(crabeye_proto::DOCKER_PRUNE_WAIT_MS),
+            refresh_smart_every: Duration::from_secs(10),
             action_timeout_fail2ban: fail2ban_action_timeout(),
             hub_ips: Vec::new(),
             shutdown_grace: Duration::from_secs(10),

@@ -17,7 +17,8 @@ use crabeye_proto::{
 use std::net::IpAddr;
 
 use crabeye_proto::{
-    FirewallChangeResolution, FirewallStatus, PendingFirewallChange, ProtectedIps, SecuritySnapshot,
+    DiskIoSample, FirewallChangeResolution, FirewallStatus, PendingFirewallChange, ProtectedIps,
+    SecuritySnapshot, StorageSnapshot,
 };
 
 /// Lines kept per active log topic for a UI that subscribes late.
@@ -81,6 +82,11 @@ struct Inner {
     next_ui: u64,
     /// Peer address of every open `/ws/ui` socket (active operators).
     ui_peers: HashMap<u64, IpAddr>,
+    /// Phase 4: latest Storage snapshot and disk I/O sample per node (only
+    /// while the topic has subscribers).
+    storage_cache: HashMap<String, StorageSnapshot>,
+    io_cache: HashMap<String, DiskIoSample>,
+    smart_refresh: crate::storage::RefreshGuard,
 }
 
 impl Inner {
@@ -105,6 +111,10 @@ impl Inner {
             }
             StreamTopic::Security => {
                 self.security_cache.remove(node_id);
+            }
+            StreamTopic::Storage => {
+                self.storage_cache.remove(node_id);
+                self.io_cache.remove(node_id);
             }
             StreamTopic::ContainerStats { .. } => {}
         }
@@ -221,6 +231,9 @@ impl Broker {
             inner.docker_cache.remove(node_id);
             inner.log_replay.retain(|(n, _), _| n != node_id);
             inner.security_cache.remove(node_id);
+            inner.storage_cache.remove(node_id);
+            inner.io_cache.remove(node_id);
+            inner.smart_refresh.forget(node_id);
             // A pending firewall change stays cached: its audit row waits for
             // the resolution the agent re-sends after reconnecting.
             true
@@ -314,6 +327,12 @@ impl Broker {
                 UiServerMessage::SecuritySnapshot {
                     node_id: node_id.to_string(),
                     snapshot: s.clone(),
+                }
+            }),
+            StreamTopic::Storage => inner.storage_cache.get(node_id).map(|s| {
+                UiServerMessage::StorageSnapshot {
+                    node_id: node_id.to_string(),
+                    snapshot: Box::new(s.clone()),
                 }
             }),
             StreamTopic::ContainerStats { .. } => None,
@@ -591,6 +610,70 @@ impl Broker {
             node_id: node_id.to_string(),
             resolution,
         });
+    }
+
+    /// Phase 4 `Storage` topic snapshot: cached while someone watches, fanned out.
+    pub fn on_storage(&self, node_id: &str, snapshot: StorageSnapshot) {
+        {
+            let mut inner = self.lock();
+            if !inner.subscribed(node_id, &StreamTopic::Storage) {
+                return;
+            }
+            inner.storage_cache.insert(node_id.to_string(), snapshot.clone());
+        }
+        let _ = self.ui_tx.send(UiServerMessage::StorageSnapshot {
+            node_id: node_id.to_string(),
+            snapshot: Box::new(snapshot),
+        });
+    }
+
+    /// Phase 4 `Storage` topic disk I/O sample: latest kept, fanned out.
+    pub fn on_disk_io(&self, node_id: &str, sample: DiskIoSample) {
+        {
+            let mut inner = self.lock();
+            if !inner.subscribed(node_id, &StreamTopic::Storage) {
+                return;
+            }
+            inner.io_cache.insert(node_id.to_string(), sample.clone());
+        }
+        let _ = self.ui_tx.send(UiServerMessage::DiskIo {
+            node_id: node_id.to_string(),
+            sample,
+        });
+    }
+
+    /// [`Broker::subscribe_topic`] with every cached frame a late joiner
+    /// gets (for `Storage`: the snapshot, then the latest I/O sample).
+    pub fn subscribe_topic_replay(&self, node_id: &str, topic: &StreamTopic) -> Vec<UiServerMessage> {
+        if *topic != StreamTopic::Storage {
+            return self.subscribe_topic(node_id, topic).into_iter().collect();
+        }
+        let first = self.subscribe_topic(node_id, topic);
+        let inner = self.lock();
+        first
+            .into_iter()
+            .chain(inner.io_cache.get(node_id).map(|s| UiServerMessage::DiskIo {
+                node_id: node_id.to_string(),
+                sample: s.clone(),
+            }))
+            .collect()
+    }
+
+    /// Forward a UI's "Check now" as `RefreshSmart` to a protocol >= 4 agent
+    /// at most once per `every` per node; `true` when it was sent.
+    pub fn refresh_smart(&self, node_id: &str, every: std::time::Duration) -> bool {
+        let mut inner = self.lock();
+        let Some(agent) = inner.agents.get(node_id) else {
+            return false;
+        };
+        if agent.protocol_version < crabeye_proto::MIN_PROTOCOL_PHASE4 {
+            return false;
+        }
+        let tx = agent.tx.clone();
+        if !inner.smart_refresh.allow(node_id, std::time::Instant::now(), every) {
+            return false;
+        }
+        tx.send(HubMessage::RefreshSmart).is_ok()
     }
 
     /// Send a frame to the node's live connection (acks); `false` if offline.

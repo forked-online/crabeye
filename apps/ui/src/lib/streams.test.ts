@@ -12,6 +12,7 @@ function fakeConn() {
     unsubscribe: () => {},
     subscribeTopic: (n, t) => calls.push(`+${n} ${topicKey(t)}`),
     unsubscribeTopic: (n, t) => calls.push(`-${n} ${topicKey(t)}`),
+    refreshSmart: (n) => calls.push(`refresh ${n}`),
     close: () => {},
   };
   return { conn, calls };
@@ -40,6 +41,9 @@ describe("frameTopic", () => {
     expect(frameTopic({ type: "ContainerStats", data: { node_id: "n", stats } })).toEqual({ nodeId: "n", topic: { kind: "ContainerStats", id: CID } });
     expect(frameTopic({ type: "StreamError", data: { node_id: "n", topic: { kind: "Docker" }, message: "x" } })).toEqual({ nodeId: "n", topic: { kind: "Docker" } });
     expect(frameTopic({ type: "SecuritySnapshot", data: { node_id: "n", snapshot: {} as never } })).toEqual({ nodeId: "n", topic: { kind: "Security" } });
+    // Phase 4: both Storage frames belong to the Storage topic.
+    expect(frameTopic({ type: "StorageSnapshot", data: { node_id: "n", snapshot: {} as never } })).toEqual({ nodeId: "n", topic: { kind: "Storage" } });
+    expect(frameTopic({ type: "DiskIo", data: { node_id: "n", sample: { ts_unix_ms: 1, interval_ms: 2000, disks: [] } } })).toEqual({ nodeId: "n", topic: { kind: "Storage" } });
     // The dead-man's switch frames go to every socket, not to a topic.
     expect(frameTopic({ type: "FirewallPending", data: { node_id: "n", pending: {} as never } })).toBeNull();
     expect(frameTopic({ type: "FirewallResolved", data: { node_id: "n", resolution: {} as never } })).toBeNull();
@@ -82,5 +86,16 @@ describe("StreamHub", () => {
     // Detached: nothing sent, frames still delivered if they arrive.
     hub.dispatch(unitsFrame("n-1"));
     expect(listener).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes Check now (RefreshSmart) to the live connection, and drops it when detached", () => {
+    const hub = new StreamHub();
+    hub.refreshSmart("n-1");
+    const { conn, calls } = fakeConn();
+    hub.attach(conn);
+    hub.refreshSmart("n-1");
+    hub.detach(conn);
+    hub.refreshSmart("n-1");
+    expect(calls).toEqual(["refresh n-1"]);
   });
 });

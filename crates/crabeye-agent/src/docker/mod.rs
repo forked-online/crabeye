@@ -3,6 +3,7 @@
 
 pub mod engine;
 pub mod model;
+pub mod reclaim;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -153,6 +154,12 @@ impl DockerModule {
     /// The `docker` capability from the last probe (probing first if needed).
     pub async fn capability(&self) -> ModuleState {
         self.current().await.state
+    }
+
+    /// The state and detail of the last probe (probing first if needed).
+    pub async fn status(&self) -> (ModuleState, Option<String>) {
+        let p = self.current().await;
+        (p.state, p.detail)
     }
 
     /// The engine client when Docker is Available.
@@ -368,6 +375,7 @@ impl AsyncActionHandler for DockerActionHandler {
                 Some(Box::pin(self.module.execute_container(id, name, *action)))
             }
             ActionRequest::DockerStackRestart(r) => Some(Box::pin(self.module.restart_stack(&r.project))),
+            ActionRequest::DockerPrune { targets } => Some(Box::pin(reclaim::run(&self.module, targets))),
             _ => None,
         }
     }

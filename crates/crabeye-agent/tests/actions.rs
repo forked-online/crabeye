@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crabeye_agent::actions::{ActionRunner, NixSignalSender, SignalGuard, SignalSender, Verdict};
-use crabeye_agent::procfs::{ProcFs, SelfIdentity};
+use crabeye_agent::procfs::{ProcFs, ProcessCollector, SelfIdentity};
 use crabeye_proto::{ActionRequest, ActionStatus, Signal};
 use nix::errno::Errno;
 
@@ -43,11 +43,23 @@ fn fixture_root() -> PathBuf {
 fn extended_fixture() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().expect("tempdir");
     copy_tree(&fixture_root(), tmp.path());
-    for (pid, comm) in [
-        (3000, "systemd"),
-        (3100, "crabeye-agent"),
-        (3200, "crabeye-hub"),
-        (3300, "init"),
+    for (pid, comm, cgroup) in [
+        (3000, "systemd", "0::/user.slice\n"),
+        (3100, "crabeye-agent", "0::/user.slice\n"),
+        (3200, "crabeye-hub", "0::/user.slice\n"),
+        (3300, "init", "0::/user.slice\n"),
+        // Cross-phase guardrail (Neon M2): runtimes, bus and network daemons,
+        // the kernel's 15-byte comm truncation, and a plain worker living in
+        // a protected unit's cgroup.
+        (3400, "dockerd", "0::/system.slice/docker.service\n"),
+        (3410, "containerd", "0::/system.slice/containerd.service\n"),
+        (3420, "systemd-journal", "0::/system.slice/systemd-journald.service\n"),
+        (3430, "systemd-resolve", "0::/system.slice/systemd-resolved.service\n"),
+        (3440, "dbus-daemon", "0::/system.slice/dbus.service\n"),
+        (3450, "dbus-broker", "0::/system.slice/dbus-broker.service\n"),
+        (3460, "NetworkManager", "0::/system.slice/NetworkManager.service\n"),
+        (3470, "crabeye-sec-hel", "0::/system.slice/crabeye-agent.service\n"),
+        (3480, "worker", "0::/system.slice/docker.service\n"),
     ] {
         let dir = tmp.path().join(format!("proc/{pid}"));
         std::fs::create_dir_all(dir.join("fd")).expect("mkdir");
@@ -62,7 +74,7 @@ fn extended_fixture() -> tempfile::TempDir {
         )
         .expect("status");
         std::fs::write(dir.join("cmdline"), format!("{comm}\0--user\0")).expect("cmdline");
-        std::fs::write(dir.join("cgroup"), "0::/user.slice\n").expect("cgroup");
+        std::fs::write(dir.join("cgroup"), cgroup).expect("cgroup");
     }
     tmp
 }
@@ -146,6 +158,29 @@ fn rejects_every_protected_daemon_name() {
         assert!(v.message.contains("protected"), "{v:?}");
     }
     assert!(rec.sent().is_empty());
+}
+
+#[test]
+fn rejects_runtimes_bus_network_daemons_and_anything_in_a_protected_unit() {
+    let tmp = extended_fixture();
+    let rec = Recorder::default();
+    let g = SignalGuard::new(fs_at(&tmp), OUTSIDER, &rec);
+    for pid in [3400, 3410, 3420, 3430, 3440, 3450, 3460, 3470, 3480] {
+        let v = g.signal(pid, u64::from(pid) * 10, Signal::SigTerm);
+        assert_denied(&v, "protected");
+    }
+    assert!(rec.sent().is_empty());
+}
+
+#[test]
+fn collector_marks_the_same_processes_protected() {
+    let tmp = extended_fixture();
+    let mut c = ProcessCollector::new(fs_at(&tmp), OUTSIDER);
+    let snap = c.snapshot();
+    for pid in [3400, 3410, 3420, 3430, 3440, 3450, 3460, 3470, 3480] {
+        let p = snap.processes.iter().find(|p| p.pid == pid).unwrap_or_else(|| panic!("pid {pid}"));
+        assert!(p.protected, "{} (pid {pid}) must be protected", p.name);
+    }
 }
 
 #[test]

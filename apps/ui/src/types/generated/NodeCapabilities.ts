@@ -24,4 +24,12 @@ docker: ModuleState, fail2ban: ModuleState, firewall: ModuleState, storage: Modu
  * `None` (absent on the wire) reads as Unavailable, so Phase 1/2 rows
  * and frames keep their shape.
  */
-sec_helper?: ModuleState, };
+sec_helper?: ModuleState, 
+/**
+ * Phase 4: SMART through `crabeye-sec-helper` + smartctl (Available: the
+ * helper runs as root and smartctl is installed; Restricted: the helper
+ * cannot run as root; Unavailable: no helper or no smartctl). `None`
+ * (absent on the wire) reads as Unavailable. Pools and disk I/O are
+ * `storage`; the Docker df breakdown rides on `docker`.
+ */
+smart?: ModuleState, };

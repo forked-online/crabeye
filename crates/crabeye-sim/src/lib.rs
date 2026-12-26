@@ -21,6 +21,7 @@ pub mod journal;
 pub mod machine;
 pub mod runtime;
 pub mod security;
+pub mod storage;
 pub mod timefmt;
 
 mod docker_server;

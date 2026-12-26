@@ -6,4 +6,4 @@ import type { LogSource } from "./LogSource";
  * One refcounted on-demand stream. The hub tells the agent to start a topic on
  * its first UI subscriber and to stop it when the last one leaves.
  */
-export type StreamTopic = { "kind": "SystemdUnits" } | { "kind": "Docker" } | { "kind": "Logs", source: LogSource, } | { "kind": "ContainerStats", id: ContainerId, } | { "kind": "Security" };
+export type StreamTopic = { "kind": "SystemdUnits" } | { "kind": "Docker" } | { "kind": "Logs", source: LogSource, } | { "kind": "ContainerStats", id: ContainerId, } | { "kind": "Security" } | { "kind": "Storage" };

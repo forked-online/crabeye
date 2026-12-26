@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crabeye_proto::{
-    classify_risk_tier, decode_caps, is_protected_name, ProcessInfo, RiskInputs, SocketVisibility,
+    classify_risk_tier, decode_caps, is_protected_process, ProcessInfo, RiskInputs, SocketVisibility,
 };
 
 use super::process::is_kernel_thread;
@@ -69,12 +69,12 @@ impl ProcessCollector {
     }
 
     /// Whether the agent refuses to act on this process (advisory for the UI).
-    fn is_protected(&self, pid: u32, comm: &str, kernel_thread: bool) -> bool {
+    fn is_protected(&self, pid: u32, comm: &str, owner: &crabeye_proto::CgroupOwner, kernel_thread: bool) -> bool {
         pid <= 1
             || pid == self.me.pid
             || pid == self.me.ppid
             || kernel_thread
-            || is_protected_name(comm)
+            || is_protected_process(comm, owner)
     }
 
     pub fn snapshot(&mut self) -> Snapshot {
@@ -154,7 +154,7 @@ impl ProcessCollector {
                 no_new_privs: status.no_new_privs,
                 seccomp: status.seccomp,
             });
-            let protected = self.is_protected(pid, &stat.comm, kernel_thread);
+            let protected = self.is_protected(pid, &stat.comm, &cgroup_owner, kernel_thread);
 
             processes.push(ProcessInfo {
                 pid,

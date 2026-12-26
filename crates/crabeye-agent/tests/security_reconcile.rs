@@ -185,6 +185,8 @@ impl Model {
                 firewall: ModuleState::Available,
                 firewall_detail: None,
                 backend: FirewallBackend::Ufw,
+                smart: ModuleState::Unavailable,
+                smart_detail: None,
             })),
             HelperOp::Fail2banStatus { .. } => {
                 Ok(HelperResult::Fail2ban(Fail2banSnapshot::unavailable(ModuleState::Available, "")))

@@ -31,4 +31,11 @@ describe("describeTarget", () => {
     expect(describeTarget({ kind: "ConfirmFirewallChange", change_id: "c-1" })).toBe("firewall change=c-1");
     expect(describeTarget({ kind: "RollbackFirewallChange", change_id: "c-1" })).toBe("firewall change=c-1");
   });
+
+  it("names a Phase 4 Docker prune by its targets in run order, and says volumes are kept", () => {
+    expect(describeTarget({ kind: "DockerPrune", targets: ["build_cache", "stopped_containers", "dangling_images"] })).toBe(
+      "docker prune: stopped containers, dangling images, build cache (volumes never)",
+    );
+    expect(describeTarget({ kind: "DockerPrune", targets: ["dangling_images"] })).toBe("docker prune: dangling images (volumes never)");
+  });
 });

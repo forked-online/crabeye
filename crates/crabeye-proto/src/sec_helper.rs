@@ -17,6 +17,7 @@ use crate::firewall::{
     PendingFirewallChange,
 };
 use crate::security::{Cidr, ProtectedIps};
+use crate::smart::{SmartDevice, SmartDiskHealth};
 
 /// Request/response schema version (`v`). The helper refuses any other.
 pub const SEC_HELPER_PROTOCOL: u32 = 1;
@@ -62,6 +63,8 @@ pub const FAIL2BAN_CLIENT_PATH: &str = "/usr/bin/fail2ban-client";
 pub const UFW_PATH: &str = "/usr/sbin/ufw";
 pub const NFT_PATH: &str = "/usr/sbin/nft";
 pub const SSHD_PATH: &str = "/usr/sbin/sshd";
+/// Phase 4 (see [`crate::smart::smartctl_args`] for the argv).
+pub use crate::smart::SMARTCTL_PATH;
 
 /// Files the helper reads or writes (under the test root in tests).
 pub const UFW_USER_RULES_PATH: &str = "/etc/ufw/user.rules";
@@ -86,6 +89,9 @@ pub struct HelperTestConfig {
     pub nft: Option<PathBuf>,
     #[serde(default)]
     pub sshd: Option<PathBuf>,
+    /// Phase 4: the smartctl stand-in (unset: smartctl is absent).
+    #[serde(default)]
+    pub smartctl: Option<PathBuf>,
     /// Fixed clock for TTL tests (Unix ms).
     #[serde(default)]
     pub now_unix_ms: Option<i64>,
@@ -176,6 +182,13 @@ pub enum HelperOp {
     FirewallAck {
         change_id: ChangeId,
     },
+    /// Phase 4: `smartctl --json=c -n standby -a <device>` (read-only, no
+    /// state lock). The helper re-checks that `device` is a whole disk listed
+    /// in `/sys/block` (not a partition, not an NVMe controller) before it
+    /// runs anything, and returns the classified result, never raw output.
+    SmartRead {
+        device: SmartDevice,
+    },
 }
 
 /// The request on stdin: `{"v":1,"call":{"op":"Probe"}}`.
@@ -198,6 +211,12 @@ pub struct HelperProbe {
     pub firewall: ModuleState,
     pub firewall_detail: Option<String>,
     pub backend: FirewallBackend,
+    /// Phase 4: smartctl at its fixed path and the helper privileged
+    /// (absent from an older helper: Unavailable, "helper too old").
+    #[serde(default)]
+    pub smart: ModuleState,
+    #[serde(default)]
+    pub smart_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +237,8 @@ pub enum HelperResult {
         pending: Vec<PendingFirewallChange>,
         resolved: Vec<FirewallChangeResolution>,
     },
+    /// Phase 4: `SmartRead`.
+    Smart(SmartDiskHealth),
 }
 
 /// Error classes; the agent maps them to verdicts and capability states.
@@ -400,6 +421,55 @@ mod tests {
                 r
             );
         }
+    }
+
+    #[test]
+    fn smart_read_is_a_typed_request() {
+        let r = req(HelperOp::SmartRead {
+            device: SmartDevice::parse("/dev/nvme0n1").expect("dev"),
+        });
+        let text = serde_json::to_string(&r).expect("ser");
+        assert_eq!(text, r#"{"v":1,"call":{"op":"SmartRead","device":"/dev/nvme0n1"}}"#);
+        assert_eq!(decode_request(&text).expect("decode"), r);
+        for bad in [
+            r#"{"v":1,"call":{"op":"SmartRead","device":"/dev/sda; reboot"}}"#,
+            r#"{"v":1,"call":{"op":"SmartRead","device":"/dev/mapper/root"}}"#,
+            r#"{"v":1,"call":{"op":"SmartRead","device":"/dev/sda","args":["-s","on"]}}"#,
+            r#"{"v":1,"call":{"op":"SmartRead"}}"#,
+            r#"{"v":1,"call":{"op":"SmartRead","device":"-d"}}"#,
+        ] {
+            assert_eq!(decode_request(bad).expect_err(bad).kind, HelperErrorKind::Invalid, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_older_probe_without_smart_reads_unavailable() {
+        let old = r#"{"helper_version":"0.1.0","privileged":true,"test_mode":false,"fail2ban":"Available","fail2ban_detail":null,"firewall":"Available","firewall_detail":null,"backend":"Ufw"}"#;
+        let p: HelperProbe = serde_json::from_str(old).expect("decode");
+        assert_eq!(p.smart, ModuleState::Unavailable);
+        assert_eq!(p.smart_detail, None);
+    }
+
+    #[test]
+    fn smart_results_round_trip() {
+        let h = crate::smart::SmartDiskHealth::without_check(
+            "sda",
+            crate::smart::SmartState::Standby,
+            "asleep",
+            1,
+        );
+        let ok = HelperResponse::ok(HelperResult::Smart(h));
+        let text = serde_json::to_string(&ok).expect("ser");
+        assert!(text.starts_with(r#"{"status":"ok","v":1,"result":{"kind":"Smart","device":"sda""#), "{text}");
+        assert_eq!(serde_json::from_str::<HelperResponse>(&text).expect("de"), ok);
+    }
+
+    #[test]
+    fn test_config_names_the_smartctl_stand_in() {
+        let cfg: HelperTestConfig =
+            serde_json::from_str(r#"{"root":"/tmp/x","smartctl":"/tmp/x/bin/smartctl"}"#).expect("de");
+        assert_eq!(cfg.smartctl.as_deref(), Some(std::path::Path::new("/tmp/x/bin/smartctl")));
+        assert_eq!(SMARTCTL_PATH, "/usr/sbin/smartctl");
     }
 
     #[test]

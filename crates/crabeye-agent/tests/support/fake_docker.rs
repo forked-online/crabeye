@@ -34,6 +34,33 @@ pub struct FakeContainer {
     /// Extra `Names` the Engine lists BEFORE the container's own name (legacy
     /// link names like `/web/db`), as `GET /containers/json` may order them.
     pub aliases: Vec<String>,
+    /// Phase 4: the writable layer size (`SizeRw`).
+    pub size_rw: Option<u64>,
+}
+
+/// Phase 4: an image as `/system/df` lists it.
+#[derive(Debug, Clone)]
+pub struct FakeImage {
+    pub id: String,
+    pub tags: Vec<String>,
+    pub size: u64,
+}
+
+/// Phase 4: a build cache record.
+#[derive(Debug, Clone)]
+pub struct FakeCache {
+    pub id: String,
+    pub size: u64,
+    pub in_use: bool,
+    pub shared: bool,
+}
+
+/// Phase 4: a volume (shown only; any volume write is outside the allowlist).
+#[derive(Debug, Clone)]
+pub struct FakeVolume {
+    pub name: String,
+    pub size: u64,
+    pub ref_count: u64,
 }
 
 pub fn hex_id(n: u8) -> String {
@@ -53,6 +80,7 @@ pub fn container(n: u8, name: &str, state: &str) -> FakeContainer {
         health: None,
         logs: Vec::new(),
         aliases: Vec::new(),
+        size_rw: Some(4096 * u64::from(n)),
     }
 }
 
@@ -76,10 +104,103 @@ pub struct DockerState {
     pub action_delay_ms: u64,
     /// Every request path seen (method + path + query).
     pub seen: Vec<String>,
+    /// Phase 4 df inventory.
+    pub images: Vec<FakeImage>,
+    pub build_cache: Vec<FakeCache>,
+    pub volumes: Vec<FakeVolume>,
+    /// State a fresh inspect reports instead of the list's (a container that
+    /// started between list and inspect), by name.
+    pub inspect_state: HashMap<String, String>,
     /// Newest API minor version (`1.<n>`) this Engine speaks, like an older
     /// daemon: `/_ping` and `/version` say so, and a `/v1.<m>/...` request
     /// with `m > n` gets 400 "client version ... is too new". `None` = any.
     pub max_api_minor: Option<u32>,
+}
+
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 3 <= b.len() {
+            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn image_used(st: &DockerState, img: &FakeImage) -> u64 {
+    st.containers
+        .iter()
+        .filter(|c| c.image == img.id || img.tags.contains(&c.image))
+        .count() as u64
+}
+
+fn dangling(img: &FakeImage) -> bool {
+    img.tags.is_empty() || img.tags.iter().all(|t| t == "<none>:<none>")
+}
+
+fn df_doc(st: &DockerState, verbose: bool) -> serde_json::Value {
+    let totals = |count: u64, active: u64, size: u64, reclaimable: u64, items: Vec<serde_json::Value>| {
+        let mut v = serde_json::json!({ "ActiveCount": active, "TotalCount": count, "TotalSize": size, "Reclaimable": reclaimable });
+        if verbose {
+            v["Items"] = serde_json::Value::Array(items);
+        }
+        v
+    };
+    let img_items: Vec<serde_json::Value> = st
+        .images
+        .iter()
+        .map(|i| serde_json::json!({ "Id": i.id, "RepoTags": i.tags, "Containers": image_used(st, i), "Size": i.size, "SharedSize": 0 }))
+        .collect();
+    let img_active = st.images.iter().filter(|i| image_used(st, i) > 0).count() as u64;
+    let img_size: u64 = st.images.iter().map(|i| i.size).sum();
+    let img_recl: u64 = st.images.iter().filter(|i| image_used(st, i) == 0).map(|i| i.size).sum();
+    let ctr_items: Vec<serde_json::Value> = st
+        .containers
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "Id": c.id,
+                "Names": c.aliases.iter().cloned().chain(std::iter::once(format!("/{}", c.name))).collect::<Vec<_>>(),
+                "Image": c.image,
+                "State": c.state,
+                "SizeRw": c.size_rw,
+                "Labels": c.labels,
+            })
+        })
+        .collect();
+    let ctr_size: u64 = st.containers.iter().filter_map(|c| c.size_rw).sum();
+    let ctr_recl: u64 = st.containers.iter().filter(|c| c.state != "running").filter_map(|c| c.size_rw).sum();
+    let ctr_active = st.containers.iter().filter(|c| c.state == "running").count() as u64;
+    let vol_items: Vec<serde_json::Value> = st
+        .volumes
+        .iter()
+        .map(|v| serde_json::json!({ "Name": v.name, "UsageData": { "Size": v.size, "RefCount": v.ref_count } }))
+        .collect();
+    let vol_active = st.volumes.iter().filter(|v| v.ref_count > 0).count() as u64;
+    let vol_size: u64 = st.volumes.iter().map(|v| v.size).sum();
+    let vol_recl: u64 = st.volumes.iter().filter(|v| v.ref_count == 0).map(|v| v.size).sum();
+    let bc_items: Vec<serde_json::Value> = st
+        .build_cache
+        .iter()
+        .map(|b| serde_json::json!({ "ID": b.id, "Size": b.size, "InUse": b.in_use, "Shared": b.shared }))
+        .collect();
+    let bc_active = st.build_cache.iter().filter(|b| b.in_use).count() as u64;
+    let bc_size: u64 = st.build_cache.iter().map(|b| b.size).sum();
+    let bc_recl: u64 = st.build_cache.iter().filter(|b| !b.in_use && !b.shared).map(|b| b.size).sum();
+    serde_json::json!({
+        "ImageUsage": totals(st.images.len() as u64, img_active, img_size, img_recl, img_items),
+        "ContainerUsage": totals(st.containers.len() as u64, ctr_active, ctr_size, ctr_recl, ctr_items),
+        "VolumeUsage": totals(st.volumes.len() as u64, vol_active, vol_size, vol_recl, vol_items),
+        "BuildCacheUsage": totals(st.build_cache.len() as u64, bc_active, bc_size, bc_recl, bc_items),
+    })
 }
 
 #[derive(Clone)]
@@ -128,21 +249,31 @@ fn list_row(c: &FakeContainer) -> serde_json::Value {
 }
 
 fn inspect_doc(c: &FakeContainer) -> serde_json::Value {
+    inspect_doc_with(c, &c.state, false)
+}
+
+fn inspect_doc_with(c: &FakeContainer, status: &str, sized: bool) -> serde_json::Value {
     let mut state = serde_json::json!({
-        "Status": c.state,
-        "Running": c.state == "running",
-        "Pid": if c.state == "running" { c.pid } else { 0 },
+        "Status": status,
+        "Running": status == "running",
+        "Pid": if status == "running" { c.pid } else { 0 },
     });
     if let Some(h) = &c.health {
         state["Health"] = serde_json::json!({ "Status": h });
     }
-    serde_json::json!({
+    let mut doc = serde_json::json!({
         "Id": c.id,
         "Name": format!("/{}", c.name),
         "State": state,
         "RestartCount": c.restart_count,
+        "Image": c.image,
         "Config": { "Labels": c.labels, "Tty": false },
-    })
+    });
+    if sized {
+        doc["SizeRw"] = serde_json::json!(c.size_rw);
+        doc["SizeRootFs"] = serde_json::json!(c.size_rw.map(|s| s + 100_000_000));
+    }
+    doc
 }
 
 fn frame(stderr: bool, text: &str) -> Bytes {
@@ -219,9 +350,81 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         (&Method::GET, ["containers", id, "json"]) => {
             let st = app.state.lock().expect("lock");
             match st.containers.iter().find(|c| c.id == *id || c.name == *id) {
-                Some(c) => json(inspect_doc(c)),
+                Some(c) => {
+                    let status = st.inspect_state.get(&c.name).cloned().unwrap_or_else(|| c.state.clone());
+                    json(inspect_doc_with(c, &status, query.contains("size=true")))
+                }
                 None => not_found(id),
             }
+        }
+        (&Method::GET, ["system", "df"]) => {
+            let st = app.state.lock().expect("lock");
+            json(df_doc(&st, query.contains("verbose=true")))
+        }
+        (&Method::DELETE, ["containers", id]) => {
+            let q = pct_decode(&query);
+            let refused = q.split('&').any(|kv| matches!(kv, "force=true" | "v=true" | "link=true" | "force=1" | "v=1" | "link=1"));
+            if refused {
+                app.state.lock().expect("lock").unexpected.push(format!("DELETE {path}?{query}"));
+                return (StatusCode::BAD_REQUEST, "force/v/link are outside the allowlist").into_response();
+            }
+            let (name, scripted, delay) = {
+                let st = app.state.lock().expect("lock");
+                let Some(c) = st.containers.iter().find(|c| c.id == *id) else {
+                    return not_found(id);
+                };
+                (c.name.clone(), st.scripted.get(&format!("remove:{}", c.name)).copied(), st.action_delay_ms)
+            };
+            app.state.lock().expect("lock").calls.push(format!("remove:begin:{name}"));
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let mut st = app.state.lock().expect("lock");
+            st.calls.push(format!("remove:end:{name}"));
+            if let Some(code) = scripted {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                return (status, [("content-type", "application/json")], serde_json::json!({ "message": format!("scripted {code}") }).to_string()).into_response();
+            }
+            if st.containers.iter().any(|c| c.id == *id && c.state == "running") {
+                return (StatusCode::CONFLICT, [("content-type", "application/json")], serde_json::json!({ "message": "cannot remove a running container" }).to_string()).into_response();
+            }
+            st.containers.retain(|c| c.id != *id);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        (&Method::POST, ["images", "prune"]) => {
+            let q = pct_decode(&query);
+            let mut st = app.state.lock().expect("lock");
+            if !q.contains(r#""dangling":["true"]"#) {
+                st.unexpected.push(format!("POST {path}?{q}"));
+                return (StatusCode::BAD_REQUEST, "only dangling=true prunes are allowed").into_response();
+            }
+            st.calls.push("prune-images".into());
+            if let Some(code) = st.scripted.get("prune-images").copied() {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                return (status, [("content-type", "application/json")], serde_json::json!({ "message": format!("scripted {code}") }).to_string()).into_response();
+            }
+            let victims: Vec<FakeImage> = st.images.iter().filter(|i| dangling(i) && image_used(&st, i) == 0).cloned().collect();
+            st.images.retain(|i| !victims.iter().any(|v| v.id == i.id));
+            let space: u64 = victims.iter().map(|v| v.size).sum();
+            json(serde_json::json!({
+                "ImagesDeleted": victims.iter().map(|v| serde_json::json!({ "Deleted": v.id })).collect::<Vec<_>>(),
+                "SpaceReclaimed": space,
+            }))
+        }
+        (&Method::POST, ["build", "prune"]) => {
+            let mut st = app.state.lock().expect("lock");
+            st.calls.push(format!("prune-build:{}", pct_decode(&query)));
+            if let Some(code) = st.scripted.get("prune-build").copied() {
+                let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                return (status, [("content-type", "application/json")], serde_json::json!({ "message": format!("scripted {code}") }).to_string()).into_response();
+            }
+            let all = query.contains("all=true");
+            let victims: Vec<FakeCache> = st.build_cache.iter().filter(|b| !b.in_use && (all || !b.shared)).cloned().collect();
+            st.build_cache.retain(|b| !victims.iter().any(|v| v.id == b.id));
+            json(serde_json::json!({
+                "CachesDeleted": victims.iter().map(|v| v.id.clone()).collect::<Vec<_>>(),
+                "SpaceReclaimed": victims.iter().map(|v| v.size).sum::<u64>(),
+            }))
         }
         (&Method::POST, ["containers", id, verb @ ("start" | "stop" | "restart")]) => {
             let (name, scripted, delay) = {
@@ -392,6 +595,37 @@ impl FakeDocker {
             .expect("lock")
             .scripted
             .insert(format!("{verb}:{name}"), status);
+    }
+
+    /// Phase 4: the df inventory (images, build cache, volumes).
+    pub fn set_inventory(&self, images: Vec<FakeImage>, build_cache: Vec<FakeCache>, volumes: Vec<FakeVolume>) {
+        let mut st = self.state.lock().expect("lock");
+        st.images = images;
+        st.build_cache = build_cache;
+        st.volumes = volumes;
+    }
+
+    /// Phase 4: what a fresh inspect of `name` reports as its state.
+    pub fn inspect_says(&self, name: &str, state: &str) {
+        self.state
+            .lock()
+            .expect("lock")
+            .inspect_state
+            .insert(name.into(), state.into());
+    }
+
+    pub fn image_ids(&self) -> Vec<String> {
+        self.state.lock().expect("lock").images.iter().map(|i| i.id.clone()).collect()
+    }
+
+    pub fn cache_ids(&self) -> Vec<String> {
+        self.state.lock().expect("lock").build_cache.iter().map(|b| b.id.clone()).collect()
+    }
+
+    pub fn container_names(&self) -> Vec<String> {
+        let mut n: Vec<String> = self.state.lock().expect("lock").containers.iter().map(|c| c.name.clone()).collect();
+        n.sort();
+        n
     }
 
     pub fn set_delay(&self, ms: u64) {

@@ -9,10 +9,12 @@ use crate::capabilities::NodeCapabilities;
 use crate::docker::{
     ContainerId, ContainerStats, DockerContainerAction, DockerSnapshot, DockerStackRestart,
 };
+use crate::docker_reclaim::{DockerPruneReport, DockerPruneTarget};
 use crate::fail2ban::{JailName, WhitelistScope};
 use crate::firewall::{ChangeId, FirewallChange, FirewallChangeResolution, PendingFirewallChange};
 use crate::process::{ProcessInfo, SocketVisibility};
 use crate::security::{Cidr, ProtectedIps, SecuritySnapshot};
+use crate::storage::{DiskIoSample, StorageSnapshot};
 use crate::streams::{LogBatch, StreamTopic};
 use crate::systemd::{SystemdUnitAction, SystemdUnitsSnapshot, UnitRef};
 use crate::vitals::{HostInfo, HostVitals};
@@ -71,6 +73,14 @@ pub enum ActionRequest {
     ConfirmFirewallChange { change_id: ChangeId },
     /// Phase 3: restore the snapshot of a pending change now ("Rollback now").
     RollbackFirewallChange { change_id: ChangeId },
+    /// Phase 4: reclaim Docker disk space. Validated at decode: at least one
+    /// target, none twice. The agent runs them in [`DockerPruneTarget::ALL`]
+    /// order, never touches volumes and keeps protected containers; the
+    /// verdict carries an [`ActionReport::DockerPrune`].
+    DockerPrune {
+        #[serde(deserialize_with = "crate::docker_reclaim::de_prune_targets")]
+        targets: Vec<DockerPruneTarget>,
+    },
 }
 
 impl ActionRequest {
@@ -88,6 +98,13 @@ impl ActionRequest {
                 format!("DockerContainer({})", action.as_str())
             }
             ActionRequest::DockerStackRestart(_) => "DockerStackRestart".to_string(),
+            ActionRequest::DockerPrune { targets } => {
+                // Decode validated the list; label in run order.
+                let ordered = crate::docker_reclaim::validate_prune_targets(targets)
+                    .unwrap_or_else(|_| targets.clone());
+                let names = ordered.iter().map(|t| t.as_str()).collect::<Vec<_>>().join("+");
+                format!("DockerPrune({names})")
+            }
             other => phase3_action_type(other),
         }
     }
@@ -100,14 +117,31 @@ impl ActionRequest {
             ActionRequest::SystemdUnit { .. }
             | ActionRequest::DockerContainer { .. }
             | ActionRequest::DockerStackRestart(_) => crate::MIN_PROTOCOL_PHASE2,
-            _ => crate::MIN_PROTOCOL_PHASE3,
+            ActionRequest::DockerPrune { .. } => crate::MIN_PROTOCOL_PHASE4,
+            ActionRequest::UnbanIp { .. }
+            | ActionRequest::BanIp { .. }
+            | ActionRequest::AddWhitelist { .. }
+            | ActionRequest::RemoveWhitelist { .. }
+            | ActionRequest::FirewallChange { .. }
+            | ActionRequest::ConfirmFirewallChange { .. }
+            | ActionRequest::RollbackFirewallChange { .. } => crate::MIN_PROTOCOL_PHASE3,
         }
     }
 
     /// Fail2ban and firewall actions (they carry `protected_ips` and run
-    /// through `crabeye-sec-helper`).
+    /// through `crabeye-sec-helper`). An explicit list: later phases' actions
+    /// are not security actions just because their protocol floor is higher.
     pub fn is_security(&self) -> bool {
-        self.min_protocol() >= crate::MIN_PROTOCOL_PHASE3
+        matches!(
+            self,
+            ActionRequest::UnbanIp { .. }
+                | ActionRequest::BanIp { .. }
+                | ActionRequest::AddWhitelist { .. }
+                | ActionRequest::RemoveWhitelist { .. }
+                | ActionRequest::FirewallChange { .. }
+                | ActionRequest::ConfirmFirewallChange { .. }
+                | ActionRequest::RollbackFirewallChange { .. }
+        )
     }
 }
 
@@ -257,6 +291,8 @@ pub enum ActionReport {
     FirewallPending(PendingFirewallChange),
     /// Phase 3: how a firewall change ended (on the change's row).
     FirewallResolution(FirewallChangeResolution),
+    /// Phase 4: what a `DockerPrune` removed, kept and reclaimed.
+    DockerPrune(DockerPruneReport),
 }
 
 /// Agent's verdict on one `ExecuteAction`.
@@ -341,6 +377,11 @@ pub enum AgentMessage {
     /// Phase 3: a pending change ended. Re-sent after every reconnect until the
     /// hub answers `FirewallResolvedAck`.
     FirewallResolved(FirewallChangeResolution),
+    /// Phase 4, topic `Storage`: pools, disks with cached SMART, Docker df
+    /// (boxed: a large frame).
+    StorageSnapshot(Box<StorageSnapshot>),
+    /// Phase 4, topic `Storage`: live disk I/O rates.
+    DiskIo(DiskIoSample),
 }
 
 /// Hub -> Agent frames.
@@ -379,6 +420,12 @@ pub enum HubMessage {
     /// Phase 3: the hub stored a `FirewallResolved`; the agent forgets it.
     /// Sent only to agents with `protocol_version >=` [`crate::MIN_PROTOCOL_PHASE3`].
     FirewallResolvedAck { change_id: ChangeId },
+    /// Phase 4: "Check now" on the Storage tab. The agent re-runs smartctl for
+    /// each disk whose cached result is at least
+    /// [`crate::smart::SMART_REFRESH_MIN_INTERVAL_MS`] old, then sends a fresh
+    /// `StorageSnapshot`. Sent only to agents with `protocol_version >=`
+    /// [`crate::MIN_PROTOCOL_PHASE4`] whose Storage topic is on.
+    RefreshSmart,
 }
 
 /// Fleet row (REST `GET /api/nodes` and UI live push).
@@ -405,6 +452,8 @@ pub enum UiClientMessage {
     /// Phase 2: one refcounted topic on a node.
     Subscribe { node_id: String, topic: StreamTopic },
     Unsubscribe { node_id: String, topic: StreamTopic },
+    /// Phase 4: ask a node to re-check SMART now (see `HubMessage::RefreshSmart`).
+    RefreshSmart { node_id: String },
 }
 
 /// Hub -> UI frames on `/ws/ui`.
@@ -462,6 +511,16 @@ pub enum UiServerMessage {
     FirewallResolved {
         node_id: String,
         resolution: FirewallChangeResolution,
+    },
+    /// Phase 4, topic `Storage` (cached per node, replayed to a late subscriber).
+    StorageSnapshot {
+        node_id: String,
+        snapshot: Box<StorageSnapshot>,
+    },
+    /// Phase 4, topic `Storage`: live disk I/O.
+    DiskIo {
+        node_id: String,
+        sample: DiskIoSample,
     },
 }
 

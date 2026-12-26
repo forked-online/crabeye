@@ -254,6 +254,8 @@ async fn session(st: AppState, node: NodeRow, socket: WebSocket) {
                             let _ = ack_tx.send(HubMessage::FirewallResolvedAck { change_id: r.change_id });
                         }
                     }
+                    Ok(AgentMessage::StorageSnapshot(s)) => st.broker.on_storage(&node.id, *s),
+                    Ok(AgentMessage::DiskIo(s)) => st.broker.on_disk_io(&node.id, s),
                     Err(e) => {
                         tracing::warn!(node = %node.name, "invalid agent frame: {e}");
                         break;

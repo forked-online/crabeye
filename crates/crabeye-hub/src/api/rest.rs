@@ -197,6 +197,7 @@ async fn run_action(
             st.broker.stack_restart_members(&node_id, r.project.as_str()),
         ),
         ActionRequest::DockerContainer { .. } => st.opts.action_timeout_container,
+        ActionRequest::DockerPrune { .. } => st.opts.action_timeout_prune,
         ActionRequest::FirewallChange { .. }
         | ActionRequest::ConfirmFirewallChange { .. }
         | ActionRequest::RollbackFirewallChange { .. } => st.opts.action_timeout_firewall,

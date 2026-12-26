@@ -688,3 +688,64 @@ fn stopping_the_sim_tears_down_helpers_buses_and_sockets() {
         assert!(!s.exists(), "{} removed", s.display());
     }
 }
+
+/// Status code of one raw HTTP request to the simulated Engine (no bollard:
+/// the agent's allowlist could never send these).
+fn raw_status(socket: &Path, method: &str, path: &str) -> u16 {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(socket).expect("connect");
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: docker\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").expect("write");
+    let mut buf = String::new();
+    let _ = s.read_to_string(&mut buf);
+    buf.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_engine_serves_df_and_a_volume_safe_prune() {
+    use crabeye_agent::docker::reclaim::{disk_usage, run};
+    use crabeye_proto::DockerPruneTarget;
+    let Some(sim) = start_sim() else { return };
+    let d = docker(&sim.paths);
+    assert_eq!(d.probe().await.0, ModuleState::Available);
+    let df = disk_usage(&d).await;
+    assert_eq!(df.state, ModuleState::Available, "{:?}", df.detail);
+    assert_eq!(df.dangling_images, 2);
+    assert!(df.dangling_images_bytes > 0);
+    assert!(df.images.reclaimable_bytes > 0);
+    assert!(df.build_cache.reclaimable_bytes > 0);
+    assert_eq!(df.volumes.count, 3);
+    let cand: Vec<(&str, bool)> = df.stopped_containers.iter().map(|c| (c.name.as_str(), c.protected_reason.is_some())).collect();
+    for want in [("crabeye-backup", true), ("db-snapshot", true), ("old-migration", false), ("restic-backup", false)] {
+        assert!(cand.contains(&want), "{want:?} in {cand:?}");
+    }
+    let old = df.stopped_containers.iter().find(|c| c.name == "old-migration").expect("old-migration");
+    assert!(old.size_rw_bytes.unwrap_or(0) > 0);
+    // Calls outside the allowlist are refused and logged.
+    assert_eq!(raw_status(&sim.paths.docker_socket, "DELETE", &format!("/v1.47/containers/{}?force=true", old.id)), 400);
+    assert_eq!(raw_status(&sim.paths.docker_socket, "DELETE", &format!("/v1.47/containers/{}?v=true", old.id)), 400);
+    assert_eq!(raw_status(&sim.paths.docker_socket, "POST", "/v1.47/volumes/prune"), 404);
+    assert_eq!(raw_status(&sim.paths.docker_socket, "DELETE", "/v1.47/volumes/blog_pgdata"), 404);
+    assert_eq!(raw_status(&sim.paths.docker_socket, "POST", "/v1.47/images/prune?filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D"), 400);
+    let v = run(&d, &DockerPruneTarget::ALL).await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{}", v.message);
+    let Some(ActionReport::DockerPrune(r)) = &v.report else { panic!("no report") };
+    let mut removed: Vec<&str> = r.removed_containers.iter().map(|m| m.name.as_str()).collect();
+    removed.sort();
+    assert_eq!(removed, vec!["old-migration", "restic-backup"]);
+    let mut kept: Vec<&str> = r.skipped_protected.iter().map(|m| m.name.as_str()).collect();
+    kept.sort();
+    assert_eq!(kept, vec!["crabeye-backup", "db-snapshot"]);
+    assert_eq!(r.images_deleted, 2);
+    assert!(r.build_cache_records_deleted > 0);
+    assert!(r.total_reclaimed_bytes() > 0);
+    let after = disk_usage(&d).await;
+    assert_eq!(after.dangling_images, 0);
+    let names: Vec<&str> = after.stopped_containers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, vec!["crabeye-backup", "db-snapshot"]);
+    assert_eq!(after.volumes, df.volumes, "volumes untouched");
+    let log = calls(&sim.paths.calls_log);
+    assert!(log.contains("docker remove old-migration"), "{log}");
+    assert!(!log.contains("docker remove crabeye-backup") && !log.contains("docker remove db-snapshot"), "{log}");
+    assert!(log.contains("docker REFUSED POST /v1.47/volumes/prune"), "{log}");
+    assert!(!log.lines().any(|l| l.contains("/volumes") && !l.contains("REFUSED")), "{log}");
+}

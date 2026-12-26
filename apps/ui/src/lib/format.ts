@@ -1,5 +1,6 @@
 import type { ActionRequest } from "../types/generated/ActionRequest";
 import type { CgroupOwner } from "../types/generated/CgroupOwner";
+import type { DockerPruneTarget } from "../types/generated/DockerPruneTarget";
 import type { FirewallChange } from "../types/generated/FirewallChange";
 import type { FirewallRuleSpec } from "../types/generated/FirewallRuleSpec";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
@@ -105,7 +106,23 @@ export function describeTarget(t: ActionRequest): string {
     case "ConfirmFirewallChange":
     case "RollbackFirewallChange":
       return `firewall change=${t.change_id}`;
+    case "DockerPrune":
+      return `docker prune: ${describePruneTargets(t.targets)} (volumes never)`;
   }
+}
+
+const PRUNE_ORDER: DockerPruneTarget[] = ["stopped_containers", "dangling_images", "build_cache"];
+const PRUNE_WORDS: Record<DockerPruneTarget, string> = {
+  stopped_containers: "stopped containers",
+  dangling_images: "dangling images",
+  build_cache: "build cache",
+};
+
+/** Prune targets in the agent's run order (containers, then dangling images, then build cache). */
+export function describePruneTargets(targets: DockerPruneTarget[]): string {
+  return PRUNE_ORDER.filter((t) => targets.includes(t))
+    .map((t) => PRUNE_WORDS[t])
+    .join(", ");
 }
 
 /** UFW-style wording of a rule, e.g. `allow proto tcp from any to any port 443` (mirrors the Rust `Display`). */

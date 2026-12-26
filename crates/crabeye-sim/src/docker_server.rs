@@ -1,6 +1,10 @@
 //! A Docker Engine API on a Unix socket, backed by [`Core`] state: the read
-//! endpoints and start/stop/restart the agent's allowlist uses. Anything else
-//! (create, exec, remove, ...) is answered 404 and recorded in `calls.log`.
+//! endpoints and start/stop/restart the agent's allowlist uses, plus the
+//! Phase 4 reclaim surface (`/system/df`, removing one stopped container
+//! without force/volumes/links, dangling-only image prune, build cache
+//! prune). Anything else (create, exec, volume calls, ...) is answered 404
+//! and recorded in `calls.log`; a reclaim call with an argument outside the
+//! allowlist is answered 400 and recorded the same way.
 //! Running containers are idle helper processes, so `State.Pid` is real.
 
 use std::collections::HashMap;
@@ -17,7 +21,7 @@ use futures_util::stream::{self, StreamExt};
 use tokio::sync::broadcast;
 
 use crate::machine::{plan_container, ContainerVerb};
-use crate::runtime::{ContainerRt, Core, LogRec};
+use crate::runtime::{ContainerRt, Core, ImageRt, LogRec, State as SimState};
 use crate::timefmt::{human_duration, now_ns, rfc3339_nanos};
 
 const ENGINE_VERSION: &str = "27.3.1";
@@ -77,7 +81,187 @@ fn list_row(c: &ContainerRt) -> serde_json::Value {
     })
 }
 
-fn inspect_doc(c: &ContainerRt) -> serde_json::Value {
+const MB: u64 = 1024 * 1024;
+
+fn size_rw(c: &ContainerRt) -> u64 {
+    c.spec.size_rw_mb * MB
+}
+
+fn image_users(st: &SimState, img: &ImageRt) -> u64 {
+    st.containers
+        .iter()
+        .filter(|c| img.tags.iter().any(|t| t == c.spec.image))
+        .count() as u64
+}
+
+/// `GET /system/df`, in the API 1.52+ shape (per-kind usage objects, with
+/// `Items` when verbose).
+fn df_doc(st: &SimState, verbose: bool) -> serde_json::Value {
+    let totals = |count: usize, active: usize, size: u64, reclaimable: u64, items: Vec<serde_json::Value>| {
+        let mut v = serde_json::json!({
+            "TotalCount": count, "ActiveCount": active, "TotalSize": size, "Reclaimable": reclaimable,
+        });
+        if verbose {
+            v["Items"] = serde_json::Value::Array(items);
+        }
+        v
+    };
+    let images = totals(
+        st.images.len(),
+        st.images.iter().filter(|i| image_users(st, i) > 0).count(),
+        st.images.iter().map(|i| i.size).sum(),
+        st.images.iter().filter(|i| image_users(st, i) == 0).map(|i| i.size).sum(),
+        st.images
+            .iter()
+            .map(|i| serde_json::json!({
+                "Id": i.id, "RepoTags": i.tags, "Containers": image_users(st, i),
+                "Size": i.size, "SharedSize": 0,
+            }))
+            .collect(),
+    );
+    let containers = totals(
+        st.containers.len(),
+        st.containers.iter().filter(|c| c.running).count(),
+        st.containers.iter().map(size_rw).sum(),
+        st.containers.iter().filter(|c| !c.running).map(size_rw).sum(),
+        st.containers
+            .iter()
+            .map(|c| serde_json::json!({
+                "Id": c.id, "Names": [format!("/{}", c.spec.name)], "Image": c.spec.image,
+                "State": if c.running { "running" } else { "exited" },
+                "SizeRw": size_rw(c), "Labels": c.spec.labels_map(),
+            }))
+            .collect(),
+    );
+    let volumes = totals(
+        st.volumes.len(),
+        st.volumes.iter().filter(|v| v.ref_count > 0).count(),
+        st.volumes.iter().map(|v| v.size).sum(),
+        st.volumes.iter().filter(|v| v.ref_count == 0).map(|v| v.size).sum(),
+        st.volumes
+            .iter()
+            .map(|v| serde_json::json!({
+                "Name": v.name, "Driver": "local",
+                "UsageData": { "Size": v.size, "RefCount": v.ref_count },
+            }))
+            .collect(),
+    );
+    let build_cache = totals(
+        st.build_cache.len(),
+        st.build_cache.iter().filter(|b| b.in_use).count(),
+        st.build_cache.iter().map(|b| b.size).sum(),
+        st.build_cache.iter().filter(|b| !b.in_use && !b.shared).map(|b| b.size).sum(),
+        st.build_cache
+            .iter()
+            .map(|b| serde_json::json!({
+                "ID": b.id, "Type": "regular", "Size": b.size, "InUse": b.in_use, "Shared": b.shared,
+            }))
+            .collect(),
+    );
+    serde_json::json!({
+        "ImageUsage": images,
+        "ContainerUsage": containers,
+        "VolumeUsage": volumes,
+        "BuildCacheUsage": build_cache,
+    })
+}
+
+fn flag_set(q: &HashMap<String, String>, key: &str) -> bool {
+    q.get(key).is_some_and(|v| v == "true" || v == "1")
+}
+
+/// `DELETE /containers/{id}`: only a stopped container, and never with
+/// `force`, `v` (its anonymous volumes) or `link`.
+fn remove_container(core: &Core, id: &str, method: &Method, path: &str, raw_query: &str, q: &HashMap<String, String>) -> Response {
+    if ["force", "v", "link"].iter().any(|k| flag_set(q, k)) {
+        core.record_call(&format!("docker REFUSED {method} {path}?{raw_query}"));
+        return error(
+            StatusCode::BAD_REQUEST,
+            "force, v and link are outside the crabeye showcase allowlist".to_string(),
+        );
+    }
+    let (cid, name) = {
+        let mut st = core.state();
+        let Some(pos) = st.containers.iter().position(|c| c.id == id || c.spec.name == id) else {
+            return error(StatusCode::NOT_FOUND, format!("No such container: {id}"));
+        };
+        if st.containers[pos].running {
+            let name = st.containers[pos].spec.name;
+            return error(
+                StatusCode::CONFLICT,
+                format!("cannot remove container \"/{name}\": container is running"),
+            );
+        }
+        let c = st.containers.remove(pos);
+        (c.id, c.spec.name)
+    };
+    core.record_call(&format!("docker remove {name}"));
+    core.docker_event(&cid, name, "destroy");
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// `POST /images/prune`: dangling images only.
+fn prune_images(core: &Core, method: &Method, path: &str, q: &HashMap<String, String>) -> Response {
+    let filters: Option<HashMap<String, Vec<String>>> = q
+        .get("filters")
+        .and_then(|f| serde_json::from_str(f).ok());
+    let dangling_only = filters.as_ref().is_some_and(|f| {
+        f.len() == 1 && f.get("dangling").is_some_and(|v| v == &["true".to_string()])
+    });
+    if !dangling_only {
+        core.record_call(&format!(
+            "docker REFUSED {method} {path} filters={}",
+            q.get("filters").map_or("", String::as_str)
+        ));
+        return error(
+            StatusCode::BAD_REQUEST,
+            "only a dangling=true image prune is served by the crabeye showcase simulator".to_string(),
+        );
+    }
+    let victims: Vec<ImageRt> = {
+        let mut st = core.state();
+        let victims: Vec<ImageRt> = st
+            .images
+            .iter()
+            .filter(|i| i.tags.is_empty() && image_users(&st, i) == 0)
+            .cloned()
+            .collect();
+        st.images.retain(|i| !victims.iter().any(|v| v.id == i.id));
+        victims
+    };
+    core.record_call(&format!("docker image prune dangling ({} deleted)", victims.len()));
+    json(serde_json::json!({
+        "ImagesDeleted": victims.iter().map(|v| serde_json::json!({ "Deleted": v.id })).collect::<Vec<_>>(),
+        "SpaceReclaimed": victims.iter().map(|v| v.size).sum::<u64>(),
+    }))
+}
+
+/// `POST /build/prune`: unused records (shared ones too with `all`).
+fn prune_build_cache(core: &Core, q: &HashMap<String, String>) -> Response {
+    let all = flag_set(q, "all");
+    let victims: Vec<(String, u64)> = {
+        let mut st = core.state();
+        let victims: Vec<(String, u64)> = st
+            .build_cache
+            .iter()
+            .filter(|b| !b.in_use && (all || !b.shared))
+            .map(|b| (b.id.clone(), b.size))
+            .collect();
+        st.build_cache.retain(|b| !victims.iter().any(|(id, _)| *id == b.id));
+        victims
+    };
+    core.record_call(&format!(
+        "docker builder prune{} ({} deleted)",
+        if all { " all" } else { "" },
+        victims.len()
+    ));
+    json(serde_json::json!({
+        "CachesDeleted": victims.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+        "SpaceReclaimed": victims.iter().map(|(_, s)| s).sum::<u64>(),
+    }))
+}
+
+fn inspect_doc(c: &ContainerRt, sized: bool) -> serde_json::Value {
     let mut state = serde_json::json!({
         "Status": if c.running { "running" } else { "exited" },
         "Running": c.running,
@@ -98,7 +282,7 @@ fn inspect_doc(c: &ContainerRt) -> serde_json::Value {
             "Log": [],
         });
     }
-    serde_json::json!({
+    let mut doc = serde_json::json!({
         "Id": c.id,
         "Created": rfc3339_nanos(c.started_at_ns.saturating_sub(120_000_000_000)),
         "Path": c.spec.process.argv0,
@@ -116,7 +300,12 @@ fn inspect_doc(c: &ContainerRt) -> serde_json::Value {
             "Tty": false,
         },
         "HostConfig": { "RestartPolicy": { "Name": "unless-stopped", "MaximumRetryCount": 0 } },
-    })
+    });
+    if sized {
+        doc["SizeRw"] = serde_json::json!(size_rw(c));
+        doc["SizeRootFs"] = serde_json::json!(size_rw(c) + 120 * MB);
+    }
+    doc
 }
 
 /// One multiplexed-stream frame (8-byte header) as `docker logs` sends it.
@@ -401,7 +590,7 @@ async fn handle(State(core): State<Arc<Core>>, req: Request) -> Response {
                 "ContainersRunning": running,
                 "ContainersPaused": 0,
                 "ContainersStopped": st.containers.len() - running,
-                "Images": st.containers.len(),
+                "Images": st.images.len(),
                 "ServerVersion": ENGINE_VERSION,
                 "OperatingSystem": "Debian GNU/Linux 12 (bookworm)",
                 "NCPU": ONLINE_CPUS,
@@ -437,7 +626,7 @@ async fn handle(State(core): State<Arc<Core>>, req: Request) -> Response {
         (&Method::GET, ["containers", id, "json"]) => {
             let st = core.state();
             match find(&st.containers, id) {
-                Some(c) => json(inspect_doc(c)),
+                Some(c) => json(inspect_doc(c, flag_set(&q, "size"))),
                 None => error(StatusCode::NOT_FOUND, format!("No such container: {id}")),
             }
         }
@@ -450,6 +639,12 @@ async fn handle(State(core): State<Arc<Core>>, req: Request) -> Response {
             act(core.clone(), (*id).to_string(), verb).await
         }
         (&Method::GET, ["containers", id, "logs"]) => logs(core.clone(), id, &q),
+        (&Method::GET, ["system", "df"]) => json(df_doc(&core.state(), flag_set(&q, "verbose"))),
+        (&Method::DELETE, ["containers", id]) => {
+            remove_container(&core, id, &method, &path, req.uri().query().unwrap_or(""), &q)
+        }
+        (&Method::POST, ["images", "prune"]) => prune_images(&core, &method, &path, &q),
+        (&Method::POST, ["build", "prune"]) => prune_build_cache(&core, &q),
         (&Method::GET, ["containers", id, "stats"]) => stats(core.clone(), id, &q),
         (&Method::GET, ["events"]) => {
             let rx = core.docker_events.subscribe();

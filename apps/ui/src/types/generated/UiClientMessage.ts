@@ -4,4 +4,4 @@ import type { StreamTopic } from "./StreamTopic";
 /**
  * UI -> Hub frames on `/ws/ui`.
  */
-export type UiClientMessage = { "type": "SubscribeNode", "data": { node_id: string, } } | { "type": "UnsubscribeNode", "data": { node_id: string, } } | { "type": "Subscribe", "data": { node_id: string, topic: StreamTopic, } } | { "type": "Unsubscribe", "data": { node_id: string, topic: StreamTopic, } };
+export type UiClientMessage = { "type": "SubscribeNode", "data": { node_id: string, } } | { "type": "UnsubscribeNode", "data": { node_id: string, } } | { "type": "Subscribe", "data": { node_id: string, topic: StreamTopic, } } | { "type": "Unsubscribe", "data": { node_id: string, topic: StreamTopic, } } | { "type": "RefreshSmart", "data": { node_id: string, } };

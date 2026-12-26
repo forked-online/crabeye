@@ -7,6 +7,7 @@ import { DockerTab } from "./components/DockerTab";
 import { LogPanel } from "./components/LogPanel";
 import { ServicesTab } from "./components/ServicesTab";
 import { SecurityTab } from "./components/SecurityTab";
+import { StorageTab } from "./components/StorageTab";
 import { FirewallCountdown, FirewallResolvedBanner } from "./components/FirewallCountdown";
 import { confirmChangeTarget, rollbackChangeTarget } from "./components/securityTargets";
 import { countdownLabel, outcomeText } from "./lib/security";
@@ -20,6 +21,7 @@ import type { ProcessInfo } from "./types/generated/ProcessInfo";
 import type { ActionRequest } from "./types/generated/ActionRequest";
 import { describeTarget, scopeLabel } from "./lib/format";
 import { StreamHub } from "./lib/streams";
+import { useVitalsHistory } from "./lib/useVitalsHistory";
 import type { LogSource } from "./types/generated/LogSource";
 import type { SocketVisibility } from "./types/generated/SocketVisibility";
 
@@ -81,7 +83,7 @@ export const TABS: { id: TabId; label: string; title: string; searchId?: string 
   { id: "services", label: "Services", title: "Services (systemd)", searchId: "unit-search" },
   { id: "docker", label: "Docker Stacks", title: "Docker Stacks", searchId: "container-search" },
   { id: "security", label: "Security", title: "Security" },
-  { id: "storage", label: "Storage & SMART", title: "Storage & SMART" },
+  { id: "storage", label: "Storage & SMART", title: "Storage & SMART", searchId: "storage-search" },
 ];
 
 /**
@@ -173,6 +175,8 @@ function targetKey(t: ConfirmTarget): string {
       return `s-${t.stack.project}`;
     case "security":
       return `sec-${JSON.stringify(t.request)}`;
+    case "prune":
+      return "prune";
   }
 }
 
@@ -188,6 +192,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [connected, setConnected] = useState(false);
+  // Bumped on every (re)open of the live socket: the sidebar history is read again.
+  const [connEpoch, setConnEpoch] = useState(0);
   const [everConnected, setEverConnected] = useState(false);
   // The socket is open but the hub has sent nothing for 8 s (hung hub, half-open connection).
   const [silent, setSilent] = useState(false);
@@ -320,6 +326,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     const conn = api.connect({
       onOpen: () => {
         setConnected(true);
+        setConnEpoch((n) => n + 1);
         setEverConnected(true);
         setSilent(false);
         // Audit events broadcast while the socket was down were missed.
@@ -372,6 +379,8 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       live.current = null;
     };
   }, [api, fail, refreshAudit, setErr, signOutIf401, streams, pickInitial, notePending, noteResolved]);
+
+  const vitalsHistory = useVitalsHistory(api, nodes, connEpoch);
 
   // The log panel starts below the top bar on wide screens: publish its height.
   useEffect(() => {
@@ -648,7 +657,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         </div>
       )}
       <div className="shell" inert={!!target}>
-        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={selectNode} stale={stale} loadFailed={!!errors.nodes} pending={pendings} />
+        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={selectNode} stale={stale} loadFailed={!!errors.nodes} pending={pendings} history={vitalsHistory} />
         <main>
           {/* While the hub is unreachable the header already says so: hide network failures, keep HTTP errors. */}
           {[...new Set(Object.values(errors).flatMap((e) => (e && !(stale && e.network) ? [e.msg] : [])))].map((msg) => (
@@ -701,7 +710,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                             ? "Node offline"
                             : tab === "processes"
                               ? "On-demand stream active (2s)"
-                              : tab === "services" || tab === "docker" || tab === "security"
+                              : tab === "services" || tab === "docker" || tab === "security" || tab === "storage"
                                 ? "Live while this tab is open"
                                 : null,
                     ]
@@ -798,11 +807,14 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
               )}
               {tab === "storage" && (
                 <div role="tabpanel" id="panel-storage" aria-labelledby="tab-storage" className="tabpanel">
-                  <div className="phase-empty" data-testid="tab-empty-storage">
-                    <h3>Storage &amp; SMART arrives in a later phase</h3>
-                    <p>Disks, filesystems, Btrfs/ext4 usage and SMART health come in Phase 4.</p>
-                    <p className="dim">This node reports storage: {node.capabilities?.storage ?? "unknown"}.</p>
-                  </div>
+                  <StorageTab
+                    key={node.id}
+                    nodeId={node.id}
+                    streams={streams}
+                    actionsDisabledReason={actionsDisabledReason}
+                    unavailable={node.online ? null : "This node is offline; no live storage snapshot."}
+                    onPrune={(docker) => openModal({ kind: "prune", docker })}
+                  />
                 </div>
               )}
             </>

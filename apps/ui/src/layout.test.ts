@@ -31,6 +31,13 @@ describe("layout CSS contract", () => {
     expect(rule(".modal")).toMatch(/overflow(-y)?:\s*auto/);
   });
 
+  it("a long unspaced action label wraps inside the toast and the audit item (Neon M3)", () => {
+    // DockerPrune(stopped_containers+dangling_images+build_cache) has no spaces.
+    expect(rule(".toast")).toMatch(/max-width:\s*calc\(100vw - 36px\)/);
+    expect(rule(".toast")).toMatch(/overflow-wrap:\s*anywhere/);
+    expect(rule(".audit-item")).toMatch(/overflow-wrap:\s*anywhere/);
+  });
+
   it("phones: port chips never break mid-word; touch chips are at least 44 px wide (G3B-L3, G3B-L4)", () => {
     expect(rule(".cards-sm .port")).toMatch(/white-space:\s*nowrap/);
     expect(css).toMatch(/@media \(pointer: coarse\) \{[^@]*\.chip[^{]*\{[^}]*min-width:\s*44px/);

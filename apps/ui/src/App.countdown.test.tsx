@@ -29,6 +29,8 @@ describe("App: dead-man's switch countdown (E78, E61)", () => {
   });
 
   it("shows the countdown bar for the selected node on every tab, and a chip on the node's fleet card", async () => {
+    // Frozen clock: under CPU load the bar's elapsed time made aria-valuenow 39.
+    vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
     const { api } = await boot();
     expect(screen.queryByTestId("fw-countdown")).toBeNull();
     api.push(pendingFrame("n-1", { remaining_ms: 4_000 }));

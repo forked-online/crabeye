@@ -490,6 +490,8 @@ bars, load, five module pills. Phase 4 completes it:
   or absent. The title lists every member's state (`Systemd (system): Available · Systemd (user):
   Unavailable · Docker: Available`).
 
+As built (P4-UI): `StorageTab.tsx` holds the topic only while the tab is shown and the browser page is visible (`visibilitychange`), so SMART reads and df pause in a background tab; the filter (`/`) matches mount points, fstypes, sources, subvolumes, chain devices, disk names and models. Check now is computed on the agent's clock (`checkNowState`: snapshot `ts_unix_ms - checked_at` plus the time since it arrived), counts only disks smartctl ran on (`exit_status` set), and shows "Check requested" until the next snapshot (offered again after 15 s without one). Pool cards show one byte meter per pool and an inode meter or the agent's N/A reason; the util sparkline keeps the last 60 samples per disk. The prune dialog (`ActionConfirmModal` target `prune`) builds its lists with `prunePlan` from the df snapshot it was opened with; the client waits 125 s. The fleet sidebar keeps the bars below two history points and swaps them for CPU/RAM sparklines above; `useVitalsHistory` reads every node through `VitalsScheduler` (at most 2 in flight, online nodes every 30 s, offline once, all again on reconnect) and appends the live points seen since the last fetch.
+
 ### 9.3 Audit drawer
 
 Status badges for PENDING, SUCCEEDED, DENIED, FAILED, ROLLED_BACK exist (Phase 2/3); M4 adds the
@@ -584,7 +586,7 @@ needs only the contract; the UI needs the hub frames; M5 needs all.
 | E6 | `fuseblk` (ntfs-3g) | P,A | Block with usage | M1/M2 | P done (same test); A done `storage::fuseblk_is_block_and_network_or_fuse_mounts_are_never_statvfsd` |
 | E7 | `fuse.sshfs` / `nfs4` / `cifs` mounts | P,A | listed, never statvfs'd, usage "not read" | M1/M2 | P done (classification); A done (same test: never statvfs'd, "not read: ...") |
 | E8 | unknown fstype with source `none` / `/dev/x` | P | Pseudo / Block | M1 | P done |
-| E9 | Btrfs on LUKS with 4 subvolume mounts (Omarchy) | A,D,U | ONE pool, 4 subvolumes nested, total counted once | M2/M5/M4 | A done `storage::omarchy_btrfs_on_luks_is_one_pool_with_nested_subvolumes`; D done demo check "one Btrfs pool (shown once) with 4 subvolumes and the bind mount, chain nvme0n1 > nvme0n1p2 > dm-0 (LUKS2)"; U left to the UI builder |
+| E9 | Btrfs on LUKS with 4 subvolume mounts (Omarchy) | A,D,U | ONE pool, 4 subvolumes nested, total counted once | M2/M5/M4 | A done `storage::omarchy_btrfs_on_luks_is_one_pool_with_nested_subvolumes`; D done demo check "one Btrfs pool (shown once) with 4 subvolumes and the bind mount, chain nvme0n1 > nvme0n1p2 > dm-0 (LUKS2)"; U done `StorageTab.test.tsx` "shows a Btrfs-on-LUKS pool once, with its 4 subvolumes nested…" (one card, one byte meter, the subvolume list, the bind mount, the chain) and live on the showcase |
 | E10 | Btrfs bind mount of a directory inside `/@home` | A,D | BindMount with `subvolume: /@home`, not a subvolume | M2/M5 | A done (same test, `/srv/my data` of `/@home/me/data`); D done (same demo check and sim test: one bind mount, not a subvolume) |
 | E11 | Btrfs without `subvol=` (old kernel / top-level mount) | A | root used as subvolume path | M2 | A done `storage::btrfs_without_subvol_uses_the_root_and_the_same_subvolume_twice_merges` |
 | E12 | same subvolume mounted twice | A | one Subvolume, two mount points | M2 | A done (same test) |
@@ -600,7 +602,7 @@ needs only the contract; the UI needs the hub frames; M5 needs all.
 | E22 | statvfs EACCES on one mount | A | that pool usage "permission denied", state Restricted, others fine | M2 | A done `storage::eacces_on_one_mount_is_restricted_and_the_others_read` |
 | E23 | statvfs that never returns (dead USB) | A | pool usage Unknown after 2 s, one call in flight, snapshot still sent | M2 | A done `storage::a_hung_statvfs_times_out_and_is_never_doubled` |
 | E24 | df's used % with root-reserved blocks; empty/overflowing/lying statvfs | P | df formula, saturating, 0..100 | M1 | P done `byte_usage_matches_df`, `byte_usage_is_zero_and_overflow_safe` |
-| E25 | Btrfs inodes | P,A,U,D | N/A with the reason text | M1/M2/M4/M5 | P done `inode_usage_rules`; A done (omarchy test); D done demo check ("inodes N/A" on the Btrfs pool, 93 % on ext4 /data); U left to the UI builder |
+| E25 | Btrfs inodes | P,A,U,D | N/A with the reason text | M1/M2/M4/M5 | P done `inode_usage_rules`; A done (omarchy test); D done demo check ("inodes N/A" on the Btrfs pool, 93 % on ext4 /data); U done (same test: "Inodes: N/A — Btrfs allocates inodes dynamically…"; ext4 /data inode meter 93 % amber in "colours usage bars…") |
 | E26 | vfat (`f_files = 0`) / ext4 inode % / `f_ffree > f_files` | P | N/A / Known / saturates | M1 | P done (same test) |
 | E27 | > 256 pools / > 256 mounts in a pool (container hosts) | A | truncated flags set | M2 | A done `storage::pools_and_mounts_per_pool_are_capped` |
 | E28 | diskstats two-sample rates (MB/s, IOPS, util %) | P,A | exact values | M1/M2 | P done `diskstats_deltas_over_two_seconds`; A done `storage::diskstats_rates_are_exact_and_whole_disks_only` |
@@ -654,12 +656,12 @@ needs only the contract; the UI needs the hub frames; M5 needs all.
 | E76 | test_root: relative, `..`, `/`, not owned, missing marker, whitespace | A | config refused with the key named | M2 | A done `storage::test_root_is_validated` |
 | E77 | statvfs.json missing / oversized / unknown mount | A | usage Unknown, no crash | M2 | A done `storage::statvfs_json_missing_oversized_or_unknown_mount_is_unknown_usage` |
 | E78 | real host (this sandbox: ext4 on /dev/vda in a container, overlay root) | A,D | snapshot sent, graceful states, no panic | M2/M5 | A done `storage::the_real_host_gives_a_graceful_snapshot`; D done plain demo check "Storage topic on local-demo" (ext4 on vda, SMART UnsupportedVirtual without a helper, DiskIo samples) |
-| E79 | Storage tab at 1500x950 and 390x844 | U | no page overflow | M4 | U left to the UI builder (not in the Rust milestones) |
-| E80 | prune modal shows will / will-not lists, reason required, targets selectable | U | as section 9.1 | M4 | U left to the UI builder |
-| E81 | Check now disabled with the time left; explains cache and standby | U | as 9.1 | M4 | U left to the UI builder |
-| E82 | sidebar sparklines (< 2 points, fetch error, live append) and P1–P4 pill states | U | as 9.2 | M4 | U left to the UI builder |
+| E79 | Storage tab at 1500x950 and 390x844 | U | no page overflow | M4 | U done: live `demo.sh --showcase` on 7272 (headless Chromium): document width = viewport at 1500x950, 1280x800 and 390x844, no clipped control, phone touch targets >= 44 px (storage panel and prune dialog); screenshots outside the repo in `/mnt/project-files/crabeye-qa/pr-p4/` |
+| E80 | prune modal shows will / will-not lists, reason required, targets selectable | U | as section 9.1 | M4 | U done `PruneModal.test.tsx` (three checked targets, will / will-NOT lists from `prunePlan`, reason and a target required, run order, 120 s named, report in the outcome) + `lib/storage.test.ts` `prunePlan`; `App.phase4.test.tsx` prune end to end; live: a real prune removed old-migration and restic-backup, kept crabeye-backup and db-snapshot |
+| E81 | Check now disabled with the time left; explains cache and standby | U | as 9.1 | M4 | U done `StorageTab.test.tsx` "Check now: disabled with the time left and the cache explained, enabled at 60 s, sends RefreshSmart once" + `checkNowState` tests (agent clock, helper not Available, virtual only, first check); live: enabled after the floor, answered by the next snapshot within 0.3 s |
+| E82 | sidebar sparklines (< 2 points, fetch error, live append) and P1–P4 pill states | U | as 9.2 | M4 | U done `FleetOverview.test.tsx` (pulse states, sparklines with history + live points, "no history yet", "history unavailable", D12 pills) + `lib/vitalsHistory.test.ts` (window, live append, scheduler: 2 in flight, 30 s, offline once, retry, reconnect) + `App.phase4.test.tsx` (six nodes, never more than 2 requests at once, refetch after a reconnect) |
 | E83 | `describeTarget` for DockerPrune | U | `docker prune: stopped containers, dangling images, build cache (volumes never)` | M1 | U done `format.test.ts` |
-| E84 | audit drawer shows PENDING/SUCCEEDED/DENIED/FAILED/ROLLED_BACK and the prune report | U | badges + report | M4 | U left to the UI builder |
+| E84 | audit drawer shows PENDING/SUCCEEDED/DENIED/FAILED/ROLLED_BACK and the prune report | U | badges + report | M4 | U done `AuditLogDrawer.test.tsx` "styles all five states distinctly" and "shows a Docker prune with its report"; `DockerPruneReport.tsx` shared by the drawer and the modal outcome |
 
 ## 14. Decisions taken here (to record in the Phase 4 ADR, M5)
 

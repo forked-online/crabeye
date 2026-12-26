@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crabeye Phase 4 tour: storage pools, disk I/O, SMART, Docker reclaim, fleet sidebar</title>
+<style>
+  :root { --bg:#0b0f17; --card:#111827; --line:#1f2937; --ink:#e5e7eb; --muted:#94a3b8; --ok:#34d399; --warn:#fbbf24; --accent:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 system-ui, -apple-system, Segoe UI, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 28px 18px 60px; }
+  h1 { font-size: 26px; margin: 0 0 6px; } h2 { font-size: 19px; margin: 34px 0 10px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  h3 { font-size: 16px; margin: 22px 0 8px; }
+  .verdict { display:grid; grid-template-columns: repeat(auto-fit, minmax(180px,1fr)); gap:10px; margin:18px 0; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .kpi b { display:block; font-size:22px; color:var(--ok); }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  pre { background:#05080d; border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; }
+  table { border-collapse: collapse; width:100%; font-size:14px; } td, th { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  .scroll { overflow-x: auto; } .scroll td code { white-space: nowrap; }
+  th { background:var(--card); }
+  figure { margin: 14px 0; } figure img { max-width:100%; border:1px solid var(--line); border-radius:8px; display:block; }
+  figcaption { color:var(--muted); font-size:13px; margin-top:4px; }
+  .pair { display:grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; align-items: start; }
+  .phone img { max-width: 390px; }
+  .muted { color: var(--muted); } .warn { color: var(--warn); } a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+<h1>Phase 4 tour: storage pools, disk I/O, SMART, Docker reclaim and the fleet sidebar</h1>
+<p class="muted">Epic #11 on <code>feat/phase4-epic-11</code>. Verified 2026-12-26 on Node v26.8.2 and Rust 1.100.1, unprivileged. Every screenshot is of the simulated VPS node <code>vps-showcase</code> from <code>scripts/demo.sh --showcase</code>: its mountinfo, <code>/sys/block</code>, statvfs and diskstats come from a marked simulated storage root, its SMART from a smartctl stand-in run by the real <code>crabeye-sec-helper</code>, and its Docker Engine is the simulator's (see <a href="../../guides/showcase.md">the showcase guide</a>). No screenshot shows this host's own disks or processes.</p>
+
+<h2>1. Verdict</h2>
+<div class="verdict">
+  <div class="kpi"><b>667 / 667</b>Rust tests pass, clippy clean</div>
+  <div class="kpi"><b>332 / 332</b>UI tests pass (1 env-gated live test skipped)</div>
+  <div class="kpi"><b>20 + 70</b><code>demo.sh --check</code> and <code>--showcase --check</code> live checks</div>
+  <div class="kpi"><b>0 px</b>page overflow at 1500x950, 1280x800 and 390x844; touch targets &ge; 44 px on phones</div>
+</div>
+<p>Live, in a real browser against the showcase: one Btrfs-on-LUKS2 pool is shown once with its four subvolumes and a bind mount; ext4 <code>/data</code> goes amber at 87 % with inodes at 93 %; disk I/O updates every 2 s with a utilisation sparkline; SMART shows Healthy, Warning, Failing, Standby and Virtual side by side; <b>Check now</b> unlocks after the agent's 60 s floor and is answered by the next snapshot; a real <b>Prune</b> removed <code>old-migration</code> and <code>restic-backup</code>, kept the protected <code>crabeye-backup</code> and <code>db-snapshot</code>, reclaimed 1.3 GiB and never touched the 3 volumes.</p>
+
+<h2>2. Feature</h2>
+<p>The <b>Storage &amp; SMART</b> tab (key <kbd>5</kbd>, <kbd>/</kbd> focuses its filter) holds the node's <code>Storage</code> topic only while the tab is shown and the browser page is visible, because SMART reads and Docker df only run then.</p>
+<ul>
+  <li><b>State first</b>: an amber banner when some mounts could not be read (Restricted) and a SMART banner with the fix (the sudoers file when the helper is not root, smartmontools when smartctl is missing).</li>
+  <li><b>Pools</b>: one card per filesystem however often it is mounted: fstype, source, a byte meter (used, total, free; amber from 85 %, red from 95 %) and an inode meter, or <i>Inodes: N/A</i> with the reason on Btrfs. The device chain runs physical disk first (<code>nvme0n1 → nvme0n1p2 → dm-0 (LUKS2 root) → btrfs</code>); Btrfs subvolumes are nested with their mount points; bind mounts show their source directory; read-only, "usage not read" (network/FUSE), truncation and the count of hidden pseudo mounts are stated.</li>
+  <li><b>Disks and live I/O</b>: whole disks only, with model, transport, size, SSD/HDD, a VIRTUAL badge; read and write MB/s, IOPS, a utilisation meter, in-flight I/O and a sparkline of the last two minutes.</li>
+  <li><b>SMART</b>: six distinct badges (HEALTHY, WARNING, FAILING, STANDBY, VIRTUAL, UNAVAILABLE), temperature, power-on hours, NVMe wear / spare / media errors / critical warning, ATA reallocated / pending / uncorrectable, the reasons, and when it was checked (on the agent's clock). Serial and firmware sit behind <i>Details</i>. <b>Check now</b> is disabled with the time left until a result is 60 s old; its tooltip explains the 10-minute cache and that sleeping drives are not woken.</li>
+  <li><b>Docker reclaim</b>: the df breakdown (images, containers, volumes "shown only, never pruned", build cache: count, size, reclaimable), dangling images, and stopped containers with PROTECTED and the reason. <b>Prune…</b> opens the confirm dialog with target checkboxes, a required reason, and plain "will remove" / "will NOT remove" lists (volumes, running containers and their images, protected containers, tagged images). The client waits 125 s; the report lands in the dialog and the audit drawer.</li>
+  <li><b>Fleet sidebar</b>: a pulse dot (online and live, amber when the hub is unreachable, grey offline), OS and kernel, Tailscale IP, CPU and RAM sparklines over the last 15 minutes from <code>GET /api/nodes/:id/vitals</code> with live points appended, and P1–P4 pills (green, amber, grey) whose tooltip lists every member's state.</li>
+</ul>
+<p>Design decisions: <a href="../../agent-context/decisions/2026-12-25-phase4-storage-smart.md">Phase 4 ADR</a>. Plan and edge-case matrix: <a href="../../agent-context/plans/2026-12-25-phase4-implementation-plan.md">Phase 4 plan</a> (section 9 is the UI; D12 defines the pills; rows E79 to E84 and the UI layer of E9 and E25 are the UI's).</p>
+
+<h2>3. Technical</h2>
+<pre>browser UI ── Subscribe {node, topic: Storage} ──▶ hub ── SetStream ──▶ agent (protocol ≥ 4)
+           ◀── StorageSnapshot (on subscribe, every 10 s, on change, after a prune)
+           ◀── DiskIo (every 2 s; the first one primes the counters)
+           ── RefreshSmart {node_id}   hub: only for a socket holding the topic, 1 per node per 10 s
+                                        agent: re-reads results ≥ 60 s old, answers with a snapshot
+           ── POST /api/nodes/{id}/actions {request: {kind: DockerPrune, targets}, reason}  (125 s client timeout)
+              hub: audit_log(pending) → ExecuteAction → 120 s wait → AuditEntry + DockerPruneReport
+sidebar    ── GET /api/nodes/{id}/vitals?from=now-15min   (2 at a time, 30 s per online node, again on reconnect)</pre>
+<div class="scroll"><table>
+  <tr><th>Area</th><th>Code</th></tr>
+  <tr><td>Storage &amp; SMART tab (pools, I/O, SMART, Docker reclaim, filter)</td><td><code>apps/ui/src/components/StorageTab.tsx</code></td></tr>
+  <tr><td>Pills, usage levels, SMART badges, Check now, prune plan, rates, chains</td><td><code>apps/ui/src/lib/storage.ts</code></td></tr>
+  <tr><td>Prune confirm target (checkboxes, will / will-NOT lists)</td><td><code>apps/ui/src/components/ActionConfirmModal.tsx</code></td></tr>
+  <tr><td>Prune report (modal outcome and audit drawer)</td><td><code>apps/ui/src/components/DockerPruneReport.tsx</code>, <code>AuditLogDrawer.tsx</code></td></tr>
+  <tr><td>Sparklines</td><td><code>apps/ui/src/components/Sparkline.tsx</code></td></tr>
+  <tr><td>Fleet sidebar (pulse, sparklines, pills)</td><td><code>apps/ui/src/components/FleetOverview.tsx</code></td></tr>
+  <tr><td>Vitals history and its request scheduler</td><td><code>apps/ui/src/lib/vitalsHistory.ts</code>, <code>lib/useVitalsHistory.ts</code></td></tr>
+  <tr><td>RefreshSmart, nodeVitals, the 125 s prune wait, Storage frame routing</td><td><code>apps/ui/src/api/client.ts</code>, <code>lib/streams.ts</code></td></tr>
+</table></div>
+<p>Clocks are never compared: a SMART result's age is the snapshot's <code>ts_unix_ms − checked_at_unix_ms</code> (both the agent's clock) plus the browser time since the snapshot arrived.</p>
+<pre>{"kind":"DockerPrune","targets":["stopped_containers","dangling_images","build_cache"]}   // run order, whatever was ticked first
+→ 200 {"status":"succeeded","report":{"kind":"DockerPrune","removed_containers":[…],"skipped_protected":[…],
+        "images_deleted":2,"images_reclaimed_bytes":644874240,"build_cache_records_deleted":2,…}}
+{"type":"RefreshSmart","data":{"node_id":"…"}}</pre>
+
+<h2>4. Tests</h2>
+<pre>$ cargo check --workspace &amp;&amp; cargo clippy --workspace --all-targets -- -D warnings   # 0 warnings
+$ cargo test --workspace                                   # 667 passed, 0 failed
+$ cd apps/ui &amp;&amp; pnpm exec tsc --noEmit &amp;&amp; pnpm test &amp;&amp; pnpm build
+ Test Files  25 passed | 1 skipped (26)
+      Tests  332 passed | 1 skipped (333)
+$ CRABEYE_DEMO_BIND=127.0.0.1:7272 ./scripts/demo.sh --check              # ==&gt; All checks passed (20)
+$ CRABEYE_DEMO_BIND=127.0.0.1:7272 ./scripts/demo.sh --showcase --check   # ==&gt; All checks passed (70)</pre>
+<div class="scroll"><table>
+  <tr><th>Test file</th><th>Covers</th></tr>
+  <tr><td><code>apps/ui/src/lib/storage.test.ts</code></td><td>D12 pills (on / partial / off, absent members, titles, accessible labels), 85/95 % levels, six badges, Check now timing (E81), prune plan (E80), MB/s, chains, sparkline points</td></tr>
+  <tr><td><code>lib/vitalsHistory.test.ts</code></td><td>15-minute window, live append, zero memory; scheduler: 2 in flight, 30 s refetch, offline once, retry, reconnect, forgotten nodes (E82)</td></tr>
+  <tr><td><code>components/StorageTab.test.tsx</code></td><td>Topic, waiting and offline states, Btrfs-on-LUKS once with nested subvolumes (E9), inodes N/A (E25), meters, read-only and truncation, I/O and sparkline, SMART rows and the serial disclosure, Check now (E81), SMART banner, Docker df and protected containers, Prune disabled, filter</td></tr>
+  <tr><td><code>components/PruneModal.test.tsx</code></td><td>Targets, will / will-NOT lists, reason and a target required, run order, the report with failures and target errors (E80)</td></tr>
+  <tr><td><code>components/AuditLogDrawer.test.tsx</code></td><td>Five states styled distinctly, a DockerPrune row with its report (E84)</td></tr>
+  <tr><td><code>components/FleetOverview.test.tsx</code></td><td>Pulse states, sparklines with history and live points, no history yet, history unavailable, pills (E82)</td></tr>
+  <tr><td><code>src/App.phase4.test.tsx</code>, <code>api/client.test.ts</code>, <code>lib/streams.test.ts</code></td><td>Topic follows the tab, keys 5 and <kbd>/</kbd>, Check now sends RefreshSmart, a prune end to end, offline and hub-down states, history reads 2 at a time and again after a reconnect; 125 s prune wait, nodeVitals URL, RefreshSmart frame, Storage routing</td></tr>
+</table></div>
+
+<h2>5. Staging evidence</h2>
+<p class="muted">Live headless Chromium (puppeteer-core with <code>@sparticuz/chromium</code>) against <code>demo.sh --showcase</code>, node <code>vps-showcase</code>, at 1500x950, 1280x800 and 390x844 (the phone with touch emulation, so the coarse-pointer sizes apply). No console errors.</p>
+<table>
+  <tr><th>Check</th><th>Expected</th><th>Observed</th></tr>
+  <tr><td>Btrfs on LUKS (E9, E25)</td><td>One pool, 4 subvolumes nested, inodes N/A</td><td>One <code>/</code> card: <code>/@</code>, <code>/@home</code>, <code>/@log</code>, <code>/@pkg</code> nested; <code>/srv/my data ← /@home/me/data</code>; chain to <code>dm-0 (LUKS2 root)</code>; "Inodes: N/A — Btrfs allocates inodes dynamically"</td></tr>
+  <tr><td>Usage levels</td><td>Amber from 85 %</td><td><code>/data</code> 87 % and inodes 93 % amber; the other pools blue</td></tr>
+  <tr><td>Disk I/O</td><td>Whole disks, live rates, sparkline</td><td>nvme0n1, sda, sdb, sdc, vda (VIRTUAL); 43.0 MB/s read on nvme0n1; sparklines after two samples</td></tr>
+  <tr><td>SMART</td><td>Six distinct states with reasons</td><td>nvme0n1 HEALTHY, sda WARNING (62 °C, threshold in the past), sdb FAILING (2,896 reallocated, 44 pending), sdc STANDBY (not woken), vda VIRTUAL</td></tr>
+  <tr><td>Check now (E81)</td><td>Disabled with the time left, then one RefreshSmart</td><td>"Checked 11 s ago; a new check is possible in 49 s"; enabled at 60 s; after the click "Checked 0 s ago" within 0.3 s</td></tr>
+  <tr><td>Prune dialog (E80)</td><td>Targets, will / will-NOT, reason required</td><td>Three checked targets; will remove old-migration (184 MiB), restic-backup (12.0 MiB), 2 dangling images (615 MiB), build cache up to 412 MiB; will NOT remove 3 volumes (4.7 GiB), running containers, crabeye-backup, db-snapshot, tagged images</td></tr>
+  <tr><td>Real prune</td><td>Protected kept, volumes untouched</td><td>SUCCEEDED "reclaimed 1.3 GiB"; old-migration and restic-backup removed; crabeye-backup and db-snapshot kept; images 13 → 11; build cache 3 → 1; volumes 3 (4.7 GiB) unchanged</td></tr>
+  <tr><td>Audit drawer (E84)</td><td>Prune row with its report</td><td>SUCCEEDED, "docker prune: stopped containers, dangling images, build cache (volumes never)", the report below</td></tr>
+  <tr><td>Fleet sidebar (E82)</td><td>Pulse, sparklines, pills</td><td>Green pulse; CPU and RAM sparklines (16 to 26 points); P1 Proc amber (processes Restricted), P2 Svc, P3 Sec and P4 Disk green</td></tr>
+  <tr><td>Layout (E79)</td><td>No page overflow, no clipped controls, 44 px targets on phones</td><td>Page width equals the viewport at all three sizes; no control below 44 px in the storage panel or the prune dialog on the phone</td></tr>
+</table>
+
+<h3>Storage &amp; SMART tab</h3>
+<figure><img src="img/01-storage-overview.webp" alt="Storage and SMART tab of vps-showcase: header, filter and pool cards"><figcaption>The tab: live while open, the filter, and one card per filesystem.</figcaption></figure>
+<figure><img src="img/02-pools.webp" alt="Storage pool cards"><figcaption>Pools: byte and inode meters, chains physical first; <code>/data</code> amber at 87 %.</figcaption></figure>
+<div class="pair">
+  <figure><img src="img/03-btrfs-luks-pool.webp" alt="Btrfs on LUKS2 pool with four subvolumes and a bind mount"><figcaption>Btrfs on LUKS2, shown once: four subvolumes nested, a bind mount, inodes N/A.</figcaption></figure>
+  <figure><img src="img/12-fleet-card.webp" alt="vps-showcase fleet card with pulse, CPU and RAM sparklines and P1-P4 pills"><figcaption>The fleet card: pulse, CPU/RAM over 15 minutes, P1–P4 pills (hover for members).</figcaption></figure>
+</div>
+<figure><img src="img/04-disks-io.webp" alt="Disks and live I/O table"><figcaption>Disks and live I/O: MB/s, IOPS, utilisation and its sparkline; the virtio disk is marked.</figcaption></figure>
+<figure><img src="img/05-smart.webp" alt="SMART health table"><figcaption>SMART: five disks, five states, the reasons in plain words.</figcaption></figure>
+<figure><img src="img/06a-check-now-ready.webp" alt="Check now enabled"><figcaption>Check now, once a result is at least 60 s old…</figcaption></figure>
+<figure><img src="img/06b-check-now-answered.webp" alt="Check now answered"><figcaption>…and right after: the next snapshot answered it, so the floor starts again.</figcaption></figure>
+
+<h3>Docker reclaim</h3>
+<figure><img src="img/07-docker-before.webp" alt="Docker disk usage before the prune"><figcaption>Before: df categories, 2 dangling images, four stopped containers, two of them protected.</figcaption></figure>
+<div class="pair">
+  <figure><img src="img/08-prune-modal.webp" alt="Confirm Docker Prune dialog"><figcaption>The dialog: what will and will NOT be removed, a required reason.</figcaption></figure>
+  <figure><img src="img/09-prune-outcome.webp" alt="Prune succeeded with its report"><figcaption>The verdict and the report.</figcaption></figure>
+</div>
+<div class="pair">
+  <figure><img src="img/10-docker-after.webp" alt="Docker disk usage after the prune"><figcaption>After: the protected containers stay, no dangling image left, volumes unchanged.</figcaption></figure>
+  <figure><img src="img/11-audit-prune.webp" alt="Audit drawer entry for the prune"><figcaption>The audit row keeps the report.</figcaption></figure>
+</div>
+
+<h3>Phone (390x844)</h3>
+<div class="pair phone">
+  <figure><img src="img/13-phone-storage.webp" alt="Storage tab on a phone"><figcaption>Pools on a phone.</figcaption></figure>
+  <figure><img src="img/15-phone-prune-modal.webp" alt="Prune dialog on a phone"><figcaption>The prune dialog, with 44 px target rows.</figcaption></figure>
+  <figure><img src="img/14-phone-smart.webp" alt="SMART rows as cards on a phone"><figcaption>SMART rows as cards; Check now full width.</figcaption></figure>
+</div>
+
+<h2>6. Findings and gaps</h2>
+<ul>
+  <li>SMART is read only while someone has the tab open (decision Q3), and the UI releases the topic in a background browser tab, so a disk that starts failing unseen is noticed when the tab is next opened. Background alerts are Phase 5.</li>
+  <li>The sidebar reads every node's history, two requests at a time and each online node every 30 s: fine for a small fleet, about 200 small requests a minute at 100 nodes (a batch endpoint would fix it).</li>
+  <li>A Check now the hub drops (another within 10 s) gets no answer; the button is offered again after 15 s.</li>
+  <li>The prune dialog's lists come from the df snapshot it opened with (up to 60 s old); the agent re-checks each container and the report says what really happened.</li>
+  <li>P4 Disk is green with SMART Unavailable when storage is Available (D12: one member Available, none Restricted); the tooltip says SMART: Unavailable.</li>
+  <li>A showcase prune changes the simulator until the demo restarts. The full list is in <a href="../../agent-context/KNOWN-GAPS.md">KNOWN-GAPS</a>.</li>
+</ul>
+</main>
+</body>
+</html>

@@ -18,7 +18,7 @@ unless the owner asks; when they do, merge in stack order (#1, #8, #13, #14, #15
 | [#8](https://github.com/forked-online/crabeye/pull/8) | `feat/phase1-epic-2` | `chore/phase1-foundation` | #2 Processes & Permissions | All four gates passed (Gate 4 at 5732a11). Merge-ready once #1 merges. |
 | [#13](https://github.com/forked-online/crabeye/pull/13) | `feat/phase2-epic-9` | `feat/phase1-epic-2` | #9 systemd + Docker | Review rounds 1–5 done; round 5 was clean twice (Gate 2 and Gate 3) at beaba9d. Gate 4 failed only on the stale human tour; refreshed 2026-12-26, Gate 4 re-check pending. |
 | [#14](https://github.com/forked-online/crabeye/pull/14) | `feat/phase3-epic-10` | `feat/phase2-epic-9` | #10 security | WIP. Built; review round 1 fixed; round 2: Gate 3 passed, Gate 2 found 5 mediums, 1 fixed (not re-reviewed), 4 open. |
-| [#15](https://github.com/forked-online/crabeye/pull/15) | `feat/phase4-epic-11` | `feat/phase3-epic-10` | #11 storage | Phase 3 merged in; Gate 1/3 green and own Gate 2 clean (2026-12-26); independent full-stack review pending. Draft. |
+| [#15](https://github.com/forked-online/crabeye/pull/15) | `feat/phase4-epic-11` | `feat/phase3-epic-10` | #11 storage | Phase 3 merged in; Gate 1/3 green and own Gate 2 clean (2026-12-26); Neon review mediums fixed (2026-12-26); Gate 4 pending. Draft. |
 
 Each branch contains the ones below it (Phase 3 merged Phase 2 at beaba9d; Phase 4 merged Phase 3 at
 c8cce1d). After you change a lower branch, merge it up (`git merge --no-ff`) into the branches above.

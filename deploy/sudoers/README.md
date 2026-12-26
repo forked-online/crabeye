@@ -63,7 +63,7 @@ capability chip for the helper turns Available within 30 s.
   interface names and change ids are validated types; nothing is ever
   passed to a shell. Tools run at fixed absolute paths
   (`/usr/bin/fail2ban-client`, `/usr/sbin/ufw`, `/usr/sbin/nft`,
-  `/usr/sbin/sshd`) with a cleared environment and strict argv.
+  `/usr/sbin/sshd`, `/usr/sbin/smartctl` for SMART, package smartmontools) with a cleared environment and strict argv.
 - **Guards run as root too.** The helper re-reads the firewall and re-runs
   the lockout guards: never ban loopback, Tailscale (`100.64.0.0/10`,
   `fd7a:115c:a1e0::/48`), the hub or an operator address; never deny SSH
@@ -125,3 +125,11 @@ firewall_confirm_timeout_ms = 60000
 `mode = "direct"` runs the helper without sudo (with a `test_config`): the
 `--showcase` demo uses it to run the real helper against simulated tools.
 Run unprivileged, the helper answers Restricted for everything real.
+
+## SMART capabilities
+`10-sec-helper.conf` adds `CAP_SYS_RAWIO` (SATA `SG_IO`) and `CAP_SYS_ADMIN`
+(NVMe admin ioctls) to the unit's `CapabilityBoundingSet`: the helper runs under
+sudo inside the agent's sandbox and cannot gain a capability outside it. They
+are never ambient for the agent user; only the root helper's `SmartRead`
+(`smartctl --json=c -n standby -a <whole disk>`, device validated) can use
+them. Skip smartmontools and SMART stays Unavailable.

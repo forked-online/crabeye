@@ -1,6 +1,61 @@
 //! 24/7 fleet aggregator, WebSocket stream broker, SQLite WAL store, and API server.
 
+pub mod api;
+pub mod broker;
+pub mod db;
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub use api::{AppState, HubOptions};
 pub use crabeye_proto::{MAX_WS_FRAME_BYTES, PROTOCOL_VERSION};
+
+/// Build state, start background tasks (vitals retention) and serve until
+/// `shutdown` resolves. Live WebSocket sessions are told to close on shutdown.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    db: Arc<db::Db>,
+    opts: HubOptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    db.mark_all_offline().map_err(std::io::Error::other)?;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let state = AppState {
+        broker: Arc::new(broker::Broker::new(opts.process_interval_ms)),
+        opts: Arc::new(opts),
+        db,
+        shutdown: stop_rx.clone(),
+    };
+
+    let retention_db = state.db.clone();
+    let retention_ms = state.opts.vitals_retention_ms;
+    let mut retention_stop = stop_rx;
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let cutoff = db::now_ms().saturating_sub(retention_ms);
+                    if let Ok(n) = retention_db.prune_vitals(cutoff) {
+                        if n > 0 {
+                            tracing::info!("pruned {n} vitals samples");
+                        }
+                    }
+                }
+                _ = retention_stop.changed() => break,
+            }
+        }
+    });
+
+    let app = api::router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            let _ = stop_tx.send(true);
+        })
+        .await
+}
 
 #[cfg(test)]
 mod tests {

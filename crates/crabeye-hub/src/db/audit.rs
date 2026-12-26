@@ -1,0 +1,112 @@
+//! Audit log lifecycle: `pending` is written BEFORE dispatch, then finalized.
+
+use crabeye_proto::{ActionRequest, ActionStatus, AuditEntry};
+use rusqlite::{params, OptionalExtension, Row};
+
+use super::{new_id, now_ms, Db, DbError};
+
+const COLS: &str = "id, created_at_ms, finished_at_ms, actor, node_id, action_type, target_json, reason, status, result_message";
+
+fn from_row(r: &Row<'_>) -> rusqlite::Result<AuditEntry> {
+    let target: String = r.get(6)?;
+    let status: String = r.get(8)?;
+    let bad = |i: usize, e: String| {
+        rusqlite::Error::FromSqlConversionFailure(i, rusqlite::types::Type::Text, e.into())
+    };
+    Ok(AuditEntry {
+        id: r.get(0)?,
+        created_at_ms: r.get(1)?,
+        finished_at_ms: r.get(2)?,
+        actor: r.get(3)?,
+        node_id: r.get(4)?,
+        action_type: r.get(5)?,
+        target: serde_json::from_str(&target).map_err(|e| bad(6, e.to_string()))?,
+        reason: r.get(7)?,
+        status: ActionStatus::parse(&status).ok_or_else(|| bad(8, format!("status {status}")))?,
+        result_message: r.get(9)?,
+    })
+}
+
+impl Db {
+    pub fn audit_create_pending(
+        &self,
+        actor: &str,
+        node_id: &str,
+        request: &ActionRequest,
+        reason: &str,
+    ) -> Result<AuditEntry, DbError> {
+        let entry = AuditEntry {
+            id: new_id(),
+            created_at_ms: now_ms(),
+            finished_at_ms: None,
+            actor: actor.to_string(),
+            node_id: node_id.to_string(),
+            action_type: request.action_type(),
+            target: request.clone(),
+            reason: reason.to_string(),
+            status: ActionStatus::Pending,
+            result_message: None,
+        };
+        self.conn().execute(
+            &format!("INSERT INTO audit_log ({COLS}) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL)"),
+            params![
+                entry.id,
+                entry.created_at_ms,
+                entry.actor,
+                entry.node_id,
+                entry.action_type,
+                serde_json::to_string(request)?,
+                entry.reason,
+                entry.status.as_str()
+            ],
+        )?;
+        Ok(entry)
+    }
+
+    /// Finalize a pending entry exactly once.
+    pub fn audit_finalize(
+        &self,
+        id: &str,
+        status: ActionStatus,
+        message: &str,
+        finished_at_ms: i64,
+    ) -> Result<AuditEntry, DbError> {
+        if status == ActionStatus::Pending {
+            return Err(DbError::Conflict("cannot finalize as pending".into()));
+        }
+        let n = self.conn().execute(
+            "UPDATE audit_log SET status = ?2, result_message = ?3, finished_at_ms = ?4
+             WHERE id = ?1 AND status = 'pending'",
+            params![id, status.as_str(), message, finished_at_ms],
+        )?;
+        if n == 0 {
+            return Err(DbError::Conflict(format!(
+                "audit entry {id} is missing or already finalized"
+            )));
+        }
+        self.audit_get(id)?
+            .ok_or_else(|| DbError::NotFound(id.to_string()))
+    }
+
+    pub fn audit_get(&self, id: &str) -> Result<Option<AuditEntry>, DbError> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!("SELECT {COLS} FROM audit_log WHERE id = ?1"),
+                [id],
+                from_row,
+            )
+            .optional()?)
+    }
+
+    /// Newest first.
+    pub fn audit_list(&self, limit: usize) -> Result<Vec<AuditEntry>, DbError> {
+        let limit = i64::try_from(limit.min(1000)).unwrap_or(1000);
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {COLS} FROM audit_log ORDER BY created_at_ms DESC, rowid DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([limit], from_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}

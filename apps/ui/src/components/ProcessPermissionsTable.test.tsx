@@ -1,0 +1,190 @@
+import { fireEvent, render, screen, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { proc, PROCESSES } from "../test/fixtures";
+import { ProcessPermissionsTable } from "./ProcessPermissionsTable";
+
+function rows() {
+  return screen.queryAllByTestId(/^proc-row-/).map((r) => r.getAttribute("data-testid"));
+}
+
+describe("ProcessPermissionsTable", () => {
+  it("renders KPIs for the security posture", () => {
+    render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} />);
+    expect(screen.getByTestId("kpi-public-root")).toHaveTextContent("1");
+    expect(screen.getByTestId("kpi-privileged")).toHaveTextContent("3");
+    expect(screen.getByTestId("kpi-public-listeners")).toHaveTextContent("2");
+    expect(screen.getByTestId("kpi-sandboxed")).toHaveTextContent("1");
+  });
+
+  it("filters by risk tier pills", () => {
+    render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} />);
+    expect(rows()).toHaveLength(6);
+    fireEvent.click(screen.getByRole("button", { name: "PublicRoot" }));
+    expect(rows()).toEqual(["proc-row-812"]);
+    fireEvent.click(screen.getByRole("button", { name: "ElevatedCaps" }));
+    expect(rows()).toEqual(["proc-row-1540"]);
+    fireEvent.click(screen.getByRole("button", { name: "Public" }));
+    expect(rows()).toEqual(["proc-row-812", "proc-row-2310"]);
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(rows()).toHaveLength(6);
+  });
+
+  it("searches PID, name, user, cmdline, cgroup, port and CAP_*", () => {
+    render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} />);
+    const box = screen.getByPlaceholderText(/Filter PID, name/);
+    const search = (q: string) => fireEvent.change(box, { target: { value: q } });
+    search("cap_kill");
+    expect(rows()).toEqual(["proc-row-1540"]);
+    search("443");
+    expect(rows()).toEqual(["proc-row-2310"]);
+    search("sshd.service");
+    expect(rows()).toEqual(["proc-row-812"]);
+    search("postgres");
+    expect(rows()).toEqual(["proc-row-4102"]);
+    search("6819");
+    expect(rows()).toEqual(["proc-row-6819"]);
+    search("sleep 300");
+    expect(rows()).toEqual(["proc-row-6819"]);
+    search("nothing-matches-this");
+    expect(rows()).toHaveLength(0);
+    expect(screen.getByText(/No processes match/)).toBeInTheDocument();
+  });
+
+  it("shows CAP chips, sandbox indicators and color-coded exposure badges", () => {
+    render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={() => {}} />);
+    const sshd = screen.getByTestId("proc-row-812");
+    expect(within(sshd).getByText("CAP_SETUID")).toHaveClass("cap", "hi");
+    expect(within(sshd).getByText("CAP_SYS_CHROOT")).not.toHaveClass("hi");
+    expect(within(sshd).getByText("0.0.0.0:22 · Public")).toHaveClass("port", "p-Public");
+    expect(within(sshd).getByText("PublicRoot")).toHaveClass("badge", "t-PublicRoot");
+    expect(within(sshd).getByText("systemd:sshd.service")).toBeInTheDocument();
+
+    const pg = screen.getByTestId("proc-row-4102");
+    expect(within(pg).getByText("Seccomp: Filter · NNP: on")).toHaveClass("sbx");
+    expect(within(pg).getByText("Seccomp: Filter · NNP: on")).not.toHaveClass("off");
+    expect(within(pg).getByText("100.85.184.35:5432 · Tailscale")).toHaveClass("p-Tailscale");
+    expect(within(pg).getByText("docker:c4a91f8b2d3e")).toBeInTheDocument();
+
+    const caddy = screen.getByTestId("proc-row-2310");
+    expect(within(caddy).getByText("127.0.0.1:2019 · Loopback")).toHaveClass("p-Loopback");
+    expect(within(screen.getByTestId("proc-row-6819")).getByText("Seccomp: Disabled · NNP: off")).toHaveClass("off");
+  });
+
+  it("shows a clear banner and per-row note when socket visibility is Restricted", () => {
+    const restricted = PROCESSES.map((p) => (p.pid === 812 ? { ...p, socket_visibility: "Restricted" as const, listening_ports: [] } : p));
+    render(<ProcessPermissionsTable processes={restricted} visibility="Restricted" onStop={() => {}} />);
+    expect(screen.getByRole("alert")).toHaveTextContent("SocketVisibility::Restricted");
+    expect(within(screen.getByTestId("proc-row-812")).getByText("Restricted (EACCES)")).toBeInTheDocument();
+    expect(screen.queryByText(/SocketVisibility::Restricted/, { selector: "b" })).toBeInTheDocument();
+  });
+
+  it("disables protected processes and offers Stop on the rest", () => {
+    const onStop = vi.fn();
+    render(<ProcessPermissionsTable processes={PROCESSES} visibility="Full" onStop={onStop} />);
+    for (const pid of [1, 812, 1540]) {
+      const row = screen.getByTestId(`proc-row-${pid}`);
+      expect(within(row).getByText("Protected")).toHaveClass("prot-pill");
+      expect(within(row).queryByRole("button", { name: "Stop" })).toBeNull();
+    }
+    fireEvent.click(within(screen.getByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    expect(onStop).toHaveBeenCalledWith(expect.objectContaining({ pid: 6819, start_time_ticks: 244910 }));
+  });
+
+  it("keeps a full-capability root row compact: high-privilege caps first, at most 4 chips, +N more toggle", () => {
+    // Every Linux capability, in bit order (CAP_CHOWN first), as an unprivileged-root systemd would report.
+    const ALL = [
+      "CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH", "CAP_FOWNER", "CAP_FSETID", "CAP_KILL", "CAP_SETGID", "CAP_SETUID",
+      "CAP_SETPCAP", "CAP_LINUX_IMMUTABLE", "CAP_NET_BIND_SERVICE", "CAP_NET_BROADCAST", "CAP_NET_ADMIN", "CAP_NET_RAW", "CAP_IPC_LOCK",
+      "CAP_IPC_OWNER", "CAP_SYS_MODULE", "CAP_SYS_RAWIO", "CAP_SYS_CHROOT", "CAP_SYS_PTRACE", "CAP_SYS_PACCT", "CAP_SYS_ADMIN",
+      "CAP_SYS_BOOT", "CAP_SYS_NICE", "CAP_SYS_RESOURCE", "CAP_SYS_TIME", "CAP_SYS_TTY_CONFIG", "CAP_MKNOD", "CAP_LEASE",
+      "CAP_AUDIT_WRITE", "CAP_AUDIT_CONTROL", "CAP_SETFCAP", "CAP_MAC_OVERRIDE", "CAP_MAC_ADMIN", "CAP_SYSLOG", "CAP_WAKE_ALARM",
+      "CAP_BLOCK_SUSPEND", "CAP_AUDIT_READ", "CAP_PERFMON", "CAP_BPF", "CAP_CHECKPOINT_RESTORE",
+    ];
+    expect(ALL).toHaveLength(41);
+    const root = proc({ pid: 1, name: "systemd", euid: 0, risk_tier: "Root", protected: true, cap_eff: ALL, cap_eff_mask: 0x1ffffffffff });
+    render(<ProcessPermissionsTable processes={[root]} visibility="Full" onStop={() => {}} />);
+    const row = screen.getByTestId("proc-row-1");
+    const chips = () => within(row).queryAllByText(/^CAP_/).map((c) => c.textContent);
+
+    // Collapsed: 4 chips, all high-privilege, in the shared HIGH_PRIVILEGE_CAPS order.
+    expect(chips()).toEqual(["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_DAC_OVERRIDE"]);
+    for (const c of within(row).getAllByText(/^CAP_/)) expect(c).toHaveClass("cap", "hi");
+    const more = within(row).getByRole("button", { name: "+37 more capabilities" });
+    expect(more).toHaveTextContent("+37 more");
+    expect(more).toHaveAttribute("aria-expanded", "false");
+
+    // Expanded: all 41, high-privilege ones still first, then the rest in bit order.
+    fireEvent.click(more);
+    const all = chips();
+    expect(all).toHaveLength(41);
+    expect(all.slice(0, 10)).toEqual([
+      "CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_DAC_OVERRIDE", "CAP_DAC_READ_SEARCH",
+      "CAP_SETUID", "CAP_SETGID", "CAP_SYS_RAWIO", "CAP_SYS_MODULE", "CAP_BPF",
+    ]);
+    expect(all[10]).toBe("CAP_CHOWN");
+    const less = within(row).getByRole("button", { name: "Show less capabilities" });
+    expect(less).toHaveTextContent("Show less");
+    expect(less).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(less);
+    expect(chips()).toHaveLength(4);
+  });
+
+  it("shows every chip with no toggle when a process has 4 or fewer capabilities", () => {
+    const p = proc({ pid: 77, cap_eff: ["CAP_KILL", "CAP_NET_BIND_SERVICE", "CAP_SETUID", "CAP_CHOWN"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    const row = screen.getByTestId("proc-row-77");
+    expect(within(row).getAllByText(/^CAP_/).map((c) => c.textContent)).toEqual(["CAP_SETUID", "CAP_KILL", "CAP_NET_BIND_SERVICE", "CAP_CHOWN"]);
+    expect(within(row).queryByRole("button", { name: /more/ })).toBeNull();
+  });
+
+  it("search finds a capability hidden behind +N more and reveals the matching chip", () => {
+    const p = proc({ pid: 88, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_CHOWN", "CAP_SYS_BOOT"] });
+    render(<ProcessPermissionsTable processes={[p, ...PROCESSES]} visibility="Full" onStop={() => {}} />);
+    const row = () => screen.getByTestId("proc-row-88");
+    // Before searching, CAP_SYS_BOOT really is hidden behind the toggle.
+    expect(within(row()).queryByText("CAP_SYS_BOOT")).toBeNull();
+    expect(within(row()).getByRole("button", { name: "+2 more capabilities" })).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_sys_boot" } });
+    expect(rows()).toEqual(["proc-row-88"]);
+    expect(within(row()).getByText("CAP_SYS_BOOT")).toBeInTheDocument();
+  });
+
+  it("reveals hidden chips when a multi-word search only matches across them", () => {
+    const p = proc({ pid: 87, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_CHOWN", "CAP_SYS_BOOT"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_chown cap_sys_bo" } });
+    const row = screen.getByTestId("proc-row-87");
+    expect(within(row).getByText("CAP_CHOWN")).toBeInTheDocument();
+    expect(within(row).getByText("CAP_SYS_BOOT")).toBeInTheDocument();
+  });
+
+  it("keeps the row collapsed when the search matches something already visible", () => {
+    const p = proc({ pid: 86, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_CHOWN", "CAP_SYS_BOOT"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_sys_admin" } });
+    const row = screen.getByTestId("proc-row-86");
+    expect(within(row).queryByText("CAP_SYS_BOOT")).toBeNull();
+    expect(within(row).getByRole("button", { name: "+2 more capabilities" })).toBeInTheDocument();
+  });
+
+  it("matches multi-word searches in the order the chips are shown (high-privilege first)", () => {
+    const p = proc({ pid: 85, cap_eff: ["CAP_CHOWN", "CAP_NET_ADMIN", "CAP_NET_RAW", "CAP_SYS_ADMIN"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    fireEvent.change(screen.getByPlaceholderText(/Filter PID, name/), { target: { value: "cap_sys_admin cap_net_admin" } });
+    expect(rows()).toEqual(["proc-row-85"]);
+  });
+
+  it("does not hide a single chip behind +1 more", () => {
+    const p = proc({ pid: 89, cap_eff: ["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE", "CAP_BPF", "CAP_CHOWN"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    const row = screen.getByTestId("proc-row-89");
+    expect(within(row).getAllByText(/^CAP_/)).toHaveLength(5);
+    expect(within(row).queryByRole("button", { name: /more/ })).toBeNull();
+  });
+
+  it("drops duplicate capability names from a misbehaving agent", () => {
+    const p = proc({ pid: 90, cap_eff: ["CAP_SYS_ADMIN", "CAP_SYS_ADMIN", "CAP_CHOWN", "CAP_CHOWN"] });
+    render(<ProcessPermissionsTable processes={[p]} visibility="Full" onStop={() => {}} />);
+    expect(within(screen.getByTestId("proc-row-90")).getAllByText(/^CAP_/).map((c) => c.textContent)).toEqual(["CAP_SYS_ADMIN", "CAP_CHOWN"]);
+  });
+});

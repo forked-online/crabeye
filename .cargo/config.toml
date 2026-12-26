@@ -1,0 +1,5 @@
+[env]
+# ts-rs: write generated TypeScript bindings straight into the UI app.
+TS_RS_EXPORT_DIR = { value = "apps/ui/src/types/generated", relative = true }
+# JSON carries u64/i64 as plain numbers; keep the TS bindings honest about that.
+TS_RS_LARGE_INT = "number"

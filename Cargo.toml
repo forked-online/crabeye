@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/crabeye-proto",
+    "crates/crabeye-agent",
+    "crates/crabeye-hub",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/forked-online/crabeye"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

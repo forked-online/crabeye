@@ -1,0 +1,25 @@
+[Unit]
+Description=Crabeye Least-Privilege Node Agent
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crabeye
+Group=crabeye
+ExecStart=/usr/local/bin/crabeye-agent --config /etc/crabeye/agent.toml
+Restart=always
+RestartSec=3
+
+# Phase 1 narrow capabilities (read /proc/<pid>/fd sockets + optional process signals)
+# Phase 2+: add SupplementaryGroups=docker (or polkit/fail2ban helper) as modules ship
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

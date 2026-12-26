@@ -156,6 +156,12 @@ mode = 'direct'
 path = '$BIN/crabeye-sec-helper'
 test_config = '$SIM/sec-helper-test.json'
 firewall_confirm_timeout_ms = 10000
+
+# Phase 4, showcase only: pools, disks and diskstats from the simulator's
+# tree (it carries the CRABEYE-SIMULATED-STORAGE marker) instead of this
+# host's /proc and /sys; SMART goes through the same real helper.
+[storage]
+test_root = '$SIM/storage-root'
 TOML
   say "Starting the showcase crabeye-agent (node vps-showcase)"
   # Only the simulated user bus: never the desktop session's real one.
@@ -228,6 +234,11 @@ if [ -n "$SHOWCASE" ]; then
   │     and TTLs, UFW active (default deny, SSH 22 + 2222, a managed and
   │     foreign rules), Docker's 8080 bypassing UFW. Firewall changes roll
   │     back after 10 s unless confirmed (real crabeye-sec-helper, no sudo).
+  │  k. Storage & SMART: one Btrfs-on-LUKS2 pool (4 subvolumes + a bind
+  │     mount), ext4 /data at 87 % with inodes nearly gone, live disk I/O,
+  │     SMART Healthy / Warning / Failing / Standby / virtio, Docker df and a
+  │     prune that removes old-migration + dangling images but keeps the
+  │     protected crabeye-backup and db-snapshot (volumes never touched).
   │ Processes and vitals on this node are this host's (real /proc).
   └──────────────────────────────────────────────────────────────────────────
 
@@ -323,6 +334,15 @@ case "$sec_local" in
   *'"helper":"Unavailable"'*'"fw":{"state":"Unavailable"'*'"certain_internet":0'* | *'"helper":"Restricted"'*'"fw":{"state":"Restricted"'*'"certain_internet":0'*)
     check ok "Security topic on local-demo: helper not installed / no rights, firewall unknown, exposure never claims certainty" ;;
   *) check fail "Security topic on local-demo: $sec_local" ;;
+esac
+
+# ---- Phase 4 checks (real host) ----------------------------------------------
+st_local="$(node "$ROOT/scripts/showcase-check.mjs" storage "ws://$BIND/ws/ui" "$(ticket)" "$NODE_ID" 2>&1 || true)"
+echo "  Storage (local-demo) -> $st_local"
+case "$st_local" in
+  *'"state":"Available"'*'"smart_state":"Unavailable"'*'"block_pools":'[1-9]*'"io":{"samples":'[2-9]* | *'"state":"Restricted"'*'"smart_state":"Unavailable"'*'"block_pools":'[1-9]*'"io":{"samples":'[2-9]* | *'"state":"Available"'*'"smart_state":"Restricted"'*'"block_pools":'[1-9]*'"io":{"samples":'[2-9]* | *'"state":"Restricted"'*'"smart_state":"Restricted"'*'"block_pools":'[1-9]*'"io":{"samples":'[2-9]*)
+    check ok "Storage topic on local-demo: this host's pools (a Block pool), SMART without a helper Unavailable/Restricted, DiskIo samples" ;;
+  *) check fail "Storage topic on local-demo: $st_local" ;;
 esac
 
 # ---- Showcase checks (--showcase --check) -------------------------------------
@@ -484,5 +504,39 @@ if [ -n "$SHOWCASE" ]; then
   [ "$n_den" = 3 ] && [ "$n_ok" = 4 ] && [ "$n_rb" = 1 ] \
     && check ok "security audit rows: 3 denied + 4 succeeded + 1 rolled_back (audited before dispatch)" \
     || check fail "security audit counts denied=$n_den succeeded=$n_ok rolled_back=$n_rb"
+
+  # ---- Showcase storage checks (P4) -------------------------------------------
+  say "Showcase storage checks (simulated pools and disks, real crabeye-sec-helper with a smartctl stand-in, simulated Docker df/prune)"
+  info="$(api "$HUB_HTTP/api/nodes" | node "$ROOT/scripts/showcase-check.mjs" node-info vps-showcase)"
+  case "$info" in *'"storage":"Available","smart":"Available"'*) check ok "vps-showcase reports storage / smart Available" ;; *) check fail "storage capabilities: $info" ;; esac
+  smart_before="$(grep -c 'smartctl /dev/' "$SIM/calls.log" || true)"
+  st="$(node "$ROOT/scripts/showcase-check.mjs" storage "ws://$BIND/ws/ui" "$(ticket)" "$SHOWCASE_ID" refresh 2>&1 || true)"
+  echo "  Storage (vps-showcase) -> $st"
+  smart_after="$(grep -c 'smartctl /dev/' "$SIM/calls.log" || true)"
+  case "$st" in *'{"fs":"btrfs","mp":"/","class":"Block","subvols":4,"binds":1,"chain":"nvme0n1>nvme0n1p2>dm-0","luks":"LUKS2","inodes":"N/A"'*) n_btrfs="$(printf '%s' "$st" | grep -o '"fs":"btrfs"' | wc -l | tr -d ' ')" ;; *) n_btrfs=0 ;; esac
+  [ "$n_btrfs" = 1 ] && check ok "one Btrfs pool (shown once) with 4 subvolumes and the bind mount, chain nvme0n1 > nvme0n1p2 > dm-0 (LUKS2), inodes N/A" || check fail "Btrfs-on-LUKS pool"
+  case "$st" in *'"fs":"ext4","mp":"/data","class":"Block","subvols":0,"binds":0,"chain":"sda>sda1","luks":null,"inodes":93,"bytes_pct":87'*) check ok "ext4 /data on sda1: 87 % of bytes and 93 % of inodes used" ;; *) check fail "ext4 /data pool with inode use" ;; esac
+  case "$st" in *'"fs":"tmpfs"'* | *'"fs":"overlay"'* | *'"fs":"squashfs"'* | *'"fs":"proc"'* | *'"fs":"cgroup2"'*) check fail "a pseudo mount was listed as a pool" ;; *'"hidden_mounts":7'*) check ok "pseudo mounts (proc, sysfs, devtmpfs, tmpfs, cgroup2, overlay, squashfs) hidden and counted (7)" ;; *) check fail "hidden mounts count" ;; esac
+  case "$st" in *'"rows":['*'loop0'*) check fail "loop0 has an I/O row" ;; *'"io":{"samples":'*'"rows":["nvme0n1","sda","sdb","sdc","vda"],"nonzero":true'*) check ok "DiskIo samples with non-zero rates for whole disks only (no loop0, partitions or dm-0)" ;; *) check fail "disk I/O samples" ;; esac
+  case "$st" in *'"disks":{"nvme0n1":"Healthy","sda":"Warning","sdb":"Failing","sdc":"Standby","vda":"UnsupportedVirtual"}'*) check ok "SMART through the real helper: nvme0n1 Healthy, sda Warning, sdb Failing, sdc Standby (not woken), vda UnsupportedVirtual" ;; *) check fail "SMART states" ;; esac
+  case "$st" in *'"refresh_answered":true'*) refresh=ok ;; *) refresh=no ;; esac
+  [ "$refresh" = ok ] && [ "$((smart_after - smart_before))" = 4 ] \
+    && check ok "Check now (RefreshSmart) inside the 60 s floor answered from the cache: smartctl ran 4 times in all (calls.log)" \
+    || check fail "SMART cache / RefreshSmart (answered=$refresh, smartctl calls $smart_before -> $smart_after)"
+  case "$st" in *'"docker":{"state":"Available","reclaimable_gt0":true,"dangling":2,"volumes":3,'*'"old-migration"'*'"protected":["crabeye-backup","db-snapshot"]'*) check ok "Docker df: reclaimable space, 2 dangling images, 3 volumes, old-migration a candidate, crabeye-backup and db-snapshot protected" ;; *) check fail "Docker df breakdown" ;; esac
+  r="$(showcase_action '{"kind":"DockerPrune","targets":["stopped_containers","dangling_images","build_cache"]}' 'showcase: reclaim Docker disk space')"
+  echo "  DockerPrune -> $r"
+  case "$r" in *'"status":"succeeded"'*'"removed_containers":['*'"old-migration"'*'"skipped_protected":['*'"crabeye-backup"'*'"db-snapshot"'*) check ok "DockerPrune succeeded: old-migration removed, crabeye-backup and db-snapshot kept (reported)" ;; *) check fail "DockerPrune: $r" ;; esac
+  st2="$(node "$ROOT/scripts/showcase-check.mjs" storage "ws://$BIND/ws/ui" "$(ticket)" "$SHOWCASE_ID" 2>&1 || true)"
+  echo "  Storage after the prune -> $st2"
+  case "$st2" in *'"old-migration"'*) check fail "old-migration still listed" ;; *'"dangling":0,"volumes":3,"stopped":["crabeye-backup","db-snapshot"]'*) check ok "after the prune: dangling images 0, only the protected stopped containers left, the 3 volumes untouched" ;; *) check fail "df after the prune: $st2" ;; esac
+  if grep -q '/volumes' "$SIM/calls.log" || grep -q 'docker remove crabeye-backup\|docker remove db-snapshot' "$SIM/calls.log"; then
+    check fail "a volume call or a protected removal reached the simulated Engine: $(grep -e volumes -e 'docker remove' "$SIM/calls.log")"
+  else
+    check ok "no volume call and no protected removal reached the simulated Engine (calls.log)"
+  fi
+  prow="$(api "$HUB_HTTP/api/audit" | node "$ROOT/scripts/showcase-check.mjs" prune-row)"
+  echo "  audit (DockerPrune) -> $prow"
+  case "$prow" in *'"action_type":"DockerPrune(stopped_containers+dangling_images+build_cache)","status":"succeeded","report":"DockerPrune"'*) check ok "audit_log: the DockerPrune row succeeded with its report" ;; *) check fail "DockerPrune audit row: $prow" ;; esac
 fi
 if [ "$fails" -eq 0 ]; then say "All checks passed"; else die "$fails check(s) failed"; fi

@@ -8,6 +8,15 @@
 //   node showcase-check.mjs ws <ws-url> <ticket> <node_id>                 -> one JSON line
 //   node showcase-check.mjs security <ws-url> <ticket> <node_id>           -> one JSON line
 //   node showcase-check.mjs row <audit_id>              < /api/audit JSON  -> that row's status
+//   node showcase-check.mjs storage <ws-url> <ticket> <node_id> [refresh]  -> one JSON line
+//   node showcase-check.mjs prune-row               < /api/audit JSON  -> the last DockerPrune row
+//
+// `storage` subscribes to the Storage topic, waits (25 s max) for a
+// StorageSnapshot in which every disk has a SMART result and for two DiskIo
+// samples (the second has rates), optionally sends RefreshSmart ("Check
+// now") and waits for the snapshot that answers it, then prints a summary
+// (pools with subvolume / bind mount counts, device chain, inode use, disks'
+// SMART states, I/O rows, Docker df).
 //
 // `security` subscribes to the Security topic, waits (15 s max) for one
 // SecuritySnapshot and prints a summary (Fail2ban jails and bans, firewall
@@ -53,6 +62,8 @@ if (mode === "node-id" || mode === "node-info") {
         sec_helper: n.capabilities?.sec_helper ?? "Unavailable",
         fail2ban: n.capabilities?.fail2ban,
         firewall: n.capabilities?.firewall,
+        storage: n.capabilities?.storage,
+        smart: n.capabilities?.smart ?? "Unavailable",
       }),
     );
   }
@@ -75,7 +86,113 @@ if (mode === "audit") {
   process.exit(0);
 }
 
-if (mode === "row") {
+if (mode === "prune-row") {
+  const rows = (await stdinJson()).filter((r) => r.target?.kind === "DockerPrune");
+  const r = rows[0];
+  console.log(
+    JSON.stringify(
+      r
+        ? {
+            action_type: r.action_type,
+            status: r.status,
+            report: r.report?.kind ?? null,
+            removed: r.report?.removed_containers?.map((m) => m.name) ?? [],
+            kept: r.report?.skipped_protected?.map((m) => m.name) ?? [],
+          }
+        : null,
+    ),
+  );
+  process.exit(0);
+}
+
+if (mode === "storage") {
+  const [base, ticket, nodeId, refresh] = args;
+  if (!base || !ticket || !nodeId) fail("usage: showcase-check.mjs storage <ws-url> <ticket> <node_id> [refresh]");
+  const ws = new WebSocket(`${base}?ticket=${encodeURIComponent(ticket)}`);
+  const timer = setTimeout(() => fail("timed out waiting for Storage frames"), 25_000);
+  const send = (type, data) => ws.send(JSON.stringify({ type, data }));
+  let snap = null;
+  let ioSamples = 0;
+  let lastIo = null;
+  let nonzero = false;
+  let refreshSent = false;
+  let refreshAnswered = false;
+  const summary = () => {
+    const s = snap;
+    const pools = s.pools.map((p) => {
+      const chain = p.chains[0]?.links ?? [];
+      const crypt = chain.find((l) => l.kind === "Crypt");
+      return {
+        fs: p.fstype,
+        mp: p.mount_point,
+        class: p.class,
+        subvols: p.subvolumes.length,
+        binds: p.bind_mounts.length,
+        chain: chain.map((l) => l.name).join(">"),
+        luks: crypt?.label ?? null,
+        inodes: p.inodes.kind === "Known" ? Math.round(p.inodes.used_pct) : p.inodes.kind === "NotApplicable" ? "N/A" : "unknown",
+        bytes_pct: p.bytes ? Math.round(p.bytes.used_pct) : null,
+      };
+    });
+    const d = s.docker;
+    return {
+      state: s.state,
+      detail: s.detail,
+      smart_state: s.smart_state,
+      smart_detail: s.smart_detail,
+      hidden_mounts: s.hidden_mounts,
+      block_pools: s.pools.filter((p) => p.class === "Block").length,
+      pools,
+      disks: Object.fromEntries(s.disks.map((x) => [x.name, x.smart?.state ?? "unchecked"])),
+      io: { samples: ioSamples, rows: (lastIo?.disks ?? []).map((r) => r.name), nonzero },
+      docker: d
+        ? {
+            state: d.state,
+            reclaimable_gt0:
+              d.images.reclaimable_bytes + d.containers.reclaimable_bytes + d.build_cache.reclaimable_bytes > 0,
+            dangling: d.dangling_images,
+            volumes: d.volumes.count,
+            stopped: d.stopped_containers.map((c) => c.name),
+            protected: d.stopped_containers.filter((c) => c.protected_reason).map((c) => c.name),
+          }
+        : null,
+      refresh_answered: refreshAnswered,
+    };
+  };
+  const ready = () => snap && ioSamples >= 2 && snap.disks.every((x) => x.smart);
+  const finish = () => {
+    clearTimeout(timer);
+    console.log(JSON.stringify(summary()));
+    ws.close();
+    process.exit(0);
+  };
+  ws.onopen = () => send("Subscribe", { node_id: nodeId, topic: { kind: "Storage" } });
+  ws.onerror = () => fail("WebSocket refused or failed");
+  ws.onmessage = (ev) => {
+    const msg = JSON.parse(String(ev.data));
+    if (msg.data?.node_id !== nodeId) return;
+    if (msg.type === "StreamError") fail(`stream error: ${msg.data.message}`);
+    if (msg.type === "DiskIo") {
+      ioSamples += 1;
+      lastIo = msg.data.sample;
+      if (lastIo.disks.some((r) => r.read_bytes_per_sec > 0 || r.write_bytes_per_sec > 0)) nonzero = true;
+    } else if (msg.type === "StorageSnapshot") {
+      if (refreshSent) refreshAnswered = true;
+      snap = msg.data.snapshot;
+    } else {
+      return;
+    }
+    if (refreshSent && refreshAnswered) finish();
+    if (!refreshSent && ready()) {
+      if (refresh === "refresh") {
+        refreshSent = true;
+        send("RefreshSmart", { node_id: nodeId });
+      } else {
+        finish();
+      }
+    }
+  };
+} else if (mode === "row") {
   const [id] = args;
   const row = (await stdinJson()).find((r) => r.id === id);
   console.log(row ? row.status : "missing");
@@ -137,7 +254,7 @@ if (mode === "security") {
     ws.close();
     process.exit(0);
   };
-} else if (mode !== "ws") fail("usage: showcase-check.mjs node-id|node-info|audit|row|ws|security ...");
+} else if (mode !== "ws" && mode !== "storage") fail("usage: showcase-check.mjs node-id|node-info|audit|row|prune-row|ws|security|storage ...");
 
 if (mode === "ws") {
 const [base, ticket, nodeId] = args;

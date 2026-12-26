@@ -138,4 +138,15 @@ describe("App: dead-man's switch countdown (E78, E61)", () => {
     await waitFor(() => expect(screen.queryByTestId("fw-countdown")).toBeNull());
     expect(screen.getByTestId("fw-resolved")).toHaveTextContent(/lost the hub/);
   });
+
+  it("an open Confirm dialog turns unavailable, with the reason, once the change was rolled back (G3-L3)", async () => {
+    const { api } = await boot();
+    api.push(pendingFrame());
+    fireEvent.click(screen.getByRole("button", { name: "Confirm connectivity" }));
+    const dialog = screen.getByRole("dialog", { name: "Confirm Connectivity" });
+    expect(within(dialog).getByRole("button", { name: "Confirm & Dispatch" })).toBeEnabled();
+    api.push(resolved("rolled_back_timeout"));
+    expect(within(dialog).getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
+    expect(dialog).toHaveTextContent(/already ended.*Rolled back: no confirmation arrived in time/);
+  });
 });

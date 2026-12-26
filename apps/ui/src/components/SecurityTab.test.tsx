@@ -154,6 +154,32 @@ describe("SecurityTab: Fail2ban", () => {
     expect(t.onAction).toHaveBeenCalledWith(expect.objectContaining({ kind: "security", request: { kind: "BanIp", jail: "recidive", ip: "2001:db8::7" } }));
   });
 
+  it("clears the ban address once the next snapshot lists it as banned in that jail (G3-L7)", () => {
+    const t = setup();
+    const snap = securitySnapshot();
+    t.push(snap);
+    const ip = screen.getByLabelText("Address to ban");
+    fireEvent.change(screen.getByLabelText("Jail"), { target: { value: "recidive" } });
+    fireEvent.change(ip, { target: { value: "203.0.113.99" } });
+    // Banned in another jail only: kept.
+    const other = structuredClone(snap);
+    other.fail2ban.jails[0]!.banned.push({ ...other.fail2ban.jails[0]!.banned[0]!, ip: "203.0.113.99" });
+    t.push(other);
+    expect(screen.getByLabelText("Address to ban")).toHaveValue("203.0.113.99");
+    const done = structuredClone(snap);
+    done.fail2ban.jails[1]!.banned.push({ ...done.fail2ban.jails[1]!.banned[0]!, ip: "203.0.113.99" });
+    t.push(done);
+    expect(screen.getByLabelText("Address to ban")).toHaveValue("");
+  });
+
+  it("keeps the port placeholder short enough for its narrow field (G3-L9)", () => {
+    const t = setup();
+    t.push();
+    const port = screen.getByLabelText("Port or range");
+    expect((port.getAttribute("placeholder") ?? "").length).toBeLessThanOrEqual(5);
+    expect(screen.getByTestId("fw-add-hint")).toHaveTextContent(/6000:6007/);
+  });
+
   it("manages the whitelist: remove, refusals, host-bits hint, too broad, and the one-click tailnet entry (E10)", () => {
     const t = setup();
     t.push();

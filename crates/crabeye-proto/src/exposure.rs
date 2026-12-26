@@ -863,7 +863,8 @@ mod tests {
                 Some(deny_default.clone()),
                 DockerBypassesUfw,
                 true,
-                "would not",
+                // G3-L5: the verb stays ("UFW would not allow it (...)").
+                "UFW would not allow it (",
             ),
             (
                 ctr_listener("0.0.0.0", 22),

@@ -18,7 +18,7 @@ unless the owner asks; when they do, merge in stack order (#1, #8, #13, #14, #15
 | [#8](https://github.com/forked-online/crabeye/pull/8) | `feat/phase1-epic-2` | `chore/phase1-foundation` | #2 Processes & Permissions | All four gates passed (Gate 4 at 5732a11). Merge-ready once #1 merges. |
 | [#13](https://github.com/forked-online/crabeye/pull/13) | `feat/phase2-epic-9` | `feat/phase1-epic-2` | #9 systemd + Docker | Review rounds 1–5 done; round 5 was clean twice (Gate 2 and Gate 3) at beaba9d. Gate 4 failed only on the stale human tour (docs). |
 | [#14](https://github.com/forked-online/crabeye/pull/14) | `feat/phase3-epic-10` | `feat/phase2-epic-9` | #10 security | WIP. Built; review round 1 fixed; round 2: Gate 3 passed, Gate 2 found 5 mediums, 1 fixed (not re-reviewed), 4 open. |
-| [#15](https://github.com/forked-online/crabeye/pull/15) | `feat/phase4-epic-11` | `feat/phase3-epic-10` | #11 storage | WIP. Built and Gate 1 green; reviews not done (see below). |
+| [#15](https://github.com/forked-online/crabeye/pull/15) | `feat/phase4-epic-11` | `feat/phase3-epic-10` | #11 storage | Phase 3 merged in; Gate 1/3 green and own Gate 2 clean (2026-12-26); independent full-stack review pending. Draft. |
 
 Each branch contains the ones below it (Phase 3 merged Phase 2 at beaba9d; Phase 4 merged Phase 3 at
 c8cce1d). After you change a lower branch, merge it up (`git merge --no-ff`) into the branches above.
@@ -66,9 +66,8 @@ Round 2 findings are in `reviews/phase3-round2-findings.md`.
 - Then Gate 2 and Gate 3 until two clean passes, then Gate 4.
 
 ### Phase 4 (#15): reviews not done
-- Merge Phase 3's latest fixes into Phase 4 first (it has c8cce1d, not e21d2e4 or later).
-- Gate 2 round 1 ran, but its findings were not recorded before the stop. Run it again.
-- Gate 3 round 1 was cut off. Run it.
+- Done 2026-12-26: Phase 3's latest (dc16b0d) is merged into Phase 4.
+- 2026-12-26 own pass: Gate 2 clean (0 blockers, 0 mediums) and Gate 3 clean on the showcase and the real agent-hub; still owed: an independent full-stack review (coordinator), then Gate 4.
 - Then the usual fix loop and Gate 4. Open items the builders noted are in KNOWN-GAPS (Phase 4
   entries).
 

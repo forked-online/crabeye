@@ -36,6 +36,9 @@ pub const SEC_HELPER_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// How long the agent waits for one helper run before killing it.
 pub const SEC_HELPER_TIMEOUT_MS: u64 = 20_000;
 
+/// The helper's own bound on one run (lock wait and every tool included).
+pub const SEC_HELPER_DEADLINE_MS: u64 = 20_000;
+
 /// Environment variable naming a [`HelperTestConfig`] JSON file. Honoured only
 /// when the helper does not run as root; as root it is a hard error.
 pub const SEC_HELPER_TEST_CONFIG_ENV: &str = "CRABEYE_SEC_HELPER_TEST_CONFIG";
@@ -79,6 +82,9 @@ pub struct HelperTestConfig {
     /// reaches this named step, as a crash or power loss would.
     #[serde(default)]
     pub crash_at: Option<String>,
+    /// Tests only: the run's own deadline instead of [`SEC_HELPER_DEADLINE_MS`].
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
 }
 
 /// Why the agent asks for a rollback.
@@ -100,7 +106,12 @@ pub const MAX_EXTRA_SSH_PORTS: usize = 16;
 pub enum HelperOp {
     /// What the helper can do here (privilege, Fail2ban, firewall backend).
     Probe,
-    Fail2banStatus,
+    /// Jails, bans and the managed whitelist; the jail settings (bantime,
+    /// findtime, maxretry, ignoreip) only for `settings_for`.
+    Fail2banStatus {
+        #[serde(default)]
+        settings_for: Vec<JailName>,
+    },
     Fail2banBan {
         jail: JailName,
         ip: IpAddr,

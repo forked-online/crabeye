@@ -49,7 +49,7 @@ async fn direct_mode_runs_the_real_helper() {
     });
     let states = ProbeStates::from_probe(probe);
     assert_eq!(states.helper, ModuleState::Restricted);
-    assert!(matches!(r.run(HelperOp::Fail2banStatus).await, Err(CallError::Restricted(m)) if m.contains("not running as root")));
+    assert!(matches!(r.run(HelperOp::Fail2banStatus { settings_for: vec![] }).await, Err(CallError::Restricted(m)) if m.contains("not running as root")));
 }
 
 #[tokio::test]
@@ -152,4 +152,58 @@ async fn the_agents_timer_rolls_a_real_helper_change_back() {
         HelperResult::PendingList { resolved, .. } => assert!(resolved.is_empty()),
         other => panic!("{other:?}"),
     }
+}
+
+/// Live processes whose command line contains `needle` or whose environment
+/// names it.
+fn leftovers(needle: &str) -> Vec<u32> {
+    std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u32>().ok())
+        .filter(|pid| *pid != std::process::id())
+        .filter(|pid| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            if stat.rsplit(") ").next().is_some_and(|r| r.starts_with('Z')) {
+                return false;
+            }
+            let has = |f: &str| {
+                let b = std::fs::read(format!("/proc/{pid}/{f}")).unwrap_or_default();
+                String::from_utf8_lossy(&b).contains(needle)
+            };
+            has("cmdline") || has("environ")
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_helper_past_the_agents_timeout_is_terminated_with_its_tool_and_reaped() {
+    // P3-M4: on a timeout the agent only dropped (SIGKILLed) sudo; the root
+    // helper (and its tool) went on as orphans. Now the agent sends SIGTERM
+    // (sudo relays it), the helper kills its tool and exits, and the agent
+    // reaps it; SIGKILL only after a grace. The timeout message reads in ms.
+    let mut sb = Sandbox::new();
+    sb.assume_privileged = true;
+    sb.deadline_ms = Some(120_000);
+    let mut slow = rule(&["status"], &jail_list(&["sshd"]));
+    slow["sleep_ms"] = json!(60_000);
+    sb.fake("fail2ban_client", vec![rule(&["ping"], PONG), rule(&["--version"], "Fail2Ban v1.0.2\n"), slow]);
+    let mut r = direct(&sb);
+    r.timeout = Duration::from_millis(600);
+    let started = std::time::Instant::now();
+    let got = r.run(HelperOp::Fail2banStatus { settings_for: vec![] }).await;
+    let took = started.elapsed();
+    assert!(matches!(&got, Err(CallError::Restricted(m)) if m.contains("within 600 ms")), "{got:?}");
+    assert!(took < Duration::from_millis(4_000), "{took:?}");
+    let needle = sb.base.to_string_lossy().into_owned();
+    let mut left = leftovers(&needle);
+    for _ in 0..30 {
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        left = leftovers(&needle);
+    }
+    assert!(left.is_empty(), "no helper or tool left running: {left:?}");
 }

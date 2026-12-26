@@ -22,6 +22,8 @@ pub struct Sandbox {
     pub assume_privileged: bool,
     /// The step at which the helper "crashes" (test config `crash_at`).
     pub crash_at: Option<String>,
+    /// The helper's own run deadline (test config `deadline_ms`).
+    pub deadline_ms: Option<u64>,
 }
 
 /// One recorded tool call.
@@ -72,6 +74,7 @@ impl Sandbox {
             now_ms: None,
             assume_privileged: false,
             crash_at: None,
+            deadline_ms: None,
         }
     }
 
@@ -148,6 +151,9 @@ impl Sandbox {
         }
         if let Some(step) = &self.crash_at {
             cfg.insert("crash_at".into(), json!(step));
+        }
+        if let Some(ms) = self.deadline_ms {
+            cfg.insert("deadline_ms".into(), json!(ms));
         }
         Value::Object(cfg)
     }

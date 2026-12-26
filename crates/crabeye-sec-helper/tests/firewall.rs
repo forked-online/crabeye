@@ -942,3 +942,33 @@ fn a_state_directory_others_can_write_is_refused() {
     assert_eq!(code, 1, "{resp}");
     assert!(error_message(&resp).contains("state directory"), "{resp}");
 }
+
+#[test]
+fn an_apply_never_starts_changing_without_time_left_to_restore() {
+    // P3-B1 / P3-M4: an apply that would change the firewall after its own
+    // deadline minus the restore reserve stops before the change, so a
+    // failed change can always still be restored inside the run.
+    let mut sb = ufw_8443();
+    sb.deadline_ms = Some(3_000);
+    let mut slow = rule(&["status", "verbose"], &ufw_status("deny"));
+    slow["sleep_ms"] = json!(2_200);
+    let user = sb.path("/etc/ufw/user.rules");
+    sb.fake(
+        "ufw",
+        vec![
+            json!({"args":["allow","proto","tcp","from","any","to","any","port","8443","comment","crabeye:chg-crash"],
+                   "stdout":"Rule added\n","next":"a8443","write":[{"path": user, "content": "with 8443\n"}]}),
+            slow,
+            rule(&["show", "added"], &show_added(BASE)),
+            then(rule(&["reload"], "Firewall reloaded\n"), "initial"),
+        ],
+    );
+    let started = std::time::Instant::now();
+    let resp = apply(&sb, "chg-crash", add(spec("allow", "tcp", Some((8443, 8443)), None, None)));
+    assert!(started.elapsed() < std::time::Duration::from_millis(5_000));
+    assert_eq!(error_kind(&resp), "failed", "{resp}");
+    assert!(error_message(&resp).contains("time"), "{resp}");
+    assert!(mutating_ufw_calls(&sb).is_empty(), "nothing changed: {:?}", mutating_ufw_calls(&sb));
+    assert!(pending_entries(&sb).is_empty(), "{:?}", pending_entries(&sb));
+    assert_eq!(files(&sb).0, USER_RULES);
+}

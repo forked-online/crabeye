@@ -206,7 +206,7 @@ impl SecurityModule {
     /// One `Security` topic frame.
     pub async fn snapshot(&self) -> SecuritySnapshot {
         let probe = self.probe_states().await;
-        let mut fail2ban = match self.helper.call(HelperOp::Fail2banStatus).await {
+        let mut fail2ban = match self.helper.call(HelperOp::Fail2banStatus { settings_for: Vec::new() }).await {
             Ok(HelperResult::Fail2ban(s)) => s,
             Ok(other) => Fail2banSnapshot::unavailable(ModuleState::Restricted, format!("unexpected helper answer {other:?}")),
             Err(e) => Fail2banSnapshot::unavailable(state_of(&e), e.message()),

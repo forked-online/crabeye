@@ -95,7 +95,7 @@ fn default_answer(op: &HelperOp) -> Result<HelperResult, CallError> {
         HelperOp::FirewallRollback { change_id, cause } => HelperResult::Resolved(resolution(change_id, outcome(*cause))),
         HelperOp::FirewallPendingList => HelperResult::PendingList { pending: vec![], resolved: vec![] },
         HelperOp::FirewallStatus => HelperResult::Firewall(fw_status(&[22])),
-        HelperOp::Fail2banStatus => HelperResult::Fail2ban(Fail2banSnapshot::unavailable(ModuleState::Available, "")),
+        HelperOp::Fail2banStatus { .. } => HelperResult::Fail2ban(Fail2banSnapshot::unavailable(ModuleState::Available, "")),
         _ => HelperResult::Done { message: "done".into() },
     })
 }
@@ -598,7 +598,7 @@ async fn without_a_helper_the_snapshot_says_unavailable_and_nothing_is_spawned()
 #[tokio::test]
 async fn the_snapshot_flags_a_banned_hub_and_shows_the_pending_change() {
     let fake = Fake::with(Box::new(|op, _| match op {
-        HelperOp::Fail2banStatus => Some(Ok(HelperResult::Fail2ban(Fail2banSnapshot {
+        HelperOp::Fail2banStatus { .. } => Some(Ok(HelperResult::Fail2ban(Fail2banSnapshot {
             state: ModuleState::Available,
             detail: None,
             version: Some("Fail2Ban v1.0.2".into()),
@@ -702,4 +702,73 @@ async fn the_agents_own_ssh_ports_travel_with_the_apply() {
         })
         .expect("an apply");
     assert_eq!(sent, vec![2299, 22]);
+}
+
+fn jail_named(name: &str, with_settings: bool) -> Fail2banJail {
+    Fail2banJail {
+        name: JailName::parse(name).expect("jail"),
+        currently_failed: 0,
+        total_failed: 0,
+        currently_banned: 0,
+        total_banned: 0,
+        bantime_secs: with_settings.then_some(600),
+        findtime_secs: with_settings.then_some(300),
+        maxretry: with_settings.then_some(5),
+        banned: vec![],
+        banned_truncated: 0,
+        ignore_ips: if with_settings { vec!["127.0.0.1/8".into()] } else { vec![] },
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn jail_settings_are_cached_a_few_jails_per_snapshot_and_refreshed_after_whitelist_changes() {
+    // P3-M4: the helper reads bantime/findtime/maxretry/ignoreip only for the
+    // jails the agent names (at most 3 per snapshot); the agent keeps them,
+    // refreshes each after 5 minutes and after a whitelist change, and fills
+    // every snapshot from its cache.
+    const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
+    let fake = Fake::with(Box::new(|op, _| match op {
+        HelperOp::Fail2banStatus { settings_for } => Some(Ok(HelperResult::Fail2ban(Fail2banSnapshot {
+            state: ModuleState::Available,
+            detail: None,
+            version: Some("Fail2Ban v1.0.2".into()),
+            ban_times: BanTimeSource::Bips,
+            jails: NAMES.iter().map(|n| jail_named(n, settings_for.iter().any(|j| j.as_str() == *n))).collect(),
+            jails_truncated: 0,
+            whitelist: vec![],
+        }))),
+        _ => None,
+    }));
+    let sec = SecurityModule::new(fake.clone(), Duration::from_secs(60));
+    let asked = |fake: &Fake| -> Vec<Vec<String>> {
+        fake.calls()
+            .into_iter()
+            .filter_map(|o| match o {
+                HelperOp::Fail2banStatus { settings_for } => Some(settings_for.iter().map(|j| j.as_str().to_string()).collect()),
+                _ => None,
+            })
+            .collect()
+    };
+    let s1 = sec.snapshot().await;
+    assert!(s1.fail2ban.jails.iter().all(|j| j.maxretry.is_none()), "names unknown before the first snapshot");
+    let s2 = sec.snapshot().await;
+    let s3 = sec.snapshot().await;
+    let s4 = sec.snapshot().await;
+    assert_eq!(asked(&fake), vec![vec![], vec!["a".to_string(), "b".into(), "c".into()], vec!["d".to_string(), "e".into()], vec![]]);
+    assert_eq!(s2.fail2ban.jails.iter().filter(|j| j.maxretry == Some(5)).count(), 3);
+    for s in [&s3, &s4] {
+        assert!(s.fail2ban.jails.iter().all(|j| j.maxretry == Some(5) && j.bantime_secs == Some(600) && j.ignore_ips.len() == 1), "{:?}", s.fail2ban.jails);
+    }
+    // A whitelist change refreshes ignoreip (Global: every jail, 3 at a time).
+    let v = sec
+        .execute(ID, &ActionRequest::AddWhitelist { scope: WhitelistScope::Global, cidr: Cidr::parse("198.51.100.0/24").expect("cidr") }, &ProtectedIps::default())
+        .await;
+    assert_eq!(v.status, ActionStatus::Succeeded, "{v:?}");
+    sec.snapshot().await;
+    assert_eq!(asked(&fake).last().map(Vec::len), Some(3));
+    // After 5 minutes every jail is refreshed again.
+    sec.snapshot().await;
+    tokio::time::advance(Duration::from_secs(301)).await;
+    sec.snapshot().await;
+    assert_eq!(asked(&fake).last().map(Vec::len), Some(3), "{:?}", asked(&fake));
 }

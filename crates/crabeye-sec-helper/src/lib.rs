@@ -108,14 +108,14 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
     if !ctx.can_act {
         return Err(err(HelperErrorKind::Restricted, NOT_ROOT));
     }
-    if let HelperOp::Fail2banStatus = op {
+    if let HelperOp::Fail2banStatus { .. } = op {
         return Ok(HelperResult::Fail2ban(fail2ban::snapshot(ctx)));
     }
     let _lock = lock(ctx)?;
     // What a crashed run left behind (only under the lock).
     firewall::tidy(ctx);
     match op {
-        HelperOp::Probe | HelperOp::Fail2banStatus => unreachable_op(),
+        HelperOp::Probe | HelperOp::Fail2banStatus { .. } => unreachable_op(),
         HelperOp::Fail2banBan { jail, ip, protected } => fail2ban::ban(ctx, jail, *ip, protected),
         HelperOp::Fail2banUnban { jail, ip } => fail2ban::unban(ctx, jail, *ip),
         HelperOp::WhitelistAdd { scope, cidr } => whitelist::add(ctx, scope, cidr),

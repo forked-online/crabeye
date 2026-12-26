@@ -11,17 +11,18 @@
 pub mod deadman;
 pub mod helper;
 
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use tokio::sync::Notify;
 
-use crabeye_proto::fail2ban::{whitelist_add_refusal, whitelist_remove_refusal};
+use crabeye_proto::fail2ban::{whitelist_add_refusal, whitelist_remove_refusal, JailName, WhitelistScope};
 use crabeye_proto::sec_helper::{HelperErrorKind, HelperOp, HelperProbe, HelperResult};
 use crabeye_proto::security::ip_protection_reason;
 use crabeye_proto::{
-    effective_exposure, firewall_change_refusal, ActionRequest, DockerSnapshot, Fail2banSnapshot,
+    effective_exposure, firewall_change_refusal, ActionRequest, ActionStatus, DockerSnapshot, Fail2banSnapshot,
     FirewallStatus, ModuleState, ProcessInfo, ProtectedIps, Proto, SecuritySnapshot,
     SECURITY_SNAPSHOT_INTERVAL_MS,
 };
@@ -32,6 +33,84 @@ use crate::docker::DockerModule;
 use crate::procfs::{ProcFs, ProcessCollector, SelfIdentity};
 use deadman::DeadMan;
 use helper::{CallError, HelperRunner, SecHelper};
+
+/// Jail settings (bantime, findtime, maxretry, ignoreip) are re-read after this long.
+pub const JAIL_SETTINGS_TTL: Duration = Duration::from_secs(300);
+/// At most this many jails' settings per snapshot (each costs four
+/// `fail2ban-client` runs in the helper, P3-M4).
+pub const JAIL_SETTINGS_PER_SNAPSHOT: usize = 3;
+
+#[derive(Debug, Clone)]
+struct JailSettings {
+    at: tokio::time::Instant,
+    bantime_secs: Option<i64>,
+    findtime_secs: Option<i64>,
+    maxretry: Option<u32>,
+    ignore_ips: Vec<String>,
+}
+
+/// What the agent remembers of the jails between snapshots.
+#[derive(Debug, Default)]
+struct JailCache {
+    /// Jail names of the last snapshot, in its order.
+    known: Vec<JailName>,
+    settings: HashMap<JailName, JailSettings>,
+}
+
+impl JailCache {
+    /// Jails whose settings are missing or stale, missing first, then oldest.
+    fn wanted(&self, now: tokio::time::Instant) -> Vec<JailName> {
+        let mut out: Vec<(Option<tokio::time::Instant>, usize, JailName)> = self
+            .known
+            .iter()
+            .enumerate()
+            .filter_map(|(i, j)| match self.settings.get(j) {
+                None => Some((None, i, j.clone())),
+                Some(s) if now.saturating_duration_since(s.at) >= JAIL_SETTINGS_TTL => Some((Some(s.at), i, j.clone())),
+                Some(_) => None,
+            })
+            .collect();
+        out.sort_by_key(|(at, i, _)| (at.is_some(), *at, *i));
+        out.into_iter().take(JAIL_SETTINGS_PER_SNAPSHOT).map(|(_, _, j)| j).collect()
+    }
+
+    /// Store what was asked for, fill the rest from the cache.
+    fn merge(&mut self, snap: &mut Fail2banSnapshot, asked: &[JailName], now: tokio::time::Instant) {
+        for j in &mut snap.jails {
+            if asked.contains(&j.name) {
+                self.settings.insert(
+                    j.name.clone(),
+                    JailSettings {
+                        at: now,
+                        bantime_secs: j.bantime_secs,
+                        findtime_secs: j.findtime_secs,
+                        maxretry: j.maxretry,
+                        ignore_ips: j.ignore_ips.clone(),
+                    },
+                );
+            } else if let Some(c) = self.settings.get(&j.name) {
+                j.bantime_secs = j.bantime_secs.or(c.bantime_secs);
+                j.findtime_secs = c.findtime_secs;
+                j.maxretry = c.maxretry;
+                j.ignore_ips = c.ignore_ips.clone();
+            }
+        }
+        if snap.state == ModuleState::Available {
+            self.known = snap.jails.iter().map(|j| j.name.clone()).collect();
+            self.settings.retain(|k, _| self.known.contains(k));
+        }
+    }
+
+    /// A whitelist change: these jails' ignoreip is stale.
+    fn invalidate(&mut self, scope: &WhitelistScope) {
+        match scope {
+            WhitelistScope::Global => self.settings.clear(),
+            WhitelistScope::Jail { jail } => {
+                self.settings.remove(jail);
+            }
+        }
+    }
+}
 
 /// Process name whose listening TCP ports count as SSH ports.
 const SSHD_NAME: &str = "sshd";
@@ -79,6 +158,7 @@ pub struct SecurityModule {
     changed: Arc<Notify>,
     hub_ips: StdMutex<Vec<IpAddr>>,
     last_probe: StdMutex<Option<ProbeStates>>,
+    jails: StdMutex<JailCache>,
     collector: Option<Arc<StdMutex<ProcessCollector>>>,
     docker: Option<Arc<DockerModule>>,
     pub snapshot_every: Duration,
@@ -103,6 +183,7 @@ impl SecurityModule {
             changed,
             hub_ips: StdMutex::new(Vec::new()),
             last_probe: StdMutex::new(None),
+            jails: StdMutex::new(JailCache::default()),
             collector: None,
             docker: None,
             snapshot_every: Duration::from_millis(SECURITY_SNAPSHOT_INTERVAL_MS),
@@ -206,8 +287,13 @@ impl SecurityModule {
     /// One `Security` topic frame.
     pub async fn snapshot(&self) -> SecuritySnapshot {
         let probe = self.probe_states().await;
-        let mut fail2ban = match self.helper.call(HelperOp::Fail2banStatus { settings_for: Vec::new() }).await {
-            Ok(HelperResult::Fail2ban(s)) => s,
+        let now = tokio::time::Instant::now();
+        let asked = self.jails.lock().unwrap_or_else(|e| e.into_inner()).wanted(now);
+        let mut fail2ban = match self.helper.call(HelperOp::Fail2banStatus { settings_for: asked.clone() }).await {
+            Ok(HelperResult::Fail2ban(mut s)) => {
+                self.jails.lock().unwrap_or_else(|e| e.into_inner()).merge(&mut s, &asked, now);
+                s
+            }
             Ok(other) => Fail2banSnapshot::unavailable(ModuleState::Restricted, format!("unexpected helper answer {other:?}")),
             Err(e) => Fail2banSnapshot::unavailable(state_of(&e), e.message()),
         };
@@ -323,6 +409,11 @@ impl SecurityModule {
             ActionRequest::RollbackFirewallChange { change_id } => self.deadman.rollback(change_id).await,
             _ => Verdict::failed("not a security action"),
         };
+        if verdict.status == ActionStatus::Succeeded {
+            if let ActionRequest::AddWhitelist { scope, .. } | ActionRequest::RemoveWhitelist { scope, .. } = request {
+                self.jails.lock().unwrap_or_else(|e| e.into_inner()).invalidate(scope);
+            }
+        }
         self.changed.notify_one();
         verdict
     }

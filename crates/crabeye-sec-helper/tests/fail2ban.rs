@@ -262,7 +262,11 @@ fn missing_down_and_forbidden_fail2ban_degrade() {
     let mut sb = Sandbox::new();
     sb.fake(
         "fail2ban_client",
-        vec![rule_exit(&["ping"], "", "ERROR  Failed to access socket path: /var/run/fail2ban/fail2ban.sock. Is fail2ban running?\n", 255)],
+        vec![
+            rule_exit(&["ping"], "", "ERROR  Failed to access socket path: /var/run/fail2ban/fail2ban.sock. Is fail2ban running?\n", 255),
+            // A snapshot no longer pings (P3-M4): `status` fails the same way.
+            rule_exit(&["status"], "", "ERROR  Failed to access socket path: /var/run/fail2ban/fail2ban.sock. Is fail2ban running?\n", 255),
+        ],
     );
     let snap = status(&sb);
     assert_eq!(snap["state"], "Unavailable");

@@ -150,7 +150,7 @@ pub fn detect(ctx: &Ctx) -> (Vec<u16>, SshPortSource) {
 }
 
 fn detect_sshd(ctx: &Ctx) -> (Vec<u16>, SshPortSource) {
-    if let Ok(out) = tool::run(ctx.tools.sshd.as_deref(), "sshd", &tool::argv(["-T"])) {
+    if let Ok(out) = tool::run(ctx.tools.sshd.as_deref(), "sshd", &tool::argv(["-T"]), ctx.deadline) {
         if out.ok() {
             let ports = parse_sshd_t(&out.stdout);
             if !ports.is_empty() {

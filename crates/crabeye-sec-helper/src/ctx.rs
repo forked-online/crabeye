@@ -12,8 +12,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use crabeye_proto::sec_helper::{
-    HelperErrorKind, HelperTestConfig, FAIL2BAN_CLIENT_PATH, NFT_PATH, SSHD_PATH, UFW_PATH,
+    HelperErrorKind, HelperTestConfig, FAIL2BAN_CLIENT_PATH, NFT_PATH, SEC_HELPER_DEADLINE_MS,
+    SSHD_PATH, UFW_PATH,
 };
+use std::time::{Duration, Instant};
 
 use crate::{err, HelperFailure};
 
@@ -54,6 +56,14 @@ pub struct Ctx {
     fixed_now_ms: Option<i64>,
     /// Test mode only: the step at which the run "crashes" (exit 86).
     crash_at: Option<String>,
+    /// The run answers by then: every tool's timeout and the lock wait end
+    /// here (P3-M4), so the agent's wait (a few seconds longer) always gets
+    /// an answer and never has to leave a helper running.
+    pub deadline: Instant,
+}
+
+fn default_deadline() -> Instant {
+    Instant::now() + Duration::from_millis(SEC_HELPER_DEADLINE_MS)
 }
 
 impl Ctx {
@@ -67,6 +77,7 @@ impl Ctx {
             can_act: euid == 0,
             fixed_now_ms: None,
             crash_at: None,
+            deadline: default_deadline(),
         }
     }
 
@@ -80,6 +91,7 @@ impl Ctx {
             can_act: true,
             fixed_now_ms: now_ms,
             crash_at: None,
+            deadline: default_deadline(),
         }
     }
 
@@ -112,6 +124,9 @@ impl Ctx {
             cfg.assume_privileged,
         );
         ctx.crash_at = cfg.crash_at;
+        if let Some(ms) = cfg.deadline_ms {
+            ctx.deadline = Instant::now() + Duration::from_millis(ms);
+        }
         Ok(ctx)
     }
 
@@ -129,6 +144,23 @@ impl Ctx {
         if self.test_mode && self.crash_at.as_deref() == Some(step) {
             std::process::exit(86);
         }
+    }
+
+    /// The same context with an earlier deadline (an apply's forward part).
+    pub fn with_deadline(&self, deadline: Instant) -> Self {
+        let mut c = self.clone();
+        c.deadline = deadline.min(self.deadline);
+        c
+    }
+
+    /// Time left before the deadline.
+    pub fn time_left(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+
+    /// The deadline has passed, or the helper was asked to stop.
+    pub fn out_of_time(&self) -> bool {
+        crate::tool::terminated() || Instant::now() >= self.deadline
     }
 
     pub fn now_ms(&self) -> i64 {

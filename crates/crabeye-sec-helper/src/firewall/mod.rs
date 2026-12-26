@@ -12,6 +12,7 @@ pub mod ufw;
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crabeye_proto::firewall::{
     firewall_change_refusal, ChangeId, FirewallBackend, FirewallChain, FirewallChange,
@@ -20,8 +21,8 @@ use crabeye_proto::firewall::{
     NFT_MANAGED_FAMILY, NFT_MANAGED_TABLE, TAILSCALE_INTERFACE, UFW_MANAGED_COMMENT_PREFIX,
 };
 use crabeye_proto::sec_helper::{
-    HelperErrorKind, HelperResult, RollbackCause, MAX_EXTRA_SSH_PORTS, SEC_STATE_DIR,
-    UFW_USER6_RULES_PATH, UFW_USER_RULES_PATH,
+    HelperErrorKind, HelperResult, RollbackCause, MAX_EXTRA_SSH_PORTS,
+    SEC_HELPER_RESTORE_RESERVE_MS, SEC_STATE_DIR, UFW_USER6_RULES_PATH, UFW_USER_RULES_PATH,
 };
 use crabeye_proto::security::{Cidr, ProtectedIps, TAILNET_RANGES};
 use crabeye_proto::ModuleState;
@@ -31,6 +32,9 @@ use crate::fail2ban::tool_failure;
 use crate::tool::{self, ToolError, ToolOutput};
 use crate::whitelist::{atomic_write, atomic_write_with};
 use crate::{err, HelperFailure};
+
+/// The answer when an apply runs out of its forward time before changing anything.
+const NO_TIME: &str = "the helper ran out of time before changing anything (a firewall tool was slow); nothing changed";
 
 /// Confirm is still accepted this long after the deadline.
 pub const CONFIRM_GRACE_MS: i64 = 2_000;
@@ -43,11 +47,11 @@ pub const MAX_TIMEOUT_MS: u64 = 600_000;
 const NFT_ABSENT: &str = "No such file or directory";
 
 fn ufw(ctx: &Ctx, args: &[String]) -> Result<ToolOutput, ToolError> {
-    tool::run(ctx.tools.ufw.as_deref(), "ufw", args)
+    tool::run(ctx.tools.ufw.as_deref(), "ufw", args, ctx.deadline)
 }
 
 fn nft(ctx: &Ctx, args: &[String]) -> Result<ToolOutput, ToolError> {
-    tool::run(ctx.tools.nft.as_deref(), "nft", args)
+    tool::run(ctx.tools.nft.as_deref(), "nft", args, ctx.deadline)
 }
 
 fn denied_text(o: &ToolOutput) -> bool {
@@ -843,7 +847,17 @@ pub fn apply(
             .map_err(|e| err(HelperErrorKind::Invalid, e.to_string()))?;
     }
     ensure_state_dirs(ctx)?;
+    // The forward part (read, snapshot, change, verify) ends early enough to
+    // leave time for a restore inside this run (P3-M4): a change never starts
+    // when it could not be undone before the helper's deadline.
+    let reserve = Duration::from_millis(SEC_HELPER_RESTORE_RESERVE_MS).min(ctx.time_left() / 2);
+    let full = ctx;
+    let fwd = ctx.with_deadline(ctx.deadline.checked_sub(reserve).unwrap_or(ctx.deadline));
+    let ctx = &fwd;
     let mut r = read(ctx);
+    if ctx.out_of_time() {
+        return Err(err(HelperErrorKind::Failed, NO_TIME));
+    }
     // The agent's ports only add to the helper's own (guard + nft preamble).
     for p in extra_ssh_ports {
         if !r.status.ssh_ports.contains(p) {
@@ -911,6 +925,11 @@ pub fn apply(
     }
     let _ = fsync_dir(&pending_dir(ctx));
     ctx.crash_point("apply:record");
+    if ctx.out_of_time() {
+        // Nothing changed yet: the record and snapshot go.
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(err(HelperErrorKind::Failed, NO_TIME));
+    }
 
     let applied = apply_change(ctx, &r, change, id, &dir).and_then(|()| {
         ctx.crash_point("apply:changed");
@@ -931,7 +950,7 @@ pub fn apply(
             }
             Ok(HelperResult::Applied(record))
         }
-        Err(why) => match restore(ctx, r.status.backend, &dir) {
+        Err(why) => match restore(full, r.status.backend, &dir) {
             Ok(()) => {
                 let _ = std::fs::remove_dir_all(&dir);
                 Ok(HelperResult::Resolved(resolution(

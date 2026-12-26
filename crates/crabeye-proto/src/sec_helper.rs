@@ -33,11 +33,21 @@ pub const SEC_HELPER_MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// Largest response the agent reads from stdout.
 pub const SEC_HELPER_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// How long the agent waits for one helper run before killing it.
-pub const SEC_HELPER_TIMEOUT_MS: u64 = 20_000;
-
-/// The helper's own bound on one run (lock wait and every tool included).
+/// The helper's own bound on one run (lock wait and every tool included):
+/// it answers by then (P3-M4).
 pub const SEC_HELPER_DEADLINE_MS: u64 = 20_000;
+
+/// An apply changes the firewall only with at least this much of the run
+/// left (at most half of it), so a failed change is restored in the run.
+pub const SEC_HELPER_RESTORE_RESERVE_MS: u64 = 8_000;
+
+/// How long the agent waits for one helper run: the helper's deadline plus a
+/// margin. Then it sends SIGTERM (sudo relays it; the helper stops its tool
+/// and answers or exits) and SIGKILL after [`SEC_HELPER_KILL_GRACE_MS`].
+pub const SEC_HELPER_TIMEOUT_MS: u64 = SEC_HELPER_DEADLINE_MS + 5_000;
+
+/// Between the agent's SIGTERM and SIGKILL of a helper run.
+pub const SEC_HELPER_KILL_GRACE_MS: u64 = 2_000;
 
 /// Environment variable naming a [`HelperTestConfig`] JSON file. Honoured only
 /// when the helper does not run as root; as root it is a hard error.

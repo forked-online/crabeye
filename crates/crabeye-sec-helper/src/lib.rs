@@ -53,7 +53,7 @@ pub fn lock(ctx: &Ctx) -> Result<StateLock, HelperFailure> {
         .write(true)
         .open(&path)
         .map_err(|e| err(HelperErrorKind::Failed, format!("{}: {e}", path.display())))?;
-    let deadline = Instant::now() + LOCK_WAIT;
+    let deadline = (Instant::now() + LOCK_WAIT).min(ctx.deadline);
     loop {
         match file.try_lock() {
             Ok(()) => return Ok(StateLock { _file: file }),
@@ -108,8 +108,8 @@ pub fn execute(ctx: &Ctx, op: &HelperOp) -> Result<HelperResult, HelperFailure> 
     if !ctx.can_act {
         return Err(err(HelperErrorKind::Restricted, NOT_ROOT));
     }
-    if let HelperOp::Fail2banStatus { .. } = op {
-        return Ok(HelperResult::Fail2ban(fail2ban::snapshot(ctx)));
+    if let HelperOp::Fail2banStatus { settings_for } = op {
+        return Ok(HelperResult::Fail2ban(fail2ban::snapshot(ctx, settings_for)));
     }
     let _lock = lock(ctx)?;
     // What a crashed run left behind (only under the lock).
@@ -157,6 +157,7 @@ pub fn handle(ctx: &Ctx, text: &str) -> HelperResponse {
 
 /// Read stdin (capped), answer on stdout; returns the exit code.
 pub fn main_with_args(args: &[String]) -> i32 {
+    tool::watch_sigterm();
     let env_cfg = std::env::var_os(SEC_HELPER_TEST_CONFIG_ENV);
     let euid = nix::unistd::geteuid().as_raw();
     let uid = nix::unistd::getuid().as_raw();

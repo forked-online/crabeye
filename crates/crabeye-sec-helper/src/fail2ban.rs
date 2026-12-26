@@ -23,7 +23,7 @@ use crate::{err, HelperFailure};
 const NAME: &str = "fail2ban-client";
 
 fn client(ctx: &Ctx, args: &[String]) -> Result<ToolOutput, ToolError> {
-    tool::run(ctx.tools.fail2ban_client.as_deref(), NAME, args)
+    tool::run(ctx.tools.fail2ban_client.as_deref(), NAME, args, ctx.deadline)
 }
 
 fn args(parts: &[&str]) -> Vec<String> {
@@ -311,14 +311,17 @@ pub fn banned_ip(ip: IpAddr, t: Option<BanTime>, jail_bantime: Option<i64>, now_
 }
 
 /// The whole Fail2ban view.
-pub fn snapshot(ctx: &Ctx) -> Fail2banSnapshot {
-    let (state, detail) = probe(ctx);
-    if state != ModuleState::Available {
-        return Fail2banSnapshot::unavailable(state, detail.unwrap_or_default());
-    }
+/// Leave at least this much of the run for one more `fail2ban-client` call.
+const MIN_CALL_TIME: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// One snapshot (P3-M4): `status` (the jail list; it also tells whether the
+/// server answers), `--version`, one `status <jail>` per jail; `get <jail>
+/// bantime` only where the database has no per-ban time; the four settings
+/// only for `settings_for` (the agent caches them). Jails left when the run's
+/// time is nearly up are counted in `jails_truncated` with a note.
+pub fn snapshot(ctx: &Ctx, settings_for: &[JailName]) -> Fail2banSnapshot {
     let mut snap = Fail2banSnapshot::unavailable(ModuleState::Available, "");
     snap.detail = None;
-    snap.version = version(ctx);
     let names = match jails(ctx) {
         Ok(n) => n,
         Err(e) => {
@@ -332,6 +335,7 @@ pub fn snapshot(ctx: &Ctx) -> Fail2banSnapshot {
             )
         }
     };
+    snap.version = version(ctx);
     snap.jails_truncated = u32::try_from(names.len().saturating_sub(MAX_JAILS)).unwrap_or(u32::MAX);
     let mut notes: Vec<String> = Vec::new();
 
@@ -354,7 +358,13 @@ pub fn snapshot(ctx: &Ctx) -> Fail2banSnapshot {
 
     let now = ctx.now_ms();
     let mut skipped = 0u32;
+    let mut unread = 0u32;
     for name in names.iter().take(MAX_JAILS) {
+        if ctx.out_of_time() || ctx.time_left() < MIN_CALL_TIME {
+            unread += 1;
+            continue;
+        }
+        let wants_settings = settings_for.contains(name);
         let status = match client(ctx, &args(&["status", name.as_str()])) {
             Ok(o) if o.ok() => parse_jail_status(&o.stdout),
             Ok(o) => {
@@ -367,7 +377,8 @@ pub fn snapshot(ctx: &Ctx) -> Fail2banSnapshot {
             }
         };
         skipped += status.skipped;
-        let bantime = get_number(ctx, name, "bantime");
+        let needs_bantime = wants_settings || snap.ban_times == BanTimeSource::BansWithJailBantime;
+        let bantime = needs_bantime.then(|| get_number(ctx, name, "bantime")).flatten();
         let times = match &db {
             Some((c, s)) => read_ban_times(c, *s, name.as_str()).unwrap_or_else(|e| {
                 notes.push(format!("ban times for {name}: {e}"));
@@ -384,11 +395,15 @@ pub fn snapshot(ctx: &Ctx) -> Fail2banSnapshot {
             .take(MAX_BANS_PER_JAIL)
             .map(|ip| banned_ip(*ip, times.get(ip).copied(), jail_bantime, now))
             .collect();
-        let ignore_ips = client(ctx, &args(&["get", name.as_str(), "ignoreip"]))
-            .ok()
-            .filter(ToolOutput::ok)
-            .map(|o| parse_ignoreip(&o.stdout))
-            .unwrap_or_default();
+        let ignore_ips = if wants_settings {
+            client(ctx, &args(&["get", name.as_str(), "ignoreip"]))
+                .ok()
+                .filter(ToolOutput::ok)
+                .map(|o| parse_ignoreip(&o.stdout))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         snap.jails.push(Fail2banJail {
             name: name.clone(),
             currently_failed: status.currently_failed,
@@ -396,8 +411,11 @@ pub fn snapshot(ctx: &Ctx) -> Fail2banSnapshot {
             currently_banned: status.currently_banned,
             total_banned: status.total_banned,
             bantime_secs: bantime,
-            findtime_secs: get_number(ctx, name, "findtime"),
-            maxretry: get_number(ctx, name, "maxretry").and_then(|v| u32::try_from(v).ok()),
+            findtime_secs: wants_settings.then(|| get_number(ctx, name, "findtime")).flatten(),
+            maxretry: wants_settings
+                .then(|| get_number(ctx, name, "maxretry"))
+                .flatten()
+                .and_then(|v| u32::try_from(v).ok()),
             banned_truncated: u32::try_from(status.banned.len().saturating_sub(MAX_BANS_PER_JAIL))
                 .unwrap_or(u32::MAX),
             banned,
@@ -406,6 +424,12 @@ pub fn snapshot(ctx: &Ctx) -> Fail2banSnapshot {
     }
     if skipped > 0 {
         notes.push(format!("{skipped} banned entries were not IP addresses and were skipped"));
+    }
+    if unread > 0 {
+        snap.jails_truncated = snap.jails_truncated.saturating_add(unread);
+        notes.push(format!(
+            "{unread} jails were not read within the helper's time budget (the next snapshot tries again)"
+        ));
     }
     snap.whitelist = match crate::whitelist::read(ctx) {
         Ok(w) => w,

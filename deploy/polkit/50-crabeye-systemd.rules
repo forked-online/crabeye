@@ -1,0 +1,115 @@
+// Crabeye: let the `crabeye` agent user start/stop/restart/reload systemd
+// .service, .socket and .timer units over D-Bus without a password, EXCEPT:
+//   - every other unit type (slices, targets, scopes, mounts, ...): never;
+//   - power/run-state units (poweroff/reboot/halt/... targets and their
+//     systemd-* services, rescue, emergency, exit, initrd-*): never, any verb;
+//   - protected units and the container runtime (docker, containerd, podman):
+//     never stopped or restarted (start/reload allowed).
+//
+// SHIPPED, NOT INSTALLED. Nothing installs this file for you. To use it:
+//   sudo install -m 0644 deploy/polkit/50-crabeye-systemd.rules /etc/polkit-1/rules.d/
+// polkitd picks it up without a restart. Remove the file to undo.
+//
+// Defence in depth, and the weaker of the two layers: the agent refuses the
+// same names itself before any D-Bus call (crabeye-proto ACTIONABLE_UNIT_TYPES,
+// POWER_STATE_UNIT_*, PROTECTED_UNIT_*,
+// CONTAINER_RUNTIME_UNIT_STEMS), then resolves the unit on the bus and
+// refuses aliases of protected units and jobs that would stop a protected unit
+// (Conflicts=, RequiredBy=, ...) or start a power unit (Requires=, Wants=, ...).
+// polkit only sees the unit id and the verb: it cannot see the dependency
+// graph, nor the agent's extra_protected_units (see README.md). A unit test in
+// crates/crabeye-agent (tests/systemd.rs) parses the lists below and fails if
+// they drift from crabeye-proto. Keep them in sync.
+//
+// systemd passes the unit's canonical id (after alias resolution) as the
+// "unit" detail. Needs systemd >= 226 (details "unit" and "verb").
+// Applies only to the system manager: user managers do not use polkit, so the
+// agent's own checks are the only guardrail for user-scope units.
+
+polkit.addRule(function (action, subject) {
+    if (action.id != "org.freedesktop.systemd1.manage-units") {
+        return polkit.Result.NOT_HANDLED;
+    }
+    if (subject.user == "crabeye") {
+        // Only these unit types may be acted on at all. Case-sensitive suffix.
+        var ACTIONABLE_TYPES = [".service", ".socket", ".timer"];
+        // Refused for every verb. Stems compare to the name without its type
+        // suffix and to the template before '@'; prefixes to the full name.
+        var POWER_STEMS = [
+            "poweroff", "reboot", "halt", "kexec", "shutdown", "soft-reboot", "exit",
+            "final", "umount", "rescue", "emergency", "ctrl-alt-del", "sleep", "suspend",
+            "hibernate", "hybrid-sleep", "suspend-then-hibernate", "system-update",
+            "initrd-switch-root"
+        ];
+        var POWER_PREFIXES = [
+            "systemd-poweroff", "systemd-reboot", "systemd-halt", "systemd-kexec",
+            "systemd-suspend", "systemd-hibernate", "systemd-hybrid-sleep",
+            "systemd-soft-reboot", "systemd-exit", "systemd-sleep", "initrd-"
+        ];
+        // Never stopped or restarted. Same matching. Case-insensitive.
+        var PROTECTED_STEMS = [
+            "sshd", "ssh", "tailscaled", "crabeye-agent", "crabeye-hub", "crabeye",
+            "dbus", "dbus-broker", "init", "networkmanager", "networking"
+        ];
+        var PROTECTED_PREFIXES = [
+            "systemd-", "user@", "user-runtime-dir@", "crabeye-", "crabeye_"
+        ];
+        // Container runtimes (R3-M1): stopping one stops every container,
+        // protected crabeye-* ones included. Same matching, stop/restart only.
+        var RUNTIME_STEMS = [
+            "docker", "containerd", "snap.docker.dockerd", "docker-desktop", "podman",
+            "podman-restart"
+        ];
+        var DISRUPTIVE = ["stop", "restart", "try-restart", "reload-or-restart", "kill"];
+        var ALLOWED = ["start", "stop", "restart", "reload"];
+
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if (!unit || !verb) {
+            // No unit detail (old systemd or a non-unit manage-units call): refuse.
+            return polkit.Result.NO;
+        }
+        var typed = false;
+        for (var t = 0; t < ACTIONABLE_TYPES.length; t++) {
+            var suffix = ACTIONABLE_TYPES[t];
+            if (unit.length > suffix.length &&
+                unit.substring(unit.length - suffix.length) == suffix) {
+                typed = true;
+            }
+        }
+        if (!typed) {
+            return polkit.Result.NO;
+        }
+        var name = unit.toLowerCase();
+        var dot = name.lastIndexOf(".");
+        var stem = dot > 0 ? name.substring(0, dot) : name;
+        var at = stem.indexOf("@");
+        var base = at >= 0 ? stem.substring(0, at) : stem;
+        var matches = function (stems, prefixes) {
+            for (var i = 0; i < stems.length; i++) {
+                if (stem == stems[i] || base == stems[i]) {
+                    return true;
+                }
+            }
+            for (var j = 0; j < prefixes.length; j++) {
+                if (name.indexOf(prefixes[j]) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (matches(POWER_STEMS, POWER_PREFIXES)) {
+            return polkit.Result.NO;
+        }
+        if ((matches(PROTECTED_STEMS, PROTECTED_PREFIXES) || matches(RUNTIME_STEMS, []))
+            && DISRUPTIVE.indexOf(verb) >= 0) {
+            return polkit.Result.NO;
+        }
+        if (ALLOWED.indexOf(verb) >= 0) {
+            return polkit.Result.YES;
+        }
+        // Anything else (enable, mask, kill on an ordinary unit, isolate, ...):
+        // not granted here; the default policy denies a non-interactive system user.
+    }
+    return polkit.Result.NOT_HANDLED;
+});

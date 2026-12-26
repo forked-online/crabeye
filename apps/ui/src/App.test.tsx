@@ -4,13 +4,16 @@ import type { HubApi, LiveHandlers } from "./api/client";
 import { App } from "./App";
 import { audit, NODES, PROCESSES } from "./test/fixtures";
 import type { AuditEntry } from "./types/generated/AuditEntry";
+import type { StreamTopic } from "./types/generated/StreamTopic";
 import type { UiServerMessage } from "./types/generated/UiServerMessage";
+import { topicKey } from "./lib/streams";
 
 function fakeApi() {
   let handlers: LiveHandlers | null = null;
   const log: AuditEntry[] = [audit({ id: "seed", created_at_ms: 1 })];
-  const api: HubApi & { push(m: UiServerMessage): void; drop(): void; reopen(): void; subscribed: string[] } = {
+  const api: HubApi & { push(m: UiServerMessage): void; drop(): void; reopen(): void; subscribed: string[]; topics: string[] } = {
     subscribed: [],
+    topics: [],
     listNodes: vi.fn(async () => NODES),
     listAudit: vi.fn(async () => [...log].sort((a, b) => b.created_at_ms - a.created_at_ms)),
     submitAction: vi.fn(async (nodeId, submission) => {
@@ -33,6 +36,11 @@ function fakeApi() {
         subscribe: (id: string) => api.subscribed.push(id),
         unsubscribe: (id: string) => {
           api.subscribed = api.subscribed.filter((s) => s !== id);
+        },
+        subscribeTopic: (id: string, topic: StreamTopic) => api.topics.push(`${id} ${topicKey(topic)}`),
+        unsubscribeTopic: (id: string, topic: StreamTopic) => {
+          const i = api.topics.indexOf(`${id} ${topicKey(topic)}`);
+          if (i >= 0) api.topics.splice(i, 1);
         },
         close: () => {},
       };
@@ -84,6 +92,10 @@ describe("App", () => {
 
     fireEvent.click(within(screen.getByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     expect(screen.getByTestId("modal-meta")).toHaveTextContent("PID: 6819 (start_time_ticks=244910)");
+    // The reason starts empty (the old default is only a placeholder): Confirm waits for one.
+    expect(screen.getByLabelText(/Audit reason/)).toHaveValue("");
+    expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "Demo: stop disposable worker process" } });
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
     await screen.findByTestId("modal-outcome");
     expect(api.submitAction).toHaveBeenCalledWith("n-1", {
@@ -118,7 +130,7 @@ describe("App", () => {
 
   it("says Connecting before the hub socket has ever opened", async () => {
     const api = fakeApi();
-    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, close: () => {} }));
+    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, subscribeTopic: () => {}, unsubscribeTopic: () => {}, close: () => {} }));
     render(<App api={api} />);
     await screen.findByTestId("node-card-n-1");
     expect(screen.getByTestId("hub-conn")).toHaveTextContent("Connecting to hub…");
@@ -139,7 +151,7 @@ describe("App", () => {
 
   it("does not claim a live stream before the hub socket has ever opened", async () => {
     const api = fakeApi();
-    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, close: () => {} }));
+    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, subscribeTopic: () => {}, unsubscribeTopic: () => {}, close: () => {} }));
     render(<App api={api} />);
     await screen.findByTestId("node-card-n-1");
     expect(screen.queryByText(/On-demand stream active/)).toBeNull();
@@ -335,6 +347,7 @@ describe("App", () => {
     fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
     expect(document.querySelector(".shell")).toHaveAttribute("inert");
     expect(document.querySelector("header.topbar")).toHaveAttribute("inert");
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop it" } });
     fireEvent.click(screen.getByRole("button", { name: "Confirm & Dispatch" }));
     // A click that still reaches another row's Stop must not re-target the open modal.
     const other = PROCESSES.find((p) => p.pid !== 6819 && !p.protected)!;
@@ -408,6 +421,7 @@ describe("App", () => {
     await waitFor(() => expect(api.subscribed).toEqual(["n-1"]));
     api.push({ type: "ProcessSnapshot", data: { node_id: "n-1", ts_unix_ms: 1, socket_visibility: "Full", processes: PROCESSES } });
     fireEvent.click(within(await screen.findByTestId("proc-row-6819")).getByRole("button", { name: "Stop" }));
+    fireEvent.change(screen.getByLabelText(/Audit reason/), { target: { value: "stop it" } });
     expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeEnabled();
     api.drop();
     expect(screen.getByRole("button", { name: "Confirm & Dispatch" })).toBeDisabled();
@@ -419,7 +433,7 @@ describe("App", () => {
     api.listNodes = vi.fn(async () => {
       throw Object.assign(new Error("500 could not read the fleet"), { status: 500 });
     });
-    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, close: () => {} }));
+    api.connect = vi.fn(() => ({ subscribe: () => {}, unsubscribe: () => {}, subscribeTopic: () => {}, unsubscribeTopic: () => {}, close: () => {} }));
     render(<App api={api} />);
     expect(await screen.findByText(/Could not load the fleet from the hub/)).toBeInTheDocument();
     expect(screen.queryByText(/No nodes enrolled yet/)).toBeNull();

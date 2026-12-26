@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crabeye Phase 2 tour: systemd services, Docker stacks, live logs</title>
+<style>
+  :root { --bg:#0b0f17; --card:#111827; --line:#1f2937; --ink:#e5e7eb; --muted:#94a3b8; --ok:#34d399; --warn:#fbbf24; --accent:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.55 system-ui, -apple-system, Segoe UI, sans-serif; }
+  main { max-width: 1040px; margin: 0 auto; padding: 28px 18px 60px; }
+  h1 { font-size: 26px; margin: 0 0 6px; } h2 { font-size: 19px; margin: 34px 0 10px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  h3 { font-size: 16px; margin: 22px 0 8px; }
+  .verdict { display:grid; grid-template-columns: repeat(auto-fit, minmax(180px,1fr)); gap:10px; margin:18px 0; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:12px; }
+  .kpi b { display:block; font-size:22px; color:var(--ok); }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  pre { background:#05080d; border:1px solid var(--line); border-radius:8px; padding:12px; overflow:auto; }
+  table { border-collapse: collapse; width:100%; font-size:14px; } td, th { border:1px solid var(--line); padding:7px 9px; text-align:left; vertical-align:top; }
+  .scroll { overflow-x: auto; } .scroll td code { white-space: nowrap; }
+  th { background:var(--card); }
+  figure { margin: 14px 0; } figure img { max-width:100%; border:1px solid var(--line); border-radius:8px; display:block; }
+  figcaption { color:var(--muted); font-size:13px; margin-top:4px; }
+  .pair { display:grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; align-items: start; }
+  .phone img { max-width: 390px; }
+  .muted { color: var(--muted); } .warn { color: var(--warn); } a { color: var(--accent); }
+</style>
+</head>
+<body>
+<main>
+<h1>Phase 2 tour: systemd services, Docker stacks and live logs</h1>
+<p class="muted">Epic #9 on <code>feat/phase2-epic-9</code>. Verified 2026-12-26 on Node v26.8.2 and Rust 1.100.1, unprivileged. Every screenshot is of the simulated VPS node <code>vps-showcase</code> from <code>scripts/demo.sh --showcase</code> (simulated systemd over private D-Bus buses, a simulated Docker Engine socket, real idle helper PIDs); none shows the sandbox host's own processes.</p>
+
+<h2>1. Verdict</h2>
+<div class="verdict">
+  <div class="kpi"><b>358 / 358</b>Rust tests pass, clippy clean</div>
+  <div class="kpi"><b>214 / 214</b>UI tests pass (1 env-gated live test skipped)</div>
+  <div class="kpi"><b>18 + 38</b><code>demo.sh --check</code> and <code>--showcase --check</code> live checks</div>
+  <div class="kpi"><b>0 px</b>page overflow at 1500x950 and 390x844 on every tab</div>
+</div>
+
+<h2>2. Feature</h2>
+<p>Each node now has five tabs: <b>Processes &amp; Permissions</b> (Phase 1), <b>Services</b>, <b>Docker Stacks</b>, and <b>Security</b> and <b>Storage &amp; SMART</b>, which say they arrive in Phases 3 and 4. Keys <kbd>1</kbd>–<kbd>5</kbd> switch tabs, <kbd>/</kbd> focuses the tab's search, <kbd>Esc</kbd> closes the open modal, log panel or audit drawer; shortcuts wait while you type or while an overlay is open. The tab survives a reload (<code>#tab=services</code>).</p>
+<ul>
+  <li><b>Services</b>: every systemd unit per scope (system, and user buses the agent can reach), with state, enabled state, MainPID and uptime. Start, Stop, Restart and Reload go through the same confirmation modal as Phase 1. Protected units (sshd, tailscaled, dbus, <code>systemd-*</code>, <code>crabeye-*</code>, and the container runtimes <code>docker.service</code>, <code>docker.socket</code> and <code>containerd.service</code>, whose stop would stop every container, protected ones included) refuse Stop and Restart and say why; Start and Reload stay allowed. Two stricter rules apply to every verb: only <code>.service</code>, <code>.socket</code> and <code>.timer</code> units can be acted on (a slice, target, scope or mount can take down many units at once), and power or run-state units (<code>poweroff</code>, <code>reboot</code>, <code>suspend</code>, <code>rescue</code>, <code>systemd-poweroff*</code>, ...) are refused outright, as is any action that would pull one in. Another user's bus is read-only: every action is disabled there. When systemd is missing or restricted, a banner says so with the agent's reason.</li>
+  <li><b>Docker Stacks</b>: Compose stacks with running/total and a <b>Restart stack</b> action that restarts members one at a time and skips protected ones (named <code>crabeye-*</code> or labelled <code>crabeye.protected=true</code>), plus standalone containers. Ports carry the Phase 1 exposure colours (Public, Tailscale, PrivateLan, Loopback). Expanding a row streams CPU, memory, network and block I/O.</li>
+  <li><b>Live logs</b>: clicking a unit or container opens a log panel (a full-screen sheet on phones) with timestamps, error colours, a "N lines dropped" counter when the agent's buffer overflowed and a notice when lines were lost in transit.</li>
+  <li><b>PID deep-link</b>: a MainPID or container PID jumps to that process on the Processes tab, clears a search that hid it, scrolls to it and highlights it.</li>
+  <li><b>Audit reasons are typed, not prefilled</b>: the reason field starts empty with an example as placeholder, and Confirm waits for one. The audit drawer shows unit, container and stack targets and a stack restart's report (restarted, skipped as protected, failed with the error).</li>
+</ul>
+<p>Design decisions: <a href="../../agent-context/decisions/2026-12-25-phase2-systemd-docker-streams.md">Phase 2 ADR</a> (zbus, bollard, backpressure, ws-tickets, protection rules, the 25 s container wait). Plan and edge-case matrix: <a href="../../agent-context/plans/2026-12-25-phase2-implementation-plan.md">Phase 2 plan</a>. Showcase node: <a href="../../guides/showcase.md">showcase guide</a>.</p>
+
+<h2>3. Technical</h2>
+<pre>browser UI ── POST /api/ws-ticket ──▶ hub      (single-use 30 s ticket, bearer auth)
+           ── /ws/ui?ticket=… ───────▶ hub      Subscribe / Unsubscribe {node_id, topic}
+                                         │ refcount per (node, topic): SetStream on 0↔1
+                                         ▼
+                                    crabeye-agent ── zbus ──▶ systemd (system / user bus)
+                                                  ── bollard ─▶ Docker Engine socket
+                                                  ── journalctl (typed argv, no shell)
+topics: SystemdUnits · Docker · Logs{Unit|Container} · ContainerStats{id}</pre>
+<p>In the UI, <code>client.ts</code> refcounts topics per (node, topic) and re-sends them after every reconnect (the hub forgets a closed socket's topics). <code>StreamHub</code> routes each frame to the component that holds the topic, and <code>useTopic</code> ties a subscription to a mounted component, so a topic streams only while its tab, log panel or stats row is on screen.</p>
+<div class="scroll"><table>
+  <tr><th>Area</th><th>Code</th></tr>
+  <tr><td>Tab shell, keyboard, deep-link state, log panel host</td><td><code>apps/ui/src/App.tsx</code></td></tr>
+  <tr><td>Refcounted topics, ws-ticket, per-action request timeouts</td><td><code>apps/ui/src/api/client.ts</code></td></tr>
+  <tr><td>Frame routing and the subscription hook</td><td><code>apps/ui/src/lib/streams.ts</code>, <code>apps/ui/src/lib/useTopic.ts</code></td></tr>
+  <tr><td>Services tab</td><td><code>apps/ui/src/components/ServicesTab.tsx</code></td></tr>
+  <tr><td>Docker Stacks tab and stats</td><td><code>apps/ui/src/components/DockerTab.tsx</code></td></tr>
+  <tr><td>Log panel</td><td><code>apps/ui/src/components/LogPanel.tsx</code></td></tr>
+  <tr><td>Confirmation modal (process, unit, container, stack) and the stack report</td><td><code>apps/ui/src/components/ActionConfirmModal.tsx</code>, <code>StackReport.tsx</code></td></tr>
+  <tr><td>PID highlight in the process table</td><td><code>apps/ui/src/components/ProcessPermissionsTable.tsx</code></td></tr>
+  <tr><td>Hub verdict waits (10 s unit, 25 s container, stack 25 s per member with a 60 s floor and a 300 s cap)</td><td><code>crates/crabeye-hub/src/api/rest.rs</code>, <code>api/mod.rs</code></td></tr>
+  <tr><td>Agent systemd, Docker, streams</td><td><code>crates/crabeye-agent/src/systemd/</code>, <code>docker/</code>, <code>streams/</code></td></tr>
+</table></div>
+<p>The wire contract (ts-rs exports in <code>apps/ui/src/types/generated/</code>):</p>
+<pre>{"type":"Subscribe","data":{"node_id":"…","topic":{"kind":"Logs","source":{"kind":"Unit","unit":{"scope":{"kind":"System"},"name":"nginx.service"}}}}}
+LogBatch { source, epoch, seq, lines, dropped_lines, replay, notice }
+                                                 // epoch = one stream start (new epoch: seq back to 0, the 200-line tail repeats and the UI de-duplicates it);
+                                                 // seq +1 per batch (gap = lost in transit); dropped_lines is cumulative: the UI shows the latest;
+                                                 // replay = the hub re-sent its last lines to a late subscriber; notice = a message about the stream itself
+{"kind":"DockerContainer","id":"&lt;64 hex&gt;","name":"blog-web-1","action":"stop"}   // name = what the UI showed</pre>
+
+<h2>4. Tests</h2>
+<pre>$ cargo clippy --workspace --all-targets -- -D warnings   # 0 warnings
+$ cargo test --workspace                                   # 358 passed, 0 failed
+$ cd apps/ui &amp;&amp; pnpm exec tsc --noEmit &amp;&amp; pnpm test &amp;&amp; pnpm build
+ Test Files  15 passed | 1 skipped (16)
+      Tests  214 passed | 1 skipped (215)
+$ ./scripts/demo.sh --check                                # ==&gt; All checks passed (18)
+$ ./scripts/demo.sh --showcase --check                     # ==&gt; All checks passed (38)</pre>
+<div class="scroll"><table>
+  <tr><th>Test file</th><th>Covers</th></tr>
+  <tr><td><code>apps/ui/src/App.phase2.test.tsx</code></td><td>Tabs, roles, 1–5, <kbd>/</kbd>, arrows, ignored while typing or under overlays, <code>#tab=</code> vs <code>#token=</code>, subscriptions follow tab and node, unit and stack actions end to end, log panel, PID deep-links (found, missing, no snapshot yet)</td></tr>
+  <tr><td><code>components/ServicesTab.test.tsx</code></td><td>Scope groups, Unavailable/Restricted/read-only banners, protected and read-only rows, filters, hidden counts, stream errors</td></tr>
+  <tr><td><code>components/DockerTab.test.tsx</code></td><td>Engine banners, stacks and standalone group, exposure badges, protected rows, stats only while expanded</td></tr>
+  <tr><td><code>components/LogPanel.test.tsx</code></td><td>Styling, dropped counter, seq gap and restart notices, replay dedupe, 2000-line cap, stream errors, Esc, autoscroll pause</td></tr>
+  <tr><td><code>components/ActionConfirmModal.test.tsx</code></td><td>Empty reason with placeholder, every target kind, protected and read-only refusals, stack report in the outcome</td></tr>
+  <tr><td><code>components/AuditLogDrawer.test.tsx</code></td><td>Unit/container/stack targets, stack report, PENDING/SUCCEEDED/DENIED/FAILED/ROLLED_BACK badges</td></tr>
+  <tr><td><code>api/client.test.ts</code>, <code>lib/streams.test.ts</code></td><td>Topic refcounts, re-subscribe after reconnect, frame routing, 30 s container request timeout, stack request timeouts that scale with the members (hub wait + 5 s: 65 s to 305 s)</td></tr>
+  <tr><td><code>crates/crabeye-hub/tests/phase2.rs</code></td><td>Container actions wait above Docker's 10 s grace; unit actions keep 10 s</td></tr>
+</table></div>
+
+<h2>5. Staging evidence</h2>
+<p class="muted">Live headless Chromium (puppeteer-core with <code>@sparticuz/chromium</code>) against <code>demo.sh --showcase</code>, node <code>vps-showcase</code>, at 1500x950 and 390x844. No console errors.</p>
+<table>
+  <tr><th>Check</th><th>Expected</th><th>Observed</th></tr>
+  <tr><td>Services list</td><td>15 system + 3 user units, states, MainPID links</td><td>Both scopes listed; nginx active with MainPID; certbot failed; apache2 inactive</td></tr>
+  <tr><td>Protected unit (E3)</td><td>Stop/Restart disabled with the reason; Start/Reload enabled</td><td>sshd row: reason shown, Stop and Restart disabled</td></tr>
+  <tr><td>Empty reason (E62)</td><td>Reason empty, example as placeholder, Confirm disabled</td><td>As expected for a unit restart</td></tr>
+  <tr><td>Unit logs (E47)</td><td>Journal lines stream live, warnings coloured</td><td>the 200-line tail, then live lines; 404 probes in the warning colour</td></tr>
+  <tr><td>PID deep-link (E58)</td><td>Processes tab, row highlighted and in view</td><td>nginx helper row highlighted (MainPID of nginx.service)</td></tr>
+  <tr><td>Docker stacks</td><td>blog and monitoring stacks, standalone group, exposure colours</td><td>All four exposure classes; protected node-exporter and crabeye-hub</td></tr>
+  <tr><td>Container stats</td><td>Only while expanded</td><td>CPU, memory, network, block I/O, PIDs every 2 s</td></tr>
+  <tr><td>Stack restart (E28)</td><td>Protected member skipped and reported</td><td>SUCCEEDED: 2 restarted, node-exporter skipped; report in the modal and the audit drawer</td></tr>
+  <tr><td>Layout (E63)</td><td>No page-level sideways scroll</td><td>Page width equals viewport on every tab at both sizes; phone rows render as cards; log panel is a full-screen sheet</td></tr>
+</table>
+
+<h3>Services</h3>
+<figure><img src="img/01-services.webp" alt="Services tab of vps-showcase with the System scope table"><figcaption>Services tab: tab strip with shortcut hints, state filter and search, units with state, enabled state, MainPID link and uptime. containerd.service, crabeye-agent.service, docker.service and docker.socket carry the Protected badge and the reason; their Stop and Restart are disabled.</figcaption></figure>
+<figure><img src="img/02-sshd-protected-row.webp" alt="sshd.service row with Stop and Restart disabled"><figcaption>sshd.service is protected: the reason is on the row, Stop and Restart are disabled, Start and Reload stay available.</figcaption></figure>
+<div class="pair">
+  <figure><img src="img/03-unit-modal-empty-reason.webp" alt="Confirm Unit Restart modal with an empty reason"><figcaption>The reason starts empty; the short prompt is a placeholder and Confirm waits for a reason.</figcaption></figure>
+  <figure><img src="img/04-log-panel.webp" alt="Log panel streaming nginx.service journal lines"><figcaption>Log panel for nginx.service: journal lines with timestamps, warnings in amber. It opens below the top bar, so Audit Log and Sign out stay reachable.</figcaption></figure>
+</div>
+<figure><img src="img/05-deeplink-row.webp" alt="Highlighted nginx process row on the Processes tab"><figcaption>Clicking nginx's MainPID lands on its (helper) process row, highlighted. The User column and the cgroup chip are left out of the capture.</figcaption></figure>
+
+<h3>Docker Stacks</h3>
+<figure><img src="img/06-docker-stacks.webp" alt="Docker Stacks tab with blog and monitoring stacks"><figcaption>Compose stacks with running/total, services and protected count; the image sits under each container's name, ports are coloured by exposure, and the actions wrap so every table fits the card.</figcaption></figure>
+<figure><img src="img/07-container-stats.webp" alt="blog stack with live stats for blog-web-1"><figcaption>Expanded stats for blog-web-1 (streamed only while open).</figcaption></figure>
+<div class="pair">
+  <figure><img src="img/08-stack-restart-modal.webp" alt="Confirm Stack Restart modal listing skipped members"><figcaption>Before confirming: who restarts and who is skipped as protected.</figcaption></figure>
+  <figure><img src="img/09-stack-restart-report.webp" alt="Stack restart outcome with the report"><figcaption>The verdict with the structured report.</figcaption></figure>
+</div>
+<div class="pair">
+  <figure><img src="img/10-audit-report.webp" alt="Audit drawer entry with the stack restart report"><figcaption>The audit drawer keeps the report with the entry.</figcaption></figure>
+  <figure><img src="img/11-security-later-phase.webp" alt="Security tab saying it arrives in a later phase"><figcaption>Security and Storage say what arrives in Phases 3 and 4.</figcaption></figure>
+</div>
+
+<h3>Phone (390x844)</h3>
+<div class="pair phone">
+  <figure><img src="img/12-phone-services.webp" alt="Services tab on a phone with unit cards"><figcaption>Units as cards; the tab strip scrolls sideways.</figcaption></figure>
+  <figure><img src="img/13-phone-docker.webp" alt="Docker Stacks tab on a phone"><figcaption>Containers as cards with exposure chips and actions.</figcaption></figure>
+  <figure><img src="img/14-phone-log-sheet.webp" alt="Log panel as a full-screen sheet on a phone"><figcaption>The log panel as a full-screen sheet.</figcaption></figure>
+</div>
+
+<h2>6. Findings and gaps</h2>
+<ul>
+  <li>Fixed during this phase: a single container stop or restart that used Docker's whole 10 s grace was audited "timed out" because the hub also waited 10 s. The hub now waits 25 s for container actions (the UI 30 s); unit actions keep 10 s, stacks wait 25 s per member (60 s floor, 300 s cap).</li>
+  <li>After a UI reconnect a log stream restarts (a new epoch, seq 0, 200-line tail) unless another tab held it; the UI de-duplicates the repeated tail against the lines it already shows.</li>
+  <li>The Processes stream keeps running while other tabs are open (filters survive, deep-links resolve at once).</li>
+  <li>On phones the fleet list still comes first, above the tabs, and row actions are wrapped buttons rather than a menu.</li>
+  <li>systemd, Docker and the polkit rule are only verified against fakes and the showcase simulator, not a real systemd + Docker host. See <a href="../../agent-context/KNOWN-GAPS.md">KNOWN-GAPS</a>.</li>
+</ul>
+</main>
+</body>
+</html>

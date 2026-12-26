@@ -1,11 +1,11 @@
 //! Audit log lifecycle: `pending` is written BEFORE dispatch, then finalized.
 
-use crabeye_proto::{ActionRequest, ActionStatus, AuditEntry};
+use crabeye_proto::{ActionReport, ActionRequest, ActionStatus, AuditEntry};
 use rusqlite::{params, OptionalExtension, Row};
 
 use super::{new_id, now_ms, Db, DbError};
 
-const COLS: &str = "id, created_at_ms, finished_at_ms, actor, node_id, action_type, target_json, reason, status, result_message";
+const COLS: &str = "id, created_at_ms, finished_at_ms, actor, node_id, action_type, target_json, reason, status, result_message, result_report_json";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<AuditEntry> {
     let target: String = r.get(6)?;
@@ -24,6 +24,12 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<AuditEntry> {
         reason: r.get(7)?,
         status: ActionStatus::parse(&status).ok_or_else(|| bad(8, format!("status {status}")))?,
         result_message: r.get(9)?,
+        report: match r.get::<_, Option<String>>(10)? {
+            None => None,
+            Some(text) => Some(
+                serde_json::from_str::<ActionReport>(&text).map_err(|e| bad(10, e.to_string()))?,
+            ),
+        },
     })
 }
 
@@ -46,9 +52,10 @@ impl Db {
             reason: reason.to_string(),
             status: ActionStatus::Pending,
             result_message: None,
+            report: None,
         };
         self.conn().execute(
-            &format!("INSERT INTO audit_log ({COLS}) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL)"),
+            &format!("INSERT INTO audit_log ({COLS}) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, NULL, NULL)"),
             params![
                 entry.id,
                 entry.created_at_ms,
@@ -71,13 +78,27 @@ impl Db {
         message: &str,
         finished_at_ms: i64,
     ) -> Result<AuditEntry, DbError> {
+        self.audit_finalize_with_report(id, status, message, finished_at_ms, None)
+    }
+
+    /// Finalize a pending entry exactly once, with the agent's structured report.
+    pub fn audit_finalize_with_report(
+        &self,
+        id: &str,
+        status: ActionStatus,
+        message: &str,
+        finished_at_ms: i64,
+        report: Option<&ActionReport>,
+    ) -> Result<AuditEntry, DbError> {
         if status == ActionStatus::Pending {
             return Err(DbError::Conflict("cannot finalize as pending".into()));
         }
+        let report_json = report.map(serde_json::to_string).transpose()?;
         let n = self.conn().execute(
-            "UPDATE audit_log SET status = ?2, result_message = ?3, finished_at_ms = ?4
+            "UPDATE audit_log SET status = ?2, result_message = ?3, finished_at_ms = ?4,
+                 result_report_json = ?5
              WHERE id = ?1 AND status = 'pending'",
-            params![id, status.as_str(), message, finished_at_ms],
+            params![id, status.as_str(), message, finished_at_ms, report_json],
         )?;
         if n == 0 {
             return Err(DbError::Conflict(format!(
@@ -86,6 +107,17 @@ impl Db {
         }
         self.audit_get(id)?
             .ok_or_else(|| DbError::NotFound(id.to_string()))
+    }
+
+    /// Finalize every row still `pending` as `failed` with `message` (R4-L1:
+    /// at startup, rows a stopped or crashed hub left behind; no action task
+    /// of this process can own them). Returns how many rows it changed.
+    pub fn audit_fail_stranded(&self, message: &str, finished_at_ms: i64) -> Result<usize, DbError> {
+        Ok(self.conn().execute(
+            "UPDATE audit_log SET status = ?1, result_message = ?2, finished_at_ms = ?3
+             WHERE status = 'pending'",
+            params![ActionStatus::Failed.as_str(), message, finished_at_ms],
+        )?)
     }
 
     pub fn audit_get(&self, id: &str) -> Result<Option<AuditEntry>, DbError> {

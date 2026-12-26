@@ -12,7 +12,15 @@ Restart=always
 RestartSec=3
 
 # Phase 1 narrow capabilities (read /proc/<pid>/fd sockets + optional process signals)
-# Phase 2+: add SupplementaryGroups=docker (or polkit/fail2ban helper) as modules ship
+# Phase 2 (optional, per node):
+#  - unit logs: the systemd-journal group (journalctl reads the journal)
+#  - unit actions on the system manager: install deploy/polkit/50-crabeye-systemd.rules
+#    (protected units stay refused, by the agent first and by the rule)
+#  - Docker: the docker group (root-equivalent on most hosts; the agent only
+#    lists/inspects/streams and starts/stops/restarts, never create/exec/rm)
+#SupplementaryGroups=systemd-journal docker
+# ProtectHome=yes also hides /run/user, so user buses (user_bus_paths) are not
+# reachable; an agent for one user's units runs as that user instead.
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL
 AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE CAP_KILL
 

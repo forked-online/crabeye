@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
 import type { RiskTier } from "../types/generated/RiskTier";
 import type { SocketVisibility } from "../types/generated/SocketVisibility";
@@ -46,6 +46,38 @@ function CapChips({ caps, reveal }: { caps: string[]; reveal: boolean }) {
   );
 }
 
+/** The element that scrolls `el` vertically: its nearest scrollable ancestor, else the window. */
+function scrollerOf(el: HTMLElement): HTMLElement | Window {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const oy = getComputedStyle(p).overflowY;
+    if ((oy === "auto" || oy === "scroll") && p.scrollHeight > p.clientHeight) return p;
+  }
+  return window;
+}
+
+/** The vertical scroll offset of a scroller from {@link scrollerOf}. */
+function scrollPos(s: HTMLElement | Window): number {
+  return s === window ? window.scrollY : (s as HTMLElement).scrollTop;
+}
+
+/** The largest vertical scroll offset a scroller can have right now. */
+function scrollMax(s: HTMLElement | Window): number {
+  if (s === window) {
+    const root = document.scrollingElement ?? document.documentElement;
+    return root.scrollHeight - window.innerHeight;
+  }
+  const el = s as HTMLElement;
+  return el.scrollHeight - el.clientHeight;
+}
+
+/** True when a scroll event's target is that scroller (the document stands for the window). */
+function isScrollOf(target: EventTarget | null, s: HTMLElement | Window): boolean {
+  return s === window ? target === document || target === document.documentElement || target === window : target === s;
+}
+
+/** A scroll position the pin did not leave is the operator's (fractional offsets on zoomed pages). */
+const OWN_SCROLL_SLACK_PX = 2;
+
 type Filter = "All" | RiskTier | "Public";
 const FILTERS: Filter[] = ["All", ...RISK_TIERS, "Public"];
 
@@ -55,6 +87,10 @@ interface Props {
   onStop(p: ProcessInfo): void;
   /** Why actions are unavailable right now (node offline, hub unreachable); disables Stop. */
   actionsDisabledReason?: string | null;
+  /** A PID deep-link from Services/Docker: reveal, scroll to and highlight that row. */
+  deepLink?: { pid: number; nonce: number } | null;
+  /** The deep-link is over (next interaction, or the operator dismissed the notice). */
+  onDeepLinkDone?(): void;
 }
 
 function haystack(p: ProcessInfo, skipCaps: string[] = []): string {
@@ -73,9 +109,14 @@ function haystack(p: ProcessInfo, skipCaps: string[] = []): string {
     .toLowerCase();
 }
 
-export function ProcessPermissionsTable({ processes, visibility, onStop, actionsDisabledReason = null }: Props) {
+export function ProcessPermissionsTable({ processes, visibility, onStop, actionsDisabledReason = null, deepLink = null, onDeepLinkDone }: Props) {
   const [filter, setFilter] = useState<Filter>("All");
   const [query, setQuery] = useState("");
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const revealed = useRef<number | null>(null);
+  const scrolled = useRef<number | null>(null);
+  const doneRef = useRef(onDeepLinkDone);
+  doneRef.current = onDeepLinkDone;
 
   const sorted = useMemo(
     () => [...processes].sort((a, b) => tierRank(a.risk_tier) - tierRank(b.risk_tier) || b.cpu_percent - a.cpu_percent || a.pid - b.pid),
@@ -87,6 +128,131 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
     if (filter !== "All" && filter !== "Public" && p.risk_tier !== filter) return false;
     return !q || haystack(p).includes(q);
   });
+
+  const linked = deepLink ? processes.find((p) => p.pid === deepLink.pid) : undefined;
+  const linkedVisible = !!deepLink && rows.some((p) => p.pid === deepLink.pid);
+  const nonce = deepLink?.nonce ?? null;
+
+  // A deep-linked row hidden by the filter or search: show everything, once per link.
+  useEffect(() => {
+    if (nonce === null || !linked || linkedVisible || revealed.current === nonce) return;
+    revealed.current = nonce;
+    setFilter("All");
+    setQuery("");
+  }, [nonce, linked, linkedVisible]);
+
+  const linkedRow = () => (deepLink ? (wrapRef.current?.querySelector<HTMLElement>(`[data-testid="proc-row-${deepLink.pid}"]`) ?? null) : null);
+
+  // Bring the row into view once it is rendered. Instant, not smooth: the
+  // pinning below scrolls too, and a scroll would cancel a smooth one midway.
+  useEffect(() => {
+    if (nonce === null || !linkedVisible || scrolled.current === nonce || !deepLink) return;
+    scrolled.current = nonce;
+    const row = linkedRow();
+    row?.scrollIntoView?.({ block: "center", behavior: "instant" });
+    pinTop.current = row ? row.getBoundingClientRect().top : null;
+    pinPos.current = row ? scrollPos(scrollerOf(row)) : null;
+  }, [nonce, linkedVisible, deepLink]);
+
+  // R3-M3: while the highlight lasts, every 2 s snapshot re-sorts the list and
+  // the row moves; scroll by exactly its move so it stays where it is on
+  // screen. pinTop is the row's viewport top to hold; pinPos is where the
+  // pin's own last scroll left the scroller.
+  // R4-M1: the pin ends for good (the highlight stays) as soon as the operator
+  // scrolls themselves: a wheel or touch, or any scroll of the row's scroller
+  // that leaves it somewhere the pin did not put it (a scrollbar drag, a
+  // trackpad fling, keys that do not reach the document). Pointer and key
+  // presses end the whole highlight below.
+  const pinTop = useRef<number | null>(null);
+  const pinPos = useRef<number | null>(null);
+  const pinEnded = useRef<number | null>(null);
+  const pinning = nonce !== null && linkedVisible;
+  useLayoutEffect(() => {
+    if (!pinning || scrolled.current !== nonce || pinEnded.current === nonce || pinTop.current === null) return;
+    const row = linkedRow();
+    if (!row) return;
+    // The target stays the same: an instant scroll by the move puts the row
+    // back on it (clamped at the page ends, the next commit tries again).
+    const delta = row.getBoundingClientRect().top - pinTop.current;
+    if (Math.abs(delta) < 1) return;
+    const scroller = scrollerOf(row);
+    scroller.scrollBy({ top: delta, behavior: "instant" });
+    pinPos.current = scrollPos(scroller);
+  });
+  useEffect(() => {
+    if (!pinning) {
+      pinTop.current = null;
+      pinPos.current = null;
+      return;
+    }
+    // The browser's own scroll anchoring moves the page too near its end (it
+    // keeps an element below the list in place as rows come and go): that
+    // would read as a scroll the pin did not make, and after the operator
+    // scrolled away it would still move the page. Off at the root for as
+    // long as the deep-link lasts.
+    const root = document.documentElement;
+    const anchorBefore = root.style.overflowAnchor;
+    root.style.overflowAnchor = "none";
+    const end = () => {
+      pinEnded.current = nonce;
+    };
+    const onScroll = (e: Event) => {
+      if (pinEnded.current === nonce || pinPos.current === null) return;
+      const row = linkedRow();
+      if (!row) return;
+      const scroller = scrollerOf(row);
+      if (!isScrollOf(e.target, scroller)) return;
+      const pos = scrollPos(scroller);
+      if (Math.abs(pos - pinPos.current) <= OWN_SCROLL_SLACK_PX) return;
+      // The list got shorter and the browser pulled the page back to its new
+      // end: not the operator. The pin goes on from there.
+      const max = scrollMax(scroller);
+      if (pinPos.current > max + OWN_SCROLL_SLACK_PX && Math.abs(pos - max) <= OWN_SCROLL_SLACK_PX) {
+        pinPos.current = pos;
+        return;
+      }
+      end();
+    };
+    const opts = { capture: true, passive: true } as const;
+    window.addEventListener("scroll", onScroll, opts);
+    window.addEventListener("wheel", end, opts);
+    window.addEventListener("touchstart", end, opts);
+    window.addEventListener("touchmove", end, opts);
+    return () => {
+      root.style.overflowAnchor = anchorBefore;
+      window.removeEventListener("scroll", onScroll, opts);
+      window.removeEventListener("wheel", end, opts);
+      window.removeEventListener("touchstart", end, opts);
+      window.removeEventListener("touchmove", end, opts);
+    };
+  }, [pinning, nonce]);
+
+  // R3-M4: a stale PID's notice sits above the list; bring it into view (the
+  // page may still be at the Services or Docker scroll offset).
+  const noticeRef = useRef<HTMLDivElement>(null);
+  const noticed = useRef<number | null>(null);
+  const missing = nonce !== null && !linked;
+  useEffect(() => {
+    if (!missing || noticed.current === nonce) return;
+    noticed.current = nonce;
+    noticeRef.current?.scrollIntoView?.({ block: "center" });
+  }, [missing, nonce]);
+
+  // The highlight ends with the operator's next interaction.
+  const found = !!linked;
+  useEffect(() => {
+    if (nonce === null || !found) return;
+    const end = () => doneRef.current?.();
+    const t = setTimeout(() => {
+      document.addEventListener("pointerdown", end, { once: true });
+      document.addEventListener("keydown", end, { once: true });
+    }, 0);
+    return () => {
+      clearTimeout(t);
+      document.removeEventListener("pointerdown", end);
+      document.removeEventListener("keydown", end);
+    };
+  }, [nonce, found]);
 
   const publicRoot = processes.filter((p) => p.risk_tier === "PublicRoot").length;
   const privileged = processes.filter((p) => p.risk_tier === "PublicRoot" || p.risk_tier === "Root" || p.risk_tier === "ElevatedCaps").length;
@@ -128,6 +294,18 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
         </div>
       </div>
 
+      {deepLink && !linked && (
+        <div className="restricted-alert" role="status" data-testid="pid-notice" ref={noticeRef}>
+          <span>
+            PID {deepLink.pid} is not in the current process list. It may have exited, be a kernel thread, sit past the 2000-row cap, or run in another PID
+            namespace.
+          </span>
+          <button type="button" className="btn btn-sm" onClick={() => onDeepLinkDone?.()}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
       <div className="toolbar">
         <div className="filters">
           {FILTERS.map((f) => (
@@ -147,7 +325,7 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
         />
       </div>
 
-      <div className="tbl-wrap">
+      <div className="tbl-wrap no-anchor" ref={wrapRef}>
         <table>
           <thead>
             <tr>
@@ -165,7 +343,12 @@ export function ProcessPermissionsTable({ processes, visibility, onStop, actions
               const cmd = commandLine(p);
               const sandboxOn = p.no_new_privs && p.seccomp !== "Disabled";
               return (
-                <tr key={`${p.pid}-${p.start_time_ticks}`} data-testid={`proc-row-${p.pid}`}>
+                <tr
+                  key={`${p.pid}-${p.start_time_ticks}`}
+                  data-testid={`proc-row-${p.pid}`}
+                  className={deepLink?.pid === p.pid ? "hl" : undefined}
+                  aria-current={deepLink?.pid === p.pid ? "true" : undefined}
+                >
                   <td>
                     <div className="proc-name">
                       {p.name} <span className="pid">#{p.pid}</span>

@@ -1,9 +1,11 @@
 //! Agent TOML config (`/etc/crabeye/agent.toml`).
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+use crabeye_proto::HostInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,6 +14,173 @@ pub struct AgentConfig {
     pub hub_url: String,
     /// Per-node enrollment token from `crabeye-hub token create`.
     pub token: String,
+    /// D-Bus system bus socket (PID 1's systemd).
+    #[serde(default = "default_system_bus_path")]
+    pub system_bus_path: PathBuf,
+    /// User buses to probe, besides `$XDG_RUNTIME_DIR/bus` when that is set.
+    #[serde(default)]
+    pub user_bus_paths: Vec<PathBuf>,
+    /// Docker Engine socket.
+    #[serde(default = "default_docker_socket")]
+    pub docker_socket: PathBuf,
+    /// Units refused for stop/restart on top of the built-in list (full names or stems).
+    #[serde(default)]
+    pub extra_protected_units: Vec<String>,
+    /// Container names refused for stop/restart on top of `crabeye-*` and the label.
+    #[serde(default)]
+    pub extra_protected_containers: Vec<String>,
+    /// The journalctl program for unit logs: `journalctl` (found on `PATH`) or
+    /// an absolute path (the `--showcase` demo points it at a simulator).
+    #[serde(default = "default_journalctl_path")]
+    pub journalctl_path: PathBuf,
+    /// Values shown instead of the probed host identity (simulated nodes).
+    #[serde(default)]
+    pub host_info_override: Option<HostInfoOverride>,
+}
+
+/// Replaces parts of the probed [`HostInfo`] in `Hello` (the `--showcase`
+/// simulated VPS node uses it to show its own OS, kernel and Tailscale IP).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostInfoOverride {
+    pub hostname: Option<String>,
+    pub os_name: Option<String>,
+    pub kernel: Option<String>,
+    pub tailscale_ip: Option<String>,
+}
+
+/// Longest override value (os_name, kernel).
+pub const HOST_OVERRIDE_MAX_LEN: usize = 128;
+
+impl HostInfoOverride {
+    /// `info` with every overridden field replaced.
+    pub fn apply(&self, mut info: HostInfo) -> HostInfo {
+        if let Some(h) = &self.hostname {
+            info.hostname = h.clone();
+        }
+        if let Some(o) = &self.os_name {
+            info.os_name = o.clone();
+        }
+        if let Some(k) = &self.kernel {
+            info.kernel = k.clone();
+        }
+        if let Some(t) = &self.tailscale_ip {
+            info.tailscale_ip = Some(t.clone());
+        }
+        info
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let text = |key: &str, v: &Option<String>| -> Result<(), String> {
+            match v {
+                Some(v) if v.trim().is_empty() => Err(format!("host_info_override.{key} is empty")),
+                Some(v) if v.chars().count() > HOST_OVERRIDE_MAX_LEN => Err(format!(
+                    "host_info_override.{key} is longer than {HOST_OVERRIDE_MAX_LEN} characters"
+                )),
+                Some(v) if v.chars().any(char::is_control) => {
+                    Err(format!("host_info_override.{key} contains control characters"))
+                }
+                _ => Ok(()),
+            }
+        };
+        text("hostname", &self.hostname)?;
+        text("os_name", &self.os_name)?;
+        text("kernel", &self.kernel)?;
+        if let Some(h) = &self.hostname {
+            let ok = h.len() <= 253
+                && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                && !h.starts_with(['-', '.']);
+            if !ok {
+                return Err("host_info_override.hostname must be a DNS-style host name".into());
+            }
+        }
+        if let Some(ip) = &self.tailscale_ip {
+            let parsed: std::net::IpAddr = ip
+                .parse()
+                .map_err(|_| format!("host_info_override.tailscale_ip '{ip}' is not an IP address"))?;
+            let tailscale = match parsed {
+                std::net::IpAddr::V4(_) => {
+                    crabeye_proto::classify_exposure(parsed) == crabeye_proto::Exposure::Tailscale
+                }
+                // Tailscale's IPv6 range, fd7a:115c:a1e0::/48.
+                std::net::IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+            };
+            if !tailscale {
+                return Err(format!(
+                    "host_info_override.tailscale_ip '{ip}' is not a Tailscale address \
+                     (100.64.0.0/10 or fd7a:115c:a1e0::/48)"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `journalctl_path`: an absolute path, or a bare program name looked up on
+/// `PATH` (letters, digits, `.`, `_`, `+`, `-`; not starting with `-` or `.`).
+/// Relative paths with a `/` would depend on the working directory and are
+/// refused, as is anything that could read as an option.
+pub fn validate_program_path(path: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let shown = path.display();
+    if bytes.is_empty() {
+        return Err("journalctl_path is empty".into());
+    }
+    if bytes.iter().any(|b| b.is_ascii_control()) {
+        return Err(format!("journalctl_path '{}' contains control characters", shown.to_string().escape_debug()));
+    }
+    if path.is_absolute() {
+        if bytes.iter().any(|b| b.is_ascii_whitespace()) {
+            return Err(format!("journalctl_path '{shown}' contains whitespace"));
+        }
+        return Ok(());
+    }
+    let bare = bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        && !bytes.starts_with(b"-")
+        && !bytes.starts_with(b".");
+    if bare {
+        Ok(())
+    } else {
+        Err(format!(
+            "journalctl_path '{shown}' must be an absolute path or a bare program name on PATH"
+        ))
+    }
+}
+
+pub const DEFAULT_SYSTEM_BUS_PATH: &str = "/run/dbus/system_bus_socket";
+pub const DEFAULT_DOCKER_SOCKET: &str = "/var/run/docker.sock";
+pub const DEFAULT_JOURNALCTL: &str = "journalctl";
+
+fn default_journalctl_path() -> PathBuf {
+    PathBuf::from(DEFAULT_JOURNALCTL)
+}
+
+fn default_system_bus_path() -> PathBuf {
+    PathBuf::from(DEFAULT_SYSTEM_BUS_PATH)
+}
+
+fn default_docker_socket() -> PathBuf {
+    PathBuf::from(DEFAULT_DOCKER_SOCKET)
+}
+
+impl AgentConfig {
+    /// A config with every optional key at its default.
+    pub fn new(hub_url: impl Into<String>, token: impl Into<String>) -> Self {
+        Self {
+            hub_url: hub_url.into(),
+            token: token.into(),
+            system_bus_path: default_system_bus_path(),
+            user_bus_paths: Vec::new(),
+            docker_socket: default_docker_socket(),
+            extra_protected_units: Vec::new(),
+            extra_protected_containers: Vec::new(),
+            journalctl_path: default_journalctl_path(),
+            host_info_override: None,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -35,6 +204,10 @@ pub fn parse_config(text: &str) -> Result<AgentConfig, ConfigError> {
     }
     if cfg.token.trim().is_empty() {
         return Err(ConfigError::Invalid("token must not be empty".into()));
+    }
+    validate_program_path(&cfg.journalctl_path).map_err(ConfigError::Invalid)?;
+    if let Some(o) = &cfg.host_info_override {
+        o.validate().map_err(ConfigError::Invalid)?;
     }
     Ok(cfg)
 }

@@ -1,6 +1,11 @@
 import type { AuditEntry } from "../types/generated/AuditEntry";
 import type { NodeSummary } from "../types/generated/NodeSummary";
+import type { ComposeStack } from "../types/generated/ComposeStack";
+import type { DockerContainerInfo } from "../types/generated/DockerContainerInfo";
+import type { DockerSnapshot } from "../types/generated/DockerSnapshot";
 import type { ProcessInfo } from "../types/generated/ProcessInfo";
+import type { SystemdUnitInfo } from "../types/generated/SystemdUnitInfo";
+import type { SystemdUnitsSnapshot } from "../types/generated/SystemdUnitsSnapshot";
 
 export function proc(over: Partial<ProcessInfo>): ProcessInfo {
   return {
@@ -86,7 +91,7 @@ export const NODES: NodeSummary[] = [
     online: true,
     last_seen_ms: 1,
     host_info: { hostname: "agent-hub", os_name: "Omarchy Linux", kernel: "7.2.5-3-omarchy", arch: "x86_64", tailscale_ip: "100.85.184.35", cpu_count: 8 },
-    capabilities: { processes: "Restricted", systemd: "Unavailable", docker: "Unavailable", fail2ban: "Unavailable", firewall: "Unavailable", storage: "Unavailable" },
+    capabilities: { processes: "Restricted", systemd_system: "Unavailable", systemd_user: "Unavailable", docker: "Unavailable", fail2ban: "Unavailable", firewall: "Unavailable", storage: "Unavailable" },
     latest_vitals: {
       ts_unix_ms: 1,
       cpu_pct: 31.4,
@@ -125,4 +130,92 @@ export function audit(over: Partial<AuditEntry>): AuditEntry {
     result_message: "blocked: protected remote-access daemon 'tailscaled' (pid 944)",
     ...over,
   };
+}
+
+// ---- Phase 2 fixtures (shapes follow the showcase node) ----------------------
+
+/** A full 64-hex container id built from one byte. */
+export function cid(n: number): string {
+  return n.toString(16).padStart(2, "0").repeat(32);
+}
+
+export function unitInfo(over: Partial<SystemdUnitInfo>): SystemdUnitInfo {
+  return {
+    scope: { kind: "System" },
+    name: "nginx.service",
+    description: "A high performance web server",
+    load_state: "loaded",
+    active_state: "active",
+    sub_state: "running",
+    unit_file_state: "enabled",
+    main_pid: 2310,
+    active_enter_unix_ms: Date.UTC(2026, 11, 25, 3, 0, 0),
+    protected_reason: null,
+    blocked_actions: [],
+    ...over,
+  };
+}
+
+export const UNITS: SystemdUnitInfo[] = [
+  unitInfo({}),
+  unitInfo({ name: "sshd.service", description: "OpenBSD Secure Shell server", main_pid: 812, protected_reason: "remote access: stopping it could lock you out" }),
+  unitInfo({ name: "certbot.service", description: "Certbot", active_state: "failed", sub_state: "failed", unit_file_state: "static", main_pid: null, active_enter_unix_ms: null }),
+  unitInfo({ name: "apache2.service", description: "The Apache HTTP Server", active_state: "inactive", sub_state: "dead", unit_file_state: "disabled", main_pid: null, active_enter_unix_ms: null }),
+  unitInfo({ scope: { kind: "User", uid: 1000 }, name: "syncthing.service", description: "Syncthing", main_pid: 4102 }),
+  unitInfo({ scope: { kind: "User", uid: 1001 }, name: "orca.service", description: "Orca worker", main_pid: 9999 }),
+];
+
+export function unitsSnapshot(over: Partial<SystemdUnitsSnapshot> = {}): SystemdUnitsSnapshot {
+  return {
+    ts_unix_ms: 1,
+    scopes: [
+      { scope: { kind: "System" }, state: "Available", detail: null },
+      { scope: { kind: "User", uid: 1000 }, state: "Available", detail: null },
+      { scope: { kind: "User", uid: 1001 }, state: "Restricted", detail: "read-only: uid 1001 bus; actions need an agent running as uid 1001" },
+    ],
+    units: UNITS,
+    skipped_invalid_names: 0,
+    truncated: 0,
+    ...over,
+  };
+}
+
+export function container(over: Partial<DockerContainerInfo>): DockerContainerInfo {
+  return {
+    id: cid(1),
+    name: "blog-web-1",
+    image: "nginx:1.27",
+    state: "running",
+    status: "Up 3 hours (healthy)",
+    health: "healthy",
+    created_unix_ms: 1,
+    pid: 4102,
+    restart_count: 0,
+    compose_project: "blog",
+    compose_service: "web",
+    ports: [
+      { proto: "Tcp", container_port: 80, host_ip: "0.0.0.0", host_port: 8080, exposure: "Public" },
+      { proto: "Tcp", container_port: 6379, host_ip: null, host_port: null, exposure: null },
+    ],
+    protected_reason: null,
+    ...over,
+  };
+}
+
+export const CONTAINERS: DockerContainerInfo[] = [
+  container({}),
+  container({ id: cid(2), name: "blog-db-1", image: "postgres:16", compose_service: "db", pid: 2310, ports: [{ proto: "Tcp", container_port: 5432, host_ip: "127.0.0.1", host_port: 5432, exposure: "Loopback" }] }),
+  container({ id: cid(3), name: "monitoring-node-exporter-1", image: "prom/node-exporter", compose_project: "monitoring", compose_service: "node-exporter", health: null, status: "Up 3 hours", pid: 6819, ports: [], protected_reason: "label crabeye.protected=true" }),
+  container({ id: cid(4), name: "monitoring-grafana-1", image: "grafana/grafana", compose_project: "monitoring", compose_service: "grafana", pid: 1540, ports: [{ proto: "Tcp", container_port: 3000, host_ip: "100.88.12.34", host_port: 3000, exposure: "Tailscale" }] }),
+  container({ id: cid(5), name: "crabeye-hub", image: "crabeye/hub", compose_project: null, compose_service: null, health: null, status: "Up 3 hours", pid: 1, ports: [], protected_reason: "crabeye-* containers are protected" }),
+  container({ id: cid(6), name: "restic-backup", image: "restic/restic", compose_project: null, compose_service: null, state: "exited", status: "Exited (0) 2 hours ago", health: null, pid: null, ports: [] }),
+];
+
+export const STACKS: ComposeStack[] = [
+  { project: "blog", services: ["db", "web"], container_ids: [cid(2), cid(1)], running: 2, total: 2, protected_count: 0 },
+  { project: "monitoring", services: ["grafana", "node-exporter"], container_ids: [cid(4), cid(3)], running: 2, total: 2, protected_count: 1 },
+];
+
+export function dockerSnapshot(over: Partial<DockerSnapshot> = {}): DockerSnapshot {
+  return { ts_unix_ms: 1, state: "Available", detail: null, engine_version: "27.3.1", containers: CONTAINERS, stacks: STACKS, ...over };
 }

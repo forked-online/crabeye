@@ -41,7 +41,11 @@ Manage processes, per-process Linux permissions & network exposure, systemd serv
 ```bash
 scripts/demo.sh           # build, boot hub + agent + a disposable `sleep 300`, print URL/token/PID; Ctrl-C cleans up
 scripts/demo.sh --check   # same, then run the automated end-to-end checks and exit
+scripts/demo.sh --showcase           # also register a simulated VPS node (systemd + Docker + logs, no sudo)
+scripts/demo.sh --showcase --check   # showcase, then every check plus the showcase checks
 ```
+
+`--showcase` adds `vps-showcase`: a second, real `crabeye-agent` pointed at `crabeye-sim` (private D-Bus buses with a simulated systemd, a simulated Docker Engine socket and a journalctl stand-in), so the Services and Docker tabs have data on hosts without systemd or Docker. See [`docs/guides/showcase.md`](docs/guides/showcase.md).
 
 Runs unprivileged from a `mktemp -d` (SQLite DB, tokens, 0600 agent config). Open the printed `http://127.0.0.1:7474/#token=…` link, stop the `sleep 300` target from the confirmation modal, and check the Audit Log drawer.
 

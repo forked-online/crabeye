@@ -1,14 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createHubApi, type HubApi, type LiveConnection } from "./api/client";
-import { ActionConfirmModal } from "./components/ActionConfirmModal";
+import { ActionConfirmModal, type ConfirmTarget } from "./components/ActionConfirmModal";
 import { AuditLogDrawer } from "./components/AuditLogDrawer";
 import { ConnectScreen } from "./components/ConnectScreen";
+import { DockerTab } from "./components/DockerTab";
+import { LogPanel } from "./components/LogPanel";
+import { ServicesTab } from "./components/ServicesTab";
 import { FleetOverview } from "./components/FleetOverview";
 import { ProcessPermissionsTable } from "./components/ProcessPermissionsTable";
 import type { AuditEntry } from "./types/generated/AuditEntry";
 import type { NodeSummary } from "./types/generated/NodeSummary";
 import type { ProcessInfo } from "./types/generated/ProcessInfo";
-import type { Signal } from "./types/generated/Signal";
+import type { ActionRequest } from "./types/generated/ActionRequest";
+import { describeTarget, scopeLabel } from "./lib/format";
+import { StreamHub } from "./lib/streams";
+import type { LogSource } from "./types/generated/LogSource";
 import type { SocketVisibility } from "./types/generated/SocketVisibility";
 
 const TOKEN_KEY = "crabeye.uiToken";
@@ -62,6 +68,106 @@ export function App({ api: injected }: { api?: HubApi }) {
   );
 }
 
+export type TabId = "processes" | "services" | "docker" | "security" | "storage";
+
+export const TABS: { id: TabId; label: string; title: string; searchId?: string }[] = [
+  { id: "processes", label: "Processes & Permissions", title: "Process & Permissions Inspector", searchId: "proc-search" },
+  { id: "services", label: "Services", title: "Services (systemd)", searchId: "unit-search" },
+  { id: "docker", label: "Docker Stacks", title: "Docker Stacks", searchId: "container-search" },
+  { id: "security", label: "Security", title: "Security" },
+  { id: "storage", label: "Storage & SMART", title: "Storage & SMART" },
+];
+
+/**
+ * `#tab=<id>&node=<node id>` keeps the tab and the selected node across a
+ * reload. `#token=` (hand-off) is taken before this runs.
+ */
+function hashParams(): URLSearchParams {
+  return new URLSearchParams(window.location.hash.replace(/^#/, ""));
+}
+
+function tabFromHash(): TabId {
+  const t = hashParams().get("tab");
+  return TABS.find((x) => x.id === t)?.id ?? "processes";
+}
+
+function nodeFromHash(): string | null {
+  const n = hashParams().get("node");
+  return n && /^[A-Za-z0-9_-]{1,128}$/.test(n) ? n : null;
+}
+
+function writeHash(tab: TabId, nodeId: string | null) {
+  const p = new URLSearchParams({ tab });
+  if (nodeId) p.set("node", nodeId);
+  window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${p.toString()}`);
+}
+
+/** Phones (one column): the tab content sits below the fleet list. */
+function isPhoneLayout(): boolean {
+  return typeof window.matchMedia === "function" && window.matchMedia("(max-width: 960px)").matches;
+}
+
+/**
+ * Phones: after the operator picks a tab or a node, bring the tab strip and
+ * its content into view (they sit below the fleet list). Never on page load.
+ */
+function revealTabs() {
+  if (!isPhoneLayout()) return;
+  document.getElementById("node-views")?.scrollIntoView?.({ block: "start", behavior: "smooth" });
+}
+
+/** A deep-link waiting for the first process list; scrolled into view (R3-M4). */
+function LookingForPid({ pid }: { pid: number }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    ref.current?.scrollIntoView?.({ block: "center" });
+  }, []);
+  return (
+    <div className="restricted-alert" role="status" data-testid="pid-notice" ref={ref}>
+      <span>Looking for PID {pid} once the process list arrives…</span>
+    </div>
+  );
+}
+
+/** The node's own reason a Phase 2 tab can show nothing, or null. */
+function phase2Unavailable(node: NodeSummary, which: "systemd" | "docker"): string | null {
+  if (!node.online) return `This node is offline; no live ${which === "systemd" ? "unit list" : "Docker snapshot"}.`;
+  const c = node.capabilities;
+  if (!c) return null;
+  if (which === "systemd" && c.systemd_system === "Unavailable" && c.systemd_user === "Unavailable") {
+    return "systemd is not available to this node's agent (no usable system or user bus, or an agent older than Phase 2).";
+  }
+  if (which === "docker" && c.docker === "Unavailable") {
+    return "Docker is not available to this node's agent (no usable Docker socket, or an agent older than Phase 2).";
+  }
+  return null;
+}
+
+function isTyping(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  return el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.tagName === "SELECT" || el.isContentEditable;
+}
+
+interface OpenLogs {
+  nodeId: string;
+  source: LogSource;
+  title: string;
+  subtitle: string;
+}
+
+function targetKey(t: ConfirmTarget): string {
+  switch (t.kind) {
+    case "process":
+      return `p-${t.process.pid}-${t.process.start_time_ticks}`;
+    case "unit":
+      return `u-${t.unit.scope.kind === "User" ? t.unit.scope.uid : "sys"}-${t.unit.name}-${t.action}`;
+    case "container":
+      return `c-${t.container.id}-${t.action}`;
+    case "stack":
+      return `s-${t.stack.project}`;
+  }
+}
+
 interface Snapshot {
   nodeId: string;
   visibility: SocketVisibility;
@@ -75,9 +181,11 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [connected, setConnected] = useState(false);
   const [everConnected, setEverConnected] = useState(false);
+  // The socket is open but the hub has sent nothing for 8 s (hung hub, half-open connection).
+  const [silent, setSilent] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
-  const [target, setTarget] = useState<ProcessInfo | null>(null);
+  const [target, setTarget] = useState<ConfirmTarget | null>(null);
   // The node the modal was opened for, kept so the modal never depends on the live fleet list.
   const [targetNode, setTargetNode] = useState<{ id: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -90,6 +198,33 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const live = useRef<LiveConnection | null>(null);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedId;
+  // Routes Phase 2 stream frames to the tab, panel or row that holds the topic.
+  const [streams] = useState(() => new StreamHub());
+  const [tab, setTab] = useState<TabId>(tabFromHash);
+  const [logs, setLogs] = useState<OpenLogs | null>(null);
+  const [deepLink, setDeepLink] = useState<{ nodeId: string; pid: number; nonce: number } | null>(null);
+  const deepLinkNonce = useRef(0);
+  const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
+
+  // `reveal: false` when the caller scrolls to something itself (a PID
+  // deep-link scrolls to its row); two smooth scrolls race and the last wins.
+  const selectTab = useCallback((id: TabId, opts?: { reveal?: boolean }) => {
+    setTab(id);
+    writeHash(id, selectedRef.current);
+    if (opts?.reveal !== false) revealTabs();
+  }, []);
+  // The selected node lives in the hash too (a reload keeps it).
+  const hashNode = useRef<string | null>(nodeFromHash());
+  const pickInitial = useCallback((ns: NodeSummary[]) => {
+    const wanted = hashNode.current;
+    hashNode.current = null;
+    return (wanted ? ns.find((n) => n.id === wanted) : undefined)?.id ?? (ns.find((n) => n.online) ?? ns[0])?.id ?? null;
+  }, []);
+  // Shortcuts wait while an overlay (modal, audit drawer, log panel) is open.
+  const overlayOpen = useRef(false);
+  overlayOpen.current = !!target || drawerOpen || !!logs;
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
 
   const setErr = useCallback((source: "nodes" | "audit", e: unknown) => {
     setErrors((cur) => {
@@ -132,18 +267,21 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     api.listNodes().then((ns) => {
       setNodes(ns);
       setErr("nodes", null);
-      setSelectedId((cur) => cur ?? (ns.find((n) => n.online) ?? ns[0])?.id ?? null);
+      setSelectedId((cur) => cur ?? pickInitial(ns));
     }, fail("nodes"));
     refreshAudit();
     const conn = api.connect({
       onOpen: () => {
         setConnected(true);
         setEverConnected(true);
+        setSilent(false);
         // Audit events broadcast while the socket was down were missed.
         refreshAudit();
       },
+      onSilence: (s) => setSilent(s),
       onClose: () => {
         setConnected(false);
+        setSilent(false);
         // Browsers hide why a WebSocket upgrade failed; ask REST whether the token is still valid.
         api.listNodes().then(
           () => setErr("nodes", null),
@@ -154,11 +292,12 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         );
       },
       onMessage: (msg) => {
+        if (streams.dispatch(msg)) return;
         switch (msg.type) {
           case "Fleet":
             setNodes(msg.data.nodes);
             setErr("nodes", null);
-            setSelectedId((cur) => cur ?? (msg.data.nodes.find((n) => n.online) ?? msg.data.nodes[0])?.id ?? null);
+            setSelectedId((cur) => cur ?? pickInitial(msg.data.nodes));
             break;
           case "ProcessSnapshot":
             if (msg.data.node_id === selectedRef.current) {
@@ -172,11 +311,59 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       },
     });
     live.current = conn;
+    streams.attach(conn);
     return () => {
+      streams.detach(conn);
       conn.close();
       live.current = null;
     };
-  }, [api, fail, refreshAudit, setErr, signOutIf401]);
+  }, [api, fail, refreshAudit, setErr, signOutIf401, streams, pickInitial]);
+
+  // The log panel starts below the top bar on wide screens: publish its height.
+  useEffect(() => {
+    const set = () => {
+      const h = document.querySelector("header.topbar")?.getBoundingClientRect().height ?? 0;
+      document.documentElement.style.setProperty("--topbar-h", `${Math.round(h)}px`);
+    };
+    set();
+    window.addEventListener("resize", set);
+    return () => window.removeEventListener("resize", set);
+  }, []);
+
+  // Keyboard: 1-5 pick a tab, / focuses the tab's search (never while typing or under an overlay).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (overlayOpen.current || isTyping(e.target)) return;
+      if (/^[1-5]$/.test(e.key)) {
+        e.preventDefault();
+        selectTab(TABS[Number(e.key) - 1]!.id);
+      } else if (e.key === "/") {
+        const id = TABS.find((t) => t.id === tabRef.current)?.searchId;
+        const el = id ? document.getElementById(id) : null;
+        if (el) {
+          e.preventDefault();
+          el.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [selectTab]);
+
+  // On narrow screens the tab strip scrolls sideways: keep the selected tab in it (no page scroll).
+  useEffect(() => {
+    const el = tabRefs.current[tab];
+    const list = el?.parentElement;
+    if (!el || !list || list.scrollWidth <= list.clientWidth) return;
+    list.scrollLeft = el.offsetLeft - list.offsetLeft - (list.clientWidth - el.offsetWidth) / 2;
+  }, [tab, selectedId]);
+
+  // A log panel and a deep-link belong to the node they were opened for.
+  useEffect(() => {
+    setLogs((l) => (l && l.nodeId !== selectedId ? null : l));
+    setDeepLink((d) => (d && d.nodeId !== selectedId ? null : d));
+  }, [selectedId]);
 
   // One on-demand process stream: the selected node.
   useEffect(() => {
@@ -195,27 +382,34 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
 
   const node = nodes.find((n) => n.id === selectedId) ?? null;
   const online = nodes.filter((n) => n.online).length;
-  // Once the socket has dropped, everything below is the last snapshot, not live state.
-  const stale = everConnected && !connected;
+  // Once the socket has dropped, or the hub stopped answering on an open
+  // socket, everything below is the last snapshot, not live state.
+  const stale = everConnected && (!connected || silent);
+  const hubDownReason = silent && connected ? "Hub not responding" : "Hub unreachable";
   const nodeNames = Object.fromEntries(nodes.map((n) => [n.id, n.name]));
   const procs = snapshot && snapshot.nodeId === selectedId ? snapshot : null;
   const modalNodeLive = targetNode ? nodes.find((n) => n.id === targetNode.id) : undefined;
-  const modalUnavailable = stale ? "Hub unreachable" : !modalNodeLive ? "Node removed from the fleet" : modalNodeLive.online ? null : "Node offline";
+  const modalUnavailable = stale ? hubDownReason : !modalNodeLive ? "Node removed from the fleet" : modalNodeLive.online ? null : "Node offline";
 
-  async function dispatch(choice: { signal: Signal; reason: string }) {
+  async function dispatch(choice: { request: ActionRequest; reason: string }) {
     if (!target || !targetNode) return;
     setBusy(true);
     setDispatchError(null);
     try {
-      const entry = await api.submitAction(targetNode.id, {
-        request: { kind: "SignalProcess", pid: target.pid, start_time_ticks: target.start_time_ticks, signal: choice.signal },
-        reason: choice.reason,
-      });
+      const stackMembers = target.kind === "stack" ? target.members.filter((m) => !m.protected_reason).length : undefined;
+      const submission = { request: choice.request, reason: choice.reason };
+      const entry =
+        stackMembers === undefined
+          ? await api.submitAction(targetNode.id, submission)
+          : await api.submitAction(targetNode.id, submission, { stackMembers });
       setOutcome(entry);
-      if (entry.status === "succeeded") {
-        const gone = target;
+      const req = choice.request;
+      if (entry.status === "succeeded" && req.kind === "SignalProcess" && target.kind === "process") {
+        const gone = target.process;
         setSnapshot((s) => (s ? { ...s, processes: s.processes.filter((p) => !(p.pid === gone.pid && p.start_time_ticks === gone.start_time_ticks)) } : s));
-        setToast(`Audit logged + ${choice.signal} delivered to ${target.name} (#${target.pid})`);
+        setToast(`Audit logged + ${req.signal} delivered to ${gone.name} (#${gone.pid})`);
+      } else if (entry.status === "succeeded") {
+        setToast(`Audit logged + ${entry.action_type} succeeded on ${describeTarget(req)}`);
       } else {
         setToast(`Audit logged: ${entry.status.toUpperCase()} — ${entry.result_message ?? ""}`);
       }
@@ -225,9 +419,10 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
         const msg = e instanceof Error ? e.message : String(e);
         // The hub writes audit_log(pending) and dispatches before it answers, so a
         // missing reply does not mean nothing was sent: never claim that.
+        const what = choice.request.kind === "SignalProcess" ? "The signal" : "The action";
         setDispatchError(
           (e as { status?: number }).status === undefined
-            ? `No reply from the hub (${msg}). The signal may or may not have been sent; check the audit log before retrying.`
+            ? `No reply from the hub (${msg}). ${what} may or may not have been sent; check the audit log before retrying.`
             : `The hub answered with an error (${msg}). Check the audit log before retrying.`,
         );
         refreshAudit();
@@ -237,6 +432,69 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
     }
   }
 
+  /** The operator picked a node: it goes into the hash with the tab (a reload keeps both). */
+  function selectNode(id: string) {
+    setSelectedId(id);
+    writeHash(tab, id);
+    revealTabs();
+  }
+
+  function openModal(t: ConfirmTarget) {
+    // One modal at a time: never re-target it, above all mid-dispatch.
+    if (target || busy || !node) return;
+    setTargetNode({ id: node.id, name: node.name });
+    setOutcome(null);
+    setDispatchError(null);
+    setTarget(t);
+  }
+
+  /** After a failed unit/container action: close the modal and open that target's logs. */
+  function openLogsFor(t: ConfirmTarget, on: { id: string; name: string }) {
+    setTarget(null);
+    setTargetNode(null);
+    setOutcome(null);
+    setDispatchError(null);
+    setDrawerOpen(false);
+    if (t.kind === "unit") {
+      setLogs({
+        nodeId: on.id,
+        source: { kind: "Unit", unit: { scope: t.unit.scope, name: t.unit.name } },
+        title: t.unit.name,
+        subtitle: `${scopeLabel(t.unit.scope)} unit · journal · ${on.name}`,
+      });
+    } else if (t.kind === "container") {
+      setLogs({
+        nodeId: on.id,
+        source: { kind: "Container", id: t.container.id },
+        title: t.container.name,
+        subtitle: `container ${t.container.id.slice(0, 12)} · ${t.container.image} · ${on.name}`,
+      });
+    }
+  }
+
+  function showPid(pid: number) {
+    if (!selectedId) return;
+    deepLinkNonce.current += 1;
+    setDeepLink({ nodeId: selectedId, pid, nonce: deepLinkNonce.current });
+    setLogs(null);
+    selectTab("processes", { reveal: false });
+  }
+
+  function onTabKey(e: React.KeyboardEvent, i: number) {
+    let next: number | null = null;
+    if (e.key === "ArrowRight") next = (i + 1) % TABS.length;
+    else if (e.key === "ArrowLeft") next = (i - 1 + TABS.length) % TABS.length;
+    else if (e.key === "Home") next = 0;
+    else if (e.key === "End") next = TABS.length - 1;
+    if (next === null) return;
+    e.preventDefault();
+    const id = TABS[next]!.id;
+    selectTab(id);
+    tabRefs.current[id]?.focus();
+  }
+
+  const actionsDisabledReason = stale ? hubDownReason : node?.online ? null : "Node offline";
+  const tabInfo = TABS.find((t) => t.id === tab)!;
   const v = node?.latest_vitals;
   return (
     <div className="app">
@@ -247,17 +505,25 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           <div>
             <h1>Crabeye</h1>
             <span className="tagline">Tailscale Fleet Command Center · </span>
-            <span data-testid="hub-conn" role="status" className={`hub-conn ${connected ? "" : "warn"}`}>
-              {connected ? "Hub Connected" : everConnected ? "Hub Reconnecting…" : "Connecting to hub…"} ({hubLabel})
+            <span data-testid="hub-conn" role="status" className={`hub-conn ${connected && !silent ? "" : "warn"}`}>
+              {connected ? (silent ? "Hub not responding" : "Hub Connected") : everConnected ? "Hub Reconnecting…" : "Connecting to hub…"} ({hubLabel})
             </span>
           </div>
         </div>
         <div className="hdr-right">
           <span className={`pill-status ${online === 0 || stale ? "warn" : ""}`}>
             <span className="dot" />
-            {stale ? `Hub offline: last known ${online}/${nodes.length} online` : `${online}/${nodes.length} Nodes Online`}
+            {stale ? `${silent && connected ? "Hub not responding" : "Hub offline"}: last known ${online}/${nodes.length} online` : `${online}/${nodes.length} Nodes Online`}
           </span>
-          <button type="button" id="audit-btn" className="btn" onClick={() => setDrawerOpen(true)}>
+          <button
+            type="button"
+            id="audit-btn"
+            className="btn"
+            onClick={() => {
+              setLogs(null);
+              setDrawerOpen(true);
+            }}
+          >
             Audit Log ({audit.length})
           </button>
           <button type="button" className="btn" onClick={() => onSignOut(null)}>
@@ -267,7 +533,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
       </header>
 
       <div className="shell" inert={!!target}>
-        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={setSelectedId} stale={stale} loadFailed={!!errors.nodes} />
+        <FleetOverview nodes={nodes} selectedId={selectedId} onSelect={selectNode} stale={stale} loadFailed={!!errors.nodes} />
         <main>
           {/* While the hub is unreachable the header already says so: hide network failures, keep HTTP errors. */}
           {[...new Set(Object.values(errors).flatMap((e) => (e && !(stale && e.network) ? [e.msg] : [])))].map((msg) => (
@@ -277,40 +543,137 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
           ))}
           {node ? (
             <>
+              <div className="tabs" role="tablist" aria-label="Node views" id="node-views">
+                {TABS.map((t, i) => (
+                  <button
+                    key={t.id}
+                    ref={(el) => {
+                      tabRefs.current[t.id] = el;
+                    }}
+                    type="button"
+                    role="tab"
+                    id={`tab-${t.id}`}
+                    aria-label={t.label}
+                    // Only Processes stays rendered; the other panels exist while selected.
+                    aria-controls={t.id === "processes" || tab === t.id ? `panel-${t.id}` : undefined}
+                    aria-selected={tab === t.id}
+                    aria-keyshortcuts={String(i + 1)}
+                    tabIndex={tab === t.id ? 0 : -1}
+                    className={`tab ${tab === t.id ? "on" : ""}`}
+                    onClick={() => selectTab(t.id)}
+                    onKeyDown={(e) => onTabKey(e, i)}
+                  >
+                    {t.label}
+                    <kbd aria-hidden="true">{i + 1}</kbd>
+                  </button>
+                ))}
+              </div>
               <div className="node-hdr">
                 <div>
-                  <h2>{node.name} — Process &amp; Permissions Inspector</h2>
+                  <h2>
+                    {node.name} — {tabInfo.title}
+                  </h2>
                   <div className="sub">
                     {[
                       node.host_info?.tailscale_ip ?? "no Tailscale IP",
                       node.host_info ? `${node.host_info.os_name} · kernel ${node.host_info.kernel}` : null,
                       v ? `Load ${v.load_1m.toFixed(2)} · ${v.load_5m.toFixed(2)} · ${v.load_15m.toFixed(2)}` : null,
-                      stale ? "Hub disconnected: showing the last snapshot" : !everConnected ? "Waiting for the live hub connection" : node.online ? "On-demand stream active (2s)" : "Node offline",
+                      stale
+                        ? `${silent && connected ? "Hub not responding" : "Hub disconnected"}: showing the last snapshot`
+                        : !everConnected
+                          ? "Waiting for the live hub connection"
+                          : !node.online
+                            ? "Node offline"
+                            : tab === "processes"
+                              ? "On-demand stream active (2s)"
+                              : tab === "services" || tab === "docker"
+                                ? "Live while this tab is open"
+                                : null,
                     ]
                       .filter(Boolean)
                       .join(" · ")}
                   </div>
                 </div>
               </div>
-              {procs ? (
-                <>
-                  {!node.online && !stale && <div className="restricted-alert">Showing the last snapshot before the node went offline. Actions are unavailable until it reconnects.</div>}
-                  <ProcessPermissionsTable
-                    processes={procs.processes}
-                    visibility={procs.visibility}
-                    actionsDisabledReason={stale ? "Hub unreachable" : node.online ? null : "Node offline"}
-                    onStop={(p) => {
-                      // One modal at a time: never re-target it, above all mid-dispatch.
-                      if (target || busy) return;
-                      setTargetNode({ id: node.id, name: node.name });
-                      setOutcome(null);
-                      setDispatchError(null);
-                      setTarget(p);
+
+              {/* Processes stays mounted (its stream follows the selected node) so filters survive tab switches. */}
+              <div role="tabpanel" id="panel-processes" aria-labelledby="tab-processes" hidden={tab !== "processes"} className="tabpanel">
+                {procs ? (
+                  <>
+                    {!node.online && !stale && <div className="restricted-alert">Showing the last snapshot before the node went offline. Actions are unavailable until it reconnects.</div>}
+                    <ProcessPermissionsTable
+                      processes={procs.processes}
+                      visibility={procs.visibility}
+                      actionsDisabledReason={actionsDisabledReason}
+                      deepLink={deepLink && deepLink.nodeId === node.id ? deepLink : null}
+                      onDeepLinkDone={() => setDeepLink(null)}
+                      onStop={(p) => openModal({ kind: "process", process: p })}
+                    />
+                  </>
+                ) : (
+                  <>
+                    {deepLink && deepLink.nodeId === node.id && <LookingForPid key={deepLink.nonce} pid={deepLink.pid} />}
+                    <div className="empty">{node.online ? "Waiting for the first process snapshot from the agent…" : "This node is offline; no live process stream."}</div>
+                  </>
+                )}
+              </div>
+              {tab === "services" && (
+                <div role="tabpanel" id="panel-services" aria-labelledby="tab-services" className="tabpanel">
+                  <ServicesTab
+                    key={node.id}
+                    nodeId={node.id}
+                    streams={streams}
+                    actionsDisabledReason={actionsDisabledReason}
+                    unavailable={phase2Unavailable(node, "systemd")}
+                    onAction={(unit, action, readOnly) => openModal({ kind: "unit", unit, action, readOnly })}
+                    onOpenLogs={(u) => {
+                      setDrawerOpen(false);
+                      setLogs({
+                        nodeId: node.id,
+                        source: { kind: "Unit", unit: { scope: u.scope, name: u.name } },
+                        title: u.name,
+                        subtitle: `${scopeLabel(u.scope)} unit · journal · ${node.name}`,
+                      });
                     }}
+                    onPid={showPid}
                   />
-                </>
-              ) : (
-                <div className="empty">{node.online ? "Waiting for the first process snapshot from the agent…" : "This node is offline; no live process stream."}</div>
+                </div>
+              )}
+              {tab === "docker" && (
+                <div role="tabpanel" id="panel-docker" aria-labelledby="tab-docker" className="tabpanel">
+                  <DockerTab
+                    key={node.id}
+                    nodeId={node.id}
+                    streams={streams}
+                    actionsDisabledReason={actionsDisabledReason}
+                    unavailable={phase2Unavailable(node, "docker")}
+                    onAction={(container, action) => openModal({ kind: "container", container, action })}
+                    onStackRestart={(stack, members) => openModal({ kind: "stack", stack, members })}
+                    onOpenLogs={(c) => {
+                      setDrawerOpen(false);
+                      setLogs({
+                        nodeId: node.id,
+                        source: { kind: "Container", id: c.id },
+                        title: c.name,
+                        subtitle: `container ${c.id.slice(0, 12)} · ${c.image} · ${node.name}`,
+                      });
+                    }}
+                    onPid={showPid}
+                  />
+                </div>
+              )}
+              {(tab === "security" || tab === "storage") && (
+                <div role="tabpanel" id={`panel-${tab}`} aria-labelledby={`tab-${tab}`} className="tabpanel">
+                  <div className="phase-empty" data-testid={`tab-empty-${tab}`}>
+                    <h3>{tab === "security" ? "Security arrives in a later phase" : "Storage & SMART arrives in a later phase"}</h3>
+                    <p>
+                      {tab === "security"
+                        ? "Fail2ban jails and bans, firewall rules (nftables/ufw) and guarded changes with automatic rollback come in Phase 3."
+                        : "Disks, filesystems, Btrfs/ext4 usage and SMART health come in Phase 4."}
+                    </p>
+                    <p className="dim">This node reports {tab === "security" ? `fail2ban: ${node.capabilities?.fail2ban ?? "unknown"}, firewall: ${node.capabilities?.firewall ?? "unknown"}` : `storage: ${node.capabilities?.storage ?? "unknown"}`}.</p>
+                  </div>
+                </div>
               )}
             </>
           ) : (
@@ -321,14 +684,15 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
 
       {target && targetNode && (
         <ActionConfirmModal
-          key={`${target.pid}-${target.start_time_ticks}`}
+          key={targetKey(target)}
           nodeName={targetNode.name}
-          process={target}
+          target={target}
           busy={busy}
           outcome={outcome}
           error={dispatchError}
           unavailableReason={modalUnavailable}
-          focusFallback={() => document.getElementById("proc-search") ?? document.getElementById("audit-btn")}
+          focusFallback={() => (tabInfo.searchId ? document.getElementById(tabInfo.searchId) : null) ?? document.getElementById("audit-btn")}
+          onOpenLogs={target.kind === "unit" || target.kind === "container" ? () => openLogsFor(target, targetNode) : undefined}
           onConfirm={dispatch}
           onClose={() => {
             setTarget(null);
@@ -336,6 +700,19 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
             setOutcome(null);
             setDispatchError(null);
           }}
+        />
+      )}
+      {logs && (
+        <LogPanel
+          key={`${logs.nodeId}-${JSON.stringify(logs.source)}`}
+          nodeId={logs.nodeId}
+          streams={streams}
+          source={logs.source}
+          title={logs.title}
+          subtitle={logs.subtitle}
+          blocked={!!target}
+          staleReason={stale ? hubDownReason : null}
+          onClose={() => setLogs(null)}
         />
       )}
       <AuditLogDrawer open={drawerOpen} blocked={!!target} entries={audit} nodeNames={nodeNames} onClose={closeDrawer} />

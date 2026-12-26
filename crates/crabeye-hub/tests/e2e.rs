@@ -248,13 +248,27 @@ async fn audit(hub: &Hub) -> Vec<AuditEntry> {
         .expect("json")
 }
 
+/// A single-use `/ws/ui` ticket (the UI token itself never goes in a URL).
+async fn ws_ticket(hub: &Hub) -> String {
+    let t: crabeye_proto::WsTicket = reqwest::Client::new()
+        .post(hub.http("/api/ws-ticket"))
+        .bearer_auth(&hub.ui_token)
+        .send()
+        .await
+        .expect("POST /api/ws-ticket")
+        .error_for_status()
+        .expect("200")
+        .json()
+        .await
+        .expect("json");
+    t.ticket
+}
+
 async fn ui_connect(hub: &Hub) -> Ws {
-    ws_connect(
-        &format!("ws://{}/ws/ui?token={}", hub.addr, hub.ui_token),
-        None,
-    )
-    .await
-    .expect("ui connect")
+    let ticket = ws_ticket(hub).await;
+    ws_connect(&format!("ws://{}/ws/ui?ticket={ticket}", hub.addr), None)
+        .await
+        .expect("ui connect")
 }
 
 // ---- 1. auth ----------------------------------------------------------------
@@ -352,9 +366,21 @@ async fn database_fault_during_auth_is_503_not_401() {
         .expect("send")
         .status();
     assert_eq!(st.as_u16(), 503);
-    let ui_ws = format!("ws://{}/ws/ui?token={}", hub.addr, hub.ui_token);
-    let err = ws_connect(&ui_ws, None).await.expect_err("ui ws refused");
+    // Non-browser clients authenticate /ws/ui with the bearer header.
+    let ui_ws = format!("ws://{}/ws/ui", hub.addr);
+    let err = ws_connect(&ui_ws, Some(&hub.ui_token))
+        .await
+        .expect_err("ui ws refused");
     assert_eq!(http_status(err), 503);
+    // Issuing a ticket authenticates the token too: 503, not 401.
+    let st = c
+        .post(hub.http("/api/ws-ticket"))
+        .bearer_auth(&hub.ui_token)
+        .send()
+        .await
+        .expect("send")
+        .status();
+    assert_eq!(st.as_u16(), 503);
     let err = ws_connect(&hub.agent_url(), Some(&hub.agent_token))
         .await
         .expect_err("agent ws refused");
@@ -419,6 +445,34 @@ async fn fleet_database_fault_never_pushes_an_empty_fleet_to_ui_sockets() {
             None => break,
         }
     }
+}
+
+#[tokio::test]
+async fn a_ui_socket_hears_a_heartbeat_every_tick_while_the_fleet_cannot_be_read() {
+    let hub = start_hub_with(HubOptions {
+        fleet_push_every: Duration::from_millis(100),
+        ..HubOptions::default()
+    })
+    .await;
+    let mut ui = ui_connect(&hub).await;
+    let first: UiServerMessage = recv(&mut ui, Duration::from_secs(5)).await.expect("fleet");
+    assert!(matches!(first, UiServerMessage::Fleet { .. }));
+    let raw = rusqlite::Connection::open(hub._dir.path().join("hub.db")).expect("raw db");
+    raw.execute_batch("DROP TABLE vitals_samples; DROP TABLE audit_log; DROP TABLE nodes;")
+        .expect("break schema");
+    let mut beats = 0;
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match recv::<UiServerMessage>(&mut ui, left).await {
+            Some(UiServerMessage::Heartbeat { ts_unix_ms }) => {
+                assert!(ts_unix_ms > 0);
+                beats += 1;
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert!(beats >= 5, "{beats} heartbeats in 1.2 s at a 100 ms tick");
 }
 
 #[tokio::test]
@@ -553,6 +607,7 @@ async fn audit_pending_is_written_before_dispatch() {
             status: ActionStatus::Denied,
             message: "blocked: protected remote-access daemon 'sshd' (pid 812)".into(),
             finished_at_ms: 5,
+            report: None,
         }),
     )
     .await;
@@ -745,12 +800,13 @@ fn start_ticks(pid: u32) -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn real_agent_full_flow() {
     let hub = start_hub().await;
-    let cfg = AgentConfig {
-        hub_url: hub.agent_url(),
-        token: hub.agent_token.clone(),
-    };
+    let mut cfg = AgentConfig::new(hub.agent_url(), hub.agent_token.clone());
+    // Never the host's system bus or Docker socket in tests: missing temp paths.
+    cfg.system_bus_path = hub._dir.path().join("no-system-bus");
+    cfg.docker_socket = hub._dir.path().join("no-docker.sock");
+    let rt = AgentRuntime::for_config(&cfg);
     let (stop_agent, agent_stopped) = oneshot::channel::<()>();
-    let agent = tokio::spawn(run_forever(cfg, AgentRuntime::host(), async {
+    let agent = tokio::spawn(run_forever(cfg, rt, async {
         let _ = agent_stopped.await;
     }));
 

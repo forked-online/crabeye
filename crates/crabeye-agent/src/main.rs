@@ -40,7 +40,8 @@ async fn main() -> Result<()> {
         std::process::id(),
         cfg.hub_url
     );
-    run_forever(cfg, AgentRuntime::host(), shutdown_signal()).await;
+    let rt = AgentRuntime::for_config(&cfg);
+    run_forever(cfg, rt, shutdown_signal()).await;
     Ok(())
 }
 

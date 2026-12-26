@@ -15,14 +15,20 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use crabeye_proto::{
-    decode, encode, AgentMessage, HubMessage, ModuleState, NodeCapabilities, MAX_WS_FRAME_BYTES,
+    decode, encode, AgentMessage, HostInfo, HubMessage, ModuleState, NodeCapabilities, MAX_WS_FRAME_BYTES,
     PROTOCOL_VERSION,
 };
 
 use crate::actions::{now_unix_ms, ActionRunner, NixSignalSender, SignalGuard};
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, HostInfoOverride};
+use crate::docker::{DockerActionHandler, DockerModule, DockerSettings};
 use crate::procfs::vitals::VitalsSampler;
 use crate::procfs::{ProcFs, ProcessCollector, SelfIdentity};
+use crate::streams::{LatestLane, Lanes, StreamContext, TopicManager, STREAM_LANE_CAPACITY};
+use crate::systemd::{SystemdActionHandler, SystemdModule, SystemdSettings};
+
+/// How often bus/socket probes re-run (a `CapabilitiesChanged` goes out on change).
+pub const REPROBE_EVERY: Duration = Duration::from_secs(30);
 
 /// Everything a session needs besides the config.
 #[derive(Clone)]
@@ -31,20 +37,84 @@ pub struct AgentRuntime {
     pub me: SelfIdentity,
     pub runner: Arc<ActionRunner>,
     pub heartbeat_every: Duration,
+    pub systemd: Option<Arc<SystemdModule>>,
+    pub docker: Option<Arc<DockerModule>>,
+    pub streams: Arc<StreamContext>,
+    pub reprobe_every: Duration,
+    /// Shown instead of the probed host identity (config `[host_info_override]`).
+    pub host_info_override: Option<HostInfoOverride>,
 }
 
 impl AgentRuntime {
-    /// Real host `/proc`, real `kill(2)`.
+    /// Real host `/proc`, real `kill(2)`, the default bus and Docker paths.
     pub fn host() -> Self {
+        Self::for_config(&AgentConfig::new("ws://127.0.0.1:7474/ws/agent", "unused"))
+    }
+
+    /// Real host `/proc` and `kill(2)`; systemd and Docker at the paths in `cfg`.
+    pub fn for_config(cfg: &AgentConfig) -> Self {
+        let systemd = Arc::new(SystemdModule::new(SystemdSettings::from_config(cfg)));
+        let docker = Arc::new(DockerModule::new(DockerSettings::from_config(cfg)));
+        let mut rt = Self::with_modules(Some(systemd.clone()), Some(docker.clone()));
+        let mut streams = StreamContext::new(Some(systemd), Some(docker));
+        streams.journalctl = cfg.journalctl_path.clone().into_os_string();
+        rt.streams = Arc::new(streams);
+        rt.host_info_override = cfg.host_info_override.clone();
+        rt
+    }
+
+    /// Real `/proc` and `kill(2)` with the given modules (tests pass fakes).
+    pub fn with_modules(
+        systemd: Option<Arc<SystemdModule>>,
+        docker: Option<Arc<DockerModule>>,
+    ) -> Self {
         let fs = ProcFs::host();
         let me = SelfIdentity::current();
         let guard = SignalGuard::new(fs.clone(), me, NixSignalSender);
+        let mut runner = ActionRunner::new(vec![Box::new(guard)]);
+        if let Some(s) = &systemd {
+            runner = runner.with_async(Arc::new(SystemdActionHandler::new(s.clone())));
+        }
+        if let Some(d) = &docker {
+            runner = runner.with_async(Arc::new(DockerActionHandler::new(d.clone())));
+        }
         Self {
             fs,
             me,
-            runner: Arc::new(ActionRunner::new(vec![Box::new(guard)])),
+            runner: Arc::new(runner),
             heartbeat_every: Duration::from_secs(10),
+            streams: Arc::new(StreamContext::new(systemd.clone(), docker.clone())),
+            systemd,
+            docker,
+            reprobe_every: REPROBE_EVERY,
+            host_info_override: None,
         }
+    }
+
+    /// The host identity sent in `Hello` (probed, then the config override).
+    pub fn host_info(&self) -> HostInfo {
+        let info = self.fs.host_info();
+        match &self.host_info_override {
+            Some(o) => o.apply(info),
+            None => info,
+        }
+    }
+
+    /// Probe every module now and build the capability set.
+    pub async fn probe_capabilities(&self) -> NodeCapabilities {
+        let processes = self.process_module_state();
+        let (sys, user) = match &self.systemd {
+            Some(s) => {
+                s.probe().await;
+                s.capabilities().await
+            }
+            None => (ModuleState::Unavailable, ModuleState::Unavailable),
+        };
+        let docker = match &self.docker {
+            Some(d) => d.probe().await.0,
+            None => ModuleState::Unavailable,
+        };
+        NodeCapabilities::phase2(processes, sys, user, docker)
     }
 
     /// `Restricted` when other users' `fd/` tables are unreadable (no CAP_DAC_READ_SEARCH).
@@ -115,15 +185,16 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
     let (mut sink, mut stream) = ws.split();
 
     // Hello -> Welcome.
-    let fs = rt.fs.clone();
-    let host_info = tokio::task::spawn_blocking(move || fs.host_info())
+    let rt_info = rt.clone();
+    let host_info = tokio::task::spawn_blocking(move || rt_info.host_info())
         .await
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
+    let capabilities = rt.probe_capabilities().await;
     let hello = AgentMessage::Hello {
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
         protocol_version: PROTOCOL_VERSION,
         host_info,
-        capabilities: NodeCapabilities::phase1(rt.process_module_state()),
+        capabilities,
     };
     sink.send(text(&hello)?)
         .await
@@ -138,19 +209,39 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
         _ => return Err(ClientError::Protocol("no Welcome from hub".into())),
     };
 
-    // Writer task: everything outbound goes through one channel.
+    // Writer task: two lanes. The unbounded lane (vitals, heartbeats,
+    // snapshots, results) goes first; the bounded lane carries log batches and
+    // stats, so a slow hub fills the agent's log rings instead of its memory.
+    // Unit and Docker snapshots go through a latest-only lane between the two.
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<AgentMessage>();
+    let (stream_tx, mut stream_rx) = mpsc::channel::<AgentMessage>(STREAM_LANE_CAPACITY);
+    let latest = LatestLane::new();
+    let writer_latest = latest.clone();
     let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let frame = match text(&msg) {
-                Ok(frame) => frame,
-                Err(e) => {
-                    tracing::warn!("could not encode agent frame: {e}");
-                    continue;
-                }
+        'write: loop {
+            let next: Vec<AgentMessage> = tokio::select! {
+                biased;
+                m = out_rx.recv() => match m {
+                    Some(m) => vec![m],
+                    None => break,
+                },
+                () = writer_latest.ready() => writer_latest.take(),
+                m = stream_rx.recv() => match m {
+                    Some(m) => vec![m],
+                    None => break,
+                },
             };
-            if sink.send(frame).await.is_err() {
-                break;
+            for msg in next {
+                let frame = match text(&msg) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        tracing::warn!("could not encode agent frame: {e}");
+                        continue;
+                    }
+                };
+                if sink.send(frame).await.is_err() {
+                    break 'write;
+                }
             }
         }
         let _ = sink.close().await;
@@ -161,6 +252,18 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
     let mut vitals_tick = ticker(vitals_every);
     let mut hb_tick = ticker(rt.heartbeat_every);
     let mut proc_tick: Option<Interval> = None;
+    let mut topics = TopicManager::with_latest(
+        rt.streams.clone(),
+        Lanes {
+            out: out_tx.clone(),
+            stream: stream_tx.clone(),
+        },
+        latest,
+    );
+    drop(stream_tx);
+    let mut reprobe_tick = ticker(rt.reprobe_every);
+    reprobe_tick.reset();
+    let last_caps = Arc::new(tokio::sync::Mutex::new(capabilities));
 
     let snapshot = |collector: Arc<Mutex<ProcessCollector>>,
                     tx: mpsc::UnboundedSender<AgentMessage>| {
@@ -196,6 +299,24 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
             _ = tick_opt(&mut proc_tick) => {
                 snapshot(collector.clone(), out_tx.clone());
             }
+            _ = reprobe_tick.tick() => {
+                // One re-probe at a time: a slow bus skips ticks instead of
+                // piling up probes behind it.
+                match last_caps.clone().try_lock_owned() {
+                    Ok(mut last) => {
+                        let rt = rt.clone();
+                        let tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            let now = rt.probe_capabilities().await;
+                            if now != *last {
+                                *last = now;
+                                let _ = tx.send(AgentMessage::CapabilitiesChanged { capabilities: now });
+                            }
+                        });
+                    }
+                    Err(_) => tracing::debug!("capability re-probe still running; tick skipped"),
+                }
+            }
             incoming = stream.next() => {
                 let t = match incoming {
                     Some(Ok(Message::Text(t))) => t,
@@ -215,8 +336,8 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                     Ok(HubMessage::ExecuteAction { action_id, request }) => {
                         let runner = rt.runner.clone();
                         let tx = out_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            let result = runner.execute(&action_id, &request);
+                        tokio::spawn(async move {
+                            let result = runner.run(action_id, request).await;
                             tracing::info!(action_id = %result.action_id, status = ?result.status, "{}", result.message);
                             if tx.send(AgentMessage::ActionResult(result)).is_err() {
                                 tracing::warn!("hub connection closed before the action result could be sent; the hub times the action out");
@@ -224,11 +345,16 @@ pub async fn run_session(cfg: &AgentConfig, rt: &AgentRuntime) -> Result<Session
                         });
                     }
                     Ok(HubMessage::Welcome { .. }) => {}
+                    Ok(HubMessage::SetStream { topic, enabled }) => {
+                        tracing::debug!(?topic, enabled, "stream topic");
+                        topics.set(topic, enabled);
+                    }
                     Err(e) => break Err(ClientError::Protocol(e.to_string())),
                 }
             }
         }
     };
+    drop(topics);
     drop(out_tx);
     writer.abort();
     end

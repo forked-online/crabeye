@@ -2,7 +2,10 @@
 
 pub mod actions;
 pub mod config;
+pub mod docker;
 pub mod procfs;
+pub mod streams;
+pub mod systemd;
 pub mod ws_client;
 
 pub use crabeye_proto::{PROTECTED_DAEMONS, PROTOCOL_VERSION};

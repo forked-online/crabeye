@@ -139,7 +139,7 @@ tr:hover td { background: rgba(56, 189, 248, 0.04); }
 .drawer-hdr { padding: 16px 18px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
 .drawer-hdr h3 { margin: 0; font: 700 16px var(--display); }
 .drawer-body { padding: 14px 18px; overflow: auto; display: flex; flex-direction: column; gap: 10px; }
-.audit-item { background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; font-size: 12px; }
+.audit-item { overflow-wrap: anywhere; background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px; font-size: 12px; }
 .audit-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-family: var(--mono); }
 .audit-reason { color: var(--muted); margin-top: 3px; }
 .audit-msg { color: var(--dim); font-family: var(--mono); font-size: 11px; margin-top: 3px; }
@@ -163,7 +163,7 @@ tr:hover td { background: rgba(56, 189, 248, 0.04); }
 .field-hint { font-size: 11px; color: var(--dim); }
 .skip-note { margin-top: 6px; color: var(--amber); }
 .field input::placeholder { color: var(--dim); opacity: 0.8; }
-.toast { position: fixed; bottom: 18px; right: 18px; background: var(--surface-2); border: 1px solid var(--emerald); color: var(--ink); padding: 10px 14px; border-radius: 10px; font-size: 12.5px; display: none; z-index: 60; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); }
+.toast { position: fixed; bottom: 18px; right: 18px; max-width: calc(100vw - 36px); overflow-wrap: anywhere; background: var(--surface-2); border: 1px solid var(--emerald); color: var(--ink); padding: 10px 14px; border-radius: 10px; font-size: 12.5px; display: none; z-index: 60; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5); }
 .toast.show { display: block; }
 
 

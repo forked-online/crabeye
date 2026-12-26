@@ -52,8 +52,7 @@ pub struct HubOptions {
     pub vitals_persist_every_ms: i64,
     pub fleet_push_every: Duration,
     pub vitals_retention_ms: i64,
-    /// Firewall apply / confirm / rollback (snapshot + apply + verify, or
-    /// a rollback with its retries).
+    /// Firewall apply / confirm / rollback ([`firewall_action_timeout`]).
     pub action_timeout_firewall: Duration,
     /// The hub's own addresses (its bound address, `--public-ip`): passed
     /// with every security action and never banned or denied.
@@ -82,7 +81,7 @@ impl Default for HubOptions {
             vitals_persist_every_ms: 10_000,
             fleet_push_every: Duration::from_secs(2),
             vitals_retention_ms: 7 * 24 * 60 * 60 * 1000,
-            action_timeout_firewall: Duration::from_secs(30),
+            action_timeout_firewall: firewall_action_timeout(),
             hub_ips: Vec::new(),
             shutdown_grace: Duration::from_secs(10),
         }
@@ -100,6 +99,18 @@ pub fn stack_action_timeout(opts: &HubOptions, members: Option<usize>) -> Durati
         .action_timeout_stack_per_member
         .saturating_mul(u32::try_from(n).unwrap_or(u32::MAX));
     scaled.max(floor).min(opts.action_timeout_stack_max.max(floor))
+}
+
+/// How long the hub waits for a firewall action's verdict (P3-M1): the
+/// agent may run two helper calls (status for its guard, then the apply),
+/// each up to its wait plus the kill grace, and after an apply without an
+/// answer read the helper's records; plus a margin. 70 s with the defaults.
+pub fn firewall_action_timeout() -> Duration {
+    use crabeye_proto::sec_helper::{
+        SEC_HELPER_KILL_GRACE_MS, SEC_HELPER_RECONCILE_TIMEOUT_MS, SEC_HELPER_TIMEOUT_MS,
+    };
+    let per_call = SEC_HELPER_TIMEOUT_MS + SEC_HELPER_KILL_GRACE_MS;
+    Duration::from_millis(2 * per_call + SEC_HELPER_RECONCILE_TIMEOUT_MS + 6_000)
 }
 
 /// The audit message of a row the startup sweep finalizes (R4-L1).

@@ -167,7 +167,7 @@ pub struct SecurityModule {
 fn state_of(e: &CallError) -> ModuleState {
     match e {
         CallError::Unavailable(_) => ModuleState::Unavailable,
-        CallError::Restricted(_) => ModuleState::Restricted,
+        CallError::Restricted(_) | CallError::NoAnswer(_) => ModuleState::Restricted,
         CallError::Helper(h) if h.kind == HelperErrorKind::Restricted => ModuleState::Restricted,
         CallError::Helper(_) => ModuleState::Unavailable,
     }
@@ -301,6 +301,9 @@ impl SecurityModule {
             Ok(s) => s,
             Err(e) => FirewallStatus::unavailable(state_of(&e), e.message()),
         };
+        // The helper's own view settles what the switch does not know
+        // (P3-B1: an adopted or unknown apply; G2-L1: the sweeper's word).
+        self.deadman.reconcile(&firewall).await;
         let processes = self.processes().await;
         Self::union_ssh(&mut firewall, &Self::sshd_ports(&processes));
         if let Some(p) = self.deadman.current().await {

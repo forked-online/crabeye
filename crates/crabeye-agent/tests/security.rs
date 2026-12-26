@@ -479,6 +479,14 @@ async fn a_failed_apply_is_a_failed_verdict_with_its_resolution() {
     }));
     let v = deadman(fake).apply(ID, allow(8443), ProtectedIps::default()).await;
     assert_eq!((v.status, v.message.as_str()), (ActionStatus::Failed, "helper did not answer"));
+    // No answer at all (P3-B1): the helper's records decide; none here.
+    let fake = Fake::with(Box::new(|op, _| match op {
+        HelperOp::FirewallApply { .. } => Some(Err(CallError::NoAnswer("helper did not answer".into()))),
+        _ => None,
+    }));
+    let v = deadman(fake).apply(ID, allow(8443), ProtectedIps::default()).await;
+    assert_eq!(v.status, ActionStatus::Failed);
+    assert!(v.message.starts_with("helper did not answer") && v.message.contains("nothing was applied"), "{v:?}");
 }
 
 fn hub_protected() -> ProtectedIps {
@@ -776,7 +784,7 @@ async fn jail_settings_are_cached_a_few_jails_per_snapshot_and_refreshed_after_w
 // ---- P3-B1: applies without a definitive answer, reconciliation ----------
 
 fn timed_out() -> CallError {
-    CallError::Restricted("helper did not answer within 25 s".into())
+    CallError::NoAnswer("helper did not answer within 25 s".into())
 }
 
 #[tokio::test(start_paused = true)]

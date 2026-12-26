@@ -19,7 +19,8 @@ use tokio::time::Instant;
 use crabeye_proto::sec_helper::{HelperErrorKind, HelperOp, HelperResult, RollbackCause};
 use crabeye_proto::{
     ActionReport, ActionStatus, AgentMessage, ChangeId, FirewallChange, FirewallChangeOutcome,
-    FirewallChangeResolution, PendingFirewallChange, ProtectedIps, FIREWALL_PENDING_RESYNC_MS,
+    FirewallChangeResolution, FirewallStatus, ModuleState, PendingFirewallChange, ProtectedIps,
+    FIREWALL_PENDING_RESYNC_MS,
 };
 
 use super::helper::{CallError, SecHelper};
@@ -33,6 +34,13 @@ pub const ROLLBACK_RETRY_DELAYS: [Duration; 3] =
 pub const RESUME_SESSION_GRACE: Duration = Duration::from_secs(10);
 /// Resolutions remembered for "too late" answers.
 const RECENT_KEEP: usize = 32;
+/// The read of the helper's records after an apply without an answer.
+pub const RECONCILE_TIMEOUT: Duration = Duration::from_millis(crabeye_proto::sec_helper::SEC_HELPER_RECONCILE_TIMEOUT_MS);
+/// How long a reconcile waits for the switch before leaving it to the next snapshot.
+const RECONCILE_LOCK_WAIT: Duration = Duration::from_millis(200);
+/// No new rollback attempt starts this long after the first one (each
+/// attempt may take the helper's whole wait).
+pub const ROLLBACK_BUDGET: Duration = Duration::from_secs(40);
 
 struct Active {
     pending: PendingFirewallChange,
@@ -56,6 +64,9 @@ struct State {
     active: Option<Active>,
     unacked: Vec<FirewallChangeResolution>,
     recent: VecDeque<FirewallChangeResolution>,
+    /// An apply whose outcome the helper could not tell (P3-B1): new
+    /// changes are refused until a reconcile settles it.
+    uncertain: Option<ChangeId>,
 }
 
 type Outbox = Option<(u64, mpsc::UnboundedSender<AgentMessage>)>;
@@ -199,19 +210,14 @@ impl DeadMan {
     /// End the active change with `res`: stop its timers, remember the
     /// resolution until acked, tell the hub.
     fn finish_locked(&self, st: &mut State, res: FirewallChangeResolution) {
-        if let Some(a) = st.active.take() {
-            for t in a.tasks {
-                t.abort();
+        if st.active.as_ref().is_some_and(|a| a.pending.change_id == res.change_id) {
+            if let Some(a) = st.active.take() {
+                for t in a.tasks {
+                    t.abort();
+                }
             }
         }
-        st.unacked.retain(|r| r.change_id != res.change_id);
-        st.unacked.push(res.clone());
-        st.recent.retain(|r| r.change_id != res.change_id);
-        st.recent.push_back(res.clone());
-        while st.recent.len() > RECENT_KEEP {
-            st.recent.pop_front();
-        }
-        self.send(AgentMessage::FirewallResolved(res));
+        self.remember(st, res);
         self.changed.notify_one();
     }
 
@@ -223,9 +229,14 @@ impl DeadMan {
             .map(|a| a.pending.change.clone())
             .or_else(|| st.recent.iter().find(|r| &r.change_id == id).map(|r| r.change.clone()));
         let mut last = String::new();
+        let started = Instant::now();
         for attempt in 0..=ROLLBACK_RETRY_DELAYS.len() {
             if attempt > 0 {
-                tokio::time::sleep(ROLLBACK_RETRY_DELAYS[attempt - 1]).await;
+                let delay = ROLLBACK_RETRY_DELAYS[attempt - 1];
+                if started.elapsed() + delay > ROLLBACK_BUDGET {
+                    break;
+                }
+                tokio::time::sleep(delay).await;
             }
             match self.helper.call(HelperOp::FirewallRollback { change_id: id.clone(), cause }).await {
                 Ok(HelperResult::Resolved(r)) => {
@@ -298,6 +309,12 @@ impl DeadMan {
                 a.pending.change_id
             ));
         }
+        if let Some(u) = &st.uncertain {
+            return Verdict::denied(format!(
+                "the outcome of firewall change {u} is not known yet (the helper did not answer); \
+                 the agent keeps checking and rolls it back if it was applied"
+            ));
+        }
         let timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
         let answer = self
             .helper
@@ -310,28 +327,10 @@ impl DeadMan {
             })
             .await;
         let verdict = match answer {
-            Ok(HelperResult::Applied(p)) => {
-                let left = Duration::from_millis(p.remaining_ms.min(timeout_ms));
-                let deadline = Instant::now() + left;
-                let tasks = self.start_tasks(&change_id, deadline, false);
-                let active = Active {
-                    pending: p,
-                    deadline,
-                    session: self.session(),
-                    tasks,
-                };
-                let fresh = active.fresh();
-                st.active = Some(active);
-                self.send(AgentMessage::FirewallPending(fresh.clone()));
-                Verdict {
-                    status: ActionStatus::Pending,
-                    message: format!(
-                        "applied; confirm connectivity within {} s or it rolls back",
-                        left.as_secs()
-                    ),
-                    report: Some(ActionReport::FirewallPending(fresh)),
-                }
-            }
+            Ok(HelperResult::Applied(p)) => self.activate(&mut st, p, false),
+            // P3-B1: the helper ran but gave no answer (timeout, killed, no
+            // JSON): it may have applied the change. Its records decide.
+            Err(CallError::NoAnswer(why)) => self.settle_unknown_apply(&mut st, &change_id, &why).await,
             Ok(HelperResult::Resolved(r)) => {
                 Verdict::failed(r.message.clone()).with_report(ActionReport::FirewallResolution(r))
             }
@@ -341,6 +340,170 @@ impl DeadMan {
         };
         self.changed.notify_one();
         verdict
+    }
+
+    /// Make `p` the active change (timer, countdown resync, countdown sent)
+    /// and answer `pending` with its report. `adopt`: no hub session bound
+    /// yet (after a restart).
+    fn activate(self: &Arc<Self>, st: &mut State, p: PendingFirewallChange, adopt: bool) -> Verdict {
+        let timeout_ms = u64::try_from(self.timeout.as_millis()).unwrap_or(u64::MAX);
+        let left = Duration::from_millis(p.remaining_ms.min(timeout_ms));
+        let deadline = Instant::now() + left;
+        let id = p.change_id.clone();
+        let session = self.session();
+        let tasks = self.start_tasks(&id, deadline, adopt && session.is_none());
+        let active = Active {
+            pending: p,
+            deadline,
+            session,
+            tasks,
+        };
+        let fresh = active.fresh();
+        st.active = Some(active);
+        if st.uncertain.as_ref() == Some(&id) {
+            st.uncertain = None;
+        }
+        self.send(AgentMessage::FirewallPending(fresh.clone()));
+        Verdict {
+            status: ActionStatus::Pending,
+            message: format!(
+                "applied; confirm connectivity within {} or it rolls back",
+                super::helper::human(left)
+            ),
+            report: Some(ActionReport::FirewallPending(fresh)),
+        }
+    }
+
+    async fn pending_list(&self) -> Result<(Vec<PendingFirewallChange>, Vec<FirewallChangeResolution>), String> {
+        match tokio::time::timeout(RECONCILE_TIMEOUT, self.helper.call(HelperOp::FirewallPendingList)).await {
+            Ok(Ok(HelperResult::PendingList { pending, resolved })) => Ok((pending, resolved)),
+            Ok(Ok(other)) => Err(format!("unexpected helper answer {other:?}")),
+            Ok(Err(e)) => Err(e.message()),
+            Err(_) => Err("the helper's records could not be read in time".into()),
+        }
+    }
+
+    /// An apply without an answer: adopt the helper's record of it, report
+    /// its resolution, or (no trace) a plain failure; when even the records
+    /// cannot be read, the outcome is unknown until a reconcile.
+    async fn settle_unknown_apply(self: &Arc<Self>, st: &mut State, id: &ChangeId, why: &str) -> Verdict {
+        match self.pending_list().await {
+            Ok((pending, resolved)) => {
+                if let Some(p) = pending.into_iter().find(|p| &p.change_id == id) {
+                    tracing::warn!(change_id = %id, "the helper did not answer the apply but recorded it as pending; adopting it");
+                    self.activate(st, p, false)
+                } else if let Some(r) = resolved.into_iter().find(|r| &r.change_id == id) {
+                    Verdict::failed(format!("{why}; {}", r.message)).with_report(ActionReport::FirewallResolution(r))
+                } else {
+                    Verdict::failed(format!("{why}; the helper has no record of change {id}: nothing was applied"))
+                }
+            }
+            Err(e) => {
+                tracing::warn!(change_id = %id, "apply without an answer and the helper's records are unreadable: {e}");
+                st.uncertain = Some(id.clone());
+                Verdict::failed(format!(
+                    "{why}; outcome unknown (the helper's records could not be read: {e}); \
+                     the agent keeps checking and rolls the change back if it was applied"
+                ))
+            }
+        }
+    }
+
+    /// Line the switch up with the helper's own view (every snapshot, with
+    /// the helper's firewall status; P3-B1, G2-L1): a pending record the
+    /// agent does not manage is adopted (an expired one rolls back now); an
+    /// unknown apply is settled; a resolution the helper made on its own (the
+    /// sweeper after rollback_failed, or while the agent waited) is sent.
+    /// Skipped while a transition holds the switch.
+    pub async fn reconcile(self: &Arc<Self>, status: &FirewallStatus) {
+        if status.state != ModuleState::Available {
+            return;
+        }
+        // A transition (apply, rollback retries) may hold the switch for long:
+        // wait briefly, else the next snapshot tries again.
+        let Ok(mut st) = tokio::time::timeout(RECONCILE_LOCK_WAIT, self.state.lock()).await else { return };
+        let helper_pending = status.pending.clone();
+        if let Some(p) = &helper_pending {
+            let known = st.active.as_ref().is_some_and(|a| a.pending.change_id == p.change_id);
+            let failed_before = st
+                .recent
+                .iter()
+                .any(|r| r.change_id == p.change_id && r.outcome == FirewallChangeOutcome::RollbackFailed);
+            if !known && st.active.is_none() && !failed_before {
+                tracing::warn!(change_id = %p.change_id, "the helper holds a pending firewall change this agent did not manage; adopting it");
+                let id = p.change_id.clone();
+                let _ = self.activate(&mut st, p.clone(), false);
+                if p.remaining_ms == 0 {
+                    self.resolve_locked(&mut st, &id, RollbackCause::Timeout).await;
+                }
+                self.changed.notify_one();
+                return;
+            }
+        }
+        let active_gone = st
+            .active
+            .as_ref()
+            .is_some_and(|a| helper_pending.as_ref().is_none_or(|p| p.change_id != a.pending.change_id));
+        let failed_gone = st.recent.iter().any(|r| {
+            r.outcome == FirewallChangeOutcome::RollbackFailed
+                && helper_pending.as_ref().is_none_or(|p| p.change_id != r.change_id)
+        });
+        if !(st.uncertain.is_some() || active_gone || failed_gone) {
+            return;
+        }
+        let Ok((pending, resolved)) = self.pending_list().await else { return };
+        let mut changed = false;
+        if let Some(u) = st.uncertain.clone() {
+            if let Some(p) = pending.iter().find(|p| p.change_id == u).cloned() {
+                let _ = self.activate(&mut st, p, false);
+                changed = true;
+            } else if !resolved.iter().any(|r| r.change_id == u) {
+                st.uncertain = None;
+                let change = FirewallChange::SetDefaultIncoming { policy: crabeye_proto::FirewallPolicy::Allow };
+                let res = FirewallChangeResolution {
+                    change_id: u.clone(),
+                    change,
+                    outcome: FirewallChangeOutcome::ApplyFailed,
+                    message: "the helper has no record of this change: nothing was applied".into(),
+                    finished_at_ms: now_unix_ms(),
+                };
+                self.remember(&mut st, res);
+                changed = true;
+            }
+        }
+        for r in resolved {
+            let active = st.active.as_ref().is_some_and(|a| a.pending.change_id == r.change_id);
+            let was_failed = st
+                .recent
+                .iter()
+                .any(|x| x.change_id == r.change_id && x.outcome == FirewallChangeOutcome::RollbackFailed);
+            let was_uncertain = st.uncertain.as_ref() == Some(&r.change_id);
+            if active || was_uncertain {
+                if was_uncertain {
+                    st.uncertain = None;
+                }
+                self.finish_locked(&mut st, r);
+                changed = true;
+            } else if was_failed && r.outcome != FirewallChangeOutcome::RollbackFailed {
+                self.remember(&mut st, r);
+                changed = true;
+            }
+        }
+        if changed {
+            self.changed.notify_one();
+        }
+    }
+
+    /// Keep a resolution until acked and tell the hub (no active change).
+    fn remember(&self, st: &mut State, res: FirewallChangeResolution) {
+        st.unacked.retain(|r| r.change_id != res.change_id);
+        st.unacked.push(res.clone());
+        st.recent.retain(|r| r.change_id != res.change_id);
+        st.recent.push_back(res.clone());
+        while st.recent.len() > RECENT_KEEP {
+            st.recent.pop_front();
+        }
+        self.send(AgentMessage::FirewallResolved(res));
     }
 
     fn too_late(st: &State, id: &ChangeId) -> Option<Verdict> {

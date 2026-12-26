@@ -11,7 +11,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crabeye_proto::{
-    decode, encode, ActionReport, AgentMessage, FirewallChangeResolution, HubMessage,
+    decode, encode, AgentMessage, FirewallChangeResolution, HubMessage,
     UiServerMessage, MAX_WS_FRAME_BYTES,
 };
 
@@ -60,28 +60,14 @@ async fn set_online(st: &AppState, node: &NodeRow, online: bool) -> Result<(), c
     st.db(move |db| db.set_online(&id, online, now_ms())).await
 }
 
-/// Finalize a firewall change's audit row from the agent's resolution
-/// (exactly once; a repeat finds the row final and changes nothing).
+/// Record a firewall change's resolution on its audit row: finalizes a
+/// pending row, replaces a provisional failure (P3-M1) or a rollback_failed
+/// (G2-L1), otherwise changes nothing (a repeat).
 async fn finalize_firewall_change(st: &AppState, node: &NodeRow, r: FirewallChangeResolution) {
     let id = r.change_id.as_str().to_string();
     let node_id = node.id.clone();
-    let status = r.outcome.status();
-    let message = r.message.clone();
-    let finished = r.finished_at_ms;
-    let report = ActionReport::FirewallResolution(r);
     let result = st
-        .db(move |db| {
-            match db.audit_get(&id)? {
-                Some(e) if e.node_id != node_id => {
-                    return Err(crate::db::DbError::Conflict(format!(
-                        "audit entry {id} belongs to another node"
-                    )))
-                }
-                None => return Err(crate::db::DbError::NotFound(id)),
-                Some(_) => {}
-            }
-            db.audit_finalize_with_report(&id, status, &message, finished, Some(&report))
-        })
+        .db(move |db| db.audit_resolve_firewall_change(&id, &node_id, &r))
         .await;
     match result {
         Ok(entry) => st.broker.publish(UiServerMessage::Audit(entry)),

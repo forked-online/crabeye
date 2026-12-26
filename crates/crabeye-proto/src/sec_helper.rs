@@ -49,6 +49,10 @@ pub const SEC_HELPER_TIMEOUT_MS: u64 = SEC_HELPER_DEADLINE_MS + 5_000;
 /// Between the agent's SIGTERM and SIGKILL of a helper run.
 pub const SEC_HELPER_KILL_GRACE_MS: u64 = 2_000;
 
+/// How long the agent waits for the helper's records after an apply that
+/// got no answer (P3-B1).
+pub const SEC_HELPER_RECONCILE_TIMEOUT_MS: u64 = 10_000;
+
 /// Environment variable naming a [`HelperTestConfig`] JSON file. Honoured only
 /// when the helper does not run as root; as root it is a hard error.
 pub const SEC_HELPER_TEST_CONFIG_ENV: &str = "CRABEYE_SEC_HELPER_TEST_CONFIG";

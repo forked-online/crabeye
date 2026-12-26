@@ -67,12 +67,12 @@ async fn sudo_refusals_map_to_restricted_and_unavailable() {
     assert_eq!(r.run(HelperOp::Probe).await, Err(CallError::Unavailable(NOT_INSTALLED.into())));
 
     sb.script("sudo", vec![rule(&["*", "*"], "this is not json")]);
-    assert_eq!(r.run(HelperOp::Probe).await, Err(CallError::Restricted("helper did not answer".into())));
+    assert_eq!(r.run(HelperOp::Probe).await, Err(CallError::NoAnswer("helper did not answer".into())));
 
     sb.script("sudo", vec![json!({"args":["*","*"],"sleep_ms":3000,"stdout":"{}"})]);
     let mut slow = r.clone();
     slow.timeout = Duration::from_millis(300);
-    assert!(matches!(slow.run(HelperOp::Probe).await, Err(CallError::Restricted(m)) if m.contains("did not answer within")));
+    assert!(matches!(slow.run(HelperOp::Probe).await, Err(CallError::NoAnswer(m)) if m.contains("did not answer within")));
 
     sb.script("sudo", vec![rule_exit(&["*", "*"], r#"{"status":"error","v":1,"error":{"kind":"restricted","message":"crabeye-sec-helper is not running as root"}}"#, "", 1)]);
     assert_eq!(r.run(HelperOp::Probe).await, Err(CallError::Restricted("crabeye-sec-helper is not running as root".into())));
@@ -194,7 +194,7 @@ async fn a_helper_past_the_agents_timeout_is_terminated_with_its_tool_and_reaped
     let started = std::time::Instant::now();
     let got = r.run(HelperOp::Fail2banStatus { settings_for: vec![] }).await;
     let took = started.elapsed();
-    assert!(matches!(&got, Err(CallError::Restricted(m)) if m.contains("within 600 ms")), "{got:?}");
+    assert!(matches!(&got, Err(CallError::NoAnswer(m)) if m.contains("within 600 ms")), "{got:?}");
     assert!(took < Duration::from_millis(4_000), "{took:?}");
     let needle = sb.base.to_string_lossy().into_owned();
     let mut left = leftovers(&needle);

@@ -76,6 +76,8 @@ struct Inner {
     /// The last countdown per node and when it arrived (late UIs get it with
     /// `remaining_ms` rewritten).
     firewall_pending: HashMap<String, (PendingFirewallChange, std::time::Instant)>,
+    /// `None`: [`FIREWALL_PENDING_GRACE`].
+    firewall_pending_grace: Option<std::time::Duration>,
     next_ui: u64,
     /// Peer address of every open `/ws/ui` socket (active operators).
     ui_peers: HashMap<u64, IpAddr>,
@@ -522,8 +524,18 @@ impl Broker {
         })
     }
 
-    /// How long after its own deadline a cached countdown is kept.
-    pub fn set_firewall_pending_grace(&self, _grace: std::time::Duration) {}
+    /// How long after its own deadline a cached countdown is kept (G2-L3:
+    /// a lost resolution no longer blocks the node's next change for ever).
+    pub fn set_firewall_pending_grace(&self, grace: std::time::Duration) {
+        self.lock().firewall_pending_grace = Some(grace);
+    }
+
+    fn drop_expired_countdowns(inner: &mut Inner) {
+        let grace = inner.firewall_pending_grace.unwrap_or(FIREWALL_PENDING_GRACE);
+        inner.firewall_pending.retain(|_, (p, at)| {
+            at.elapsed() <= std::time::Duration::from_millis(p.remaining_ms) + grace
+        });
+    }
 
     /// The countdown of a node's pending change (to every UI socket).
     pub fn on_firewall_pending(&self, node_id: &str, pending: PendingFirewallChange) {
@@ -538,14 +550,16 @@ impl Broker {
 
     /// The node's pending change with `remaining_ms` as of now.
     pub fn firewall_pending(&self, node_id: &str) -> Option<PendingFirewallChange> {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        Self::drop_expired_countdowns(&mut inner);
         let (p, at) = inner.firewall_pending.get(node_id)?;
         Some(rewrite_remaining(p, *at))
     }
 
     /// Every cached countdown, rewritten, for a UI socket that just opened.
     pub fn firewall_pending_frames(&self) -> Vec<UiServerMessage> {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        Self::drop_expired_countdowns(&mut inner);
         let mut out: Vec<UiServerMessage> = inner
             .firewall_pending
             .iter()
@@ -671,6 +685,10 @@ impl Broker {
         self.lock().pending.remove(action_id);
     }
 }
+
+/// A cached countdown outlives its deadline by this much (the agent re-sends
+/// it every 5 s and its resolution until acked).
+pub const FIREWALL_PENDING_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 fn rewrite_remaining(p: &PendingFirewallChange, at: std::time::Instant) -> PendingFirewallChange {
     let mut p = p.clone();

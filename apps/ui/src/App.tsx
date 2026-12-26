@@ -7,6 +7,7 @@ import { DockerTab } from "./components/DockerTab";
 import { LogPanel } from "./components/LogPanel";
 import { ServicesTab } from "./components/ServicesTab";
 import { SecurityTab } from "./components/SecurityTab";
+import { StorageTab } from "./components/StorageTab";
 import { FirewallCountdown, FirewallResolvedBanner } from "./components/FirewallCountdown";
 import { confirmChangeTarget, rollbackChangeTarget } from "./components/securityTargets";
 import { countdownLabel, outcomeText } from "./lib/security";
@@ -81,7 +82,7 @@ export const TABS: { id: TabId; label: string; title: string; searchId?: string 
   { id: "services", label: "Services", title: "Services (systemd)", searchId: "unit-search" },
   { id: "docker", label: "Docker Stacks", title: "Docker Stacks", searchId: "container-search" },
   { id: "security", label: "Security", title: "Security" },
-  { id: "storage", label: "Storage & SMART", title: "Storage & SMART" },
+  { id: "storage", label: "Storage & SMART", title: "Storage & SMART", searchId: "storage-search" },
 ];
 
 /**
@@ -703,7 +704,7 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
                             ? "Node offline"
                             : tab === "processes"
                               ? "On-demand stream active (2s)"
-                              : tab === "services" || tab === "docker" || tab === "security"
+                              : tab === "services" || tab === "docker" || tab === "security" || tab === "storage"
                                 ? "Live while this tab is open"
                                 : null,
                     ]
@@ -800,11 +801,14 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
               )}
               {tab === "storage" && (
                 <div role="tabpanel" id="panel-storage" aria-labelledby="tab-storage" className="tabpanel">
-                  <div className="phase-empty" data-testid="tab-empty-storage">
-                    <h3>Storage &amp; SMART arrives in a later phase</h3>
-                    <p>Disks, filesystems, Btrfs/ext4 usage and SMART health come in Phase 4.</p>
-                    <p className="dim">This node reports storage: {node.capabilities?.storage ?? "unknown"}.</p>
-                  </div>
+                  <StorageTab
+                    key={node.id}
+                    nodeId={node.id}
+                    streams={streams}
+                    actionsDisabledReason={actionsDisabledReason}
+                    unavailable={node.online ? null : "This node is offline; no live storage snapshot."}
+                    onPrune={(docker) => openModal({ kind: "prune", docker })}
+                  />
                 </div>
               )}
             </>

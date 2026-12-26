@@ -11,7 +11,10 @@ import type { Signal } from "../types/generated/Signal";
 import type { SystemdUnitAction } from "../types/generated/SystemdUnitAction";
 import type { SystemdUnitInfo } from "../types/generated/SystemdUnitInfo";
 import { hubStackWaitMs } from "../api/client";
-import { commandLine, scopeLabel } from "../lib/format";
+import { clockTime, commandLine, scopeLabel } from "../lib/format";
+import { prunePlan } from "../lib/storage";
+import type { DockerPruneTarget } from "../types/generated/DockerPruneTarget";
+import { DockerPruneReport } from "./DockerPruneReport";
 import { statusClass } from "./AuditLogDrawer";
 import { StackReport } from "./StackReport";
 import { FirewallReport } from "./FirewallReport";
@@ -204,12 +207,29 @@ function view(target: ConfirmTarget, nodeName: string): View {
         placeholder: target.placeholder,
       };
     case "prune":
-      // Skeleton (P4 UI red).
-      return { title: "", note: null, meta: [], blocked: null, placeholder: "" };
+      return {
+        title: "Confirm Docker Prune",
+        note: (
+          <>
+            The agent runs the chosen targets in a fixed order: stopped containers one by one (each re-inspected; protected or restarted ones are kept, never
+            forced), then dangling images, then unused build cache. Volumes are never pruned. The hub waits up to 120 s for the verdict and records{" "}
+            <code>audit_log(pending)</code> prior to dispatch.
+          </>
+        ),
+        meta: [`Node: ${nodeName}`, `Docker disk usage read at ${clockTime(target.docker.ts_unix_ms)}`],
+        blocked: target.docker.state !== "Available" ? `Docker is ${target.docker.state.toLowerCase()} on this node: nothing can be pruned.` : null,
+        placeholder: `Why reclaim Docker disk space on ${nodeName}?`,
+      };
   }
 }
 
-function request(target: ConfirmTarget, signal: Signal): ActionRequest {
+const PRUNE_TARGETS: { id: DockerPruneTarget; label: string }[] = [
+  { id: "stopped_containers", label: "Stopped containers (unprotected; removed one by one)" },
+  { id: "dangling_images", label: "Dangling images (untagged, used by no container)" },
+  { id: "build_cache", label: "Build cache (records not in use)" },
+];
+
+function request(target: ConfirmTarget, signal: Signal, pruneTargets: DockerPruneTarget[]): ActionRequest {
   switch (target.kind) {
     case "process":
       return { kind: "SignalProcess", pid: target.process.pid, start_time_ticks: target.process.start_time_ticks, signal };
@@ -222,19 +242,22 @@ function request(target: ConfirmTarget, signal: Signal): ActionRequest {
     case "security":
       return target.request;
     case "prune":
-      // Skeleton (P4 UI red).
-      return { kind: "DockerPrune", targets: [] };
+      // Run order, whatever order they were ticked in.
+      return { kind: "DockerPrune", targets: PRUNE_TARGETS.map((t) => t.id).filter((t) => pruneTargets.includes(t)) };
   }
 }
 
 export function ActionConfirmModal({ nodeName, target, busy, outcome, error = null, unavailableReason = null, focusFallback, onOpenLogs, onConfirm, onClose }: Props) {
   const [signal, setSignal] = useState<Signal>("SIGTERM");
+  const [pruneTargets, setPruneTargets] = useState<DockerPruneTarget[]>(() => PRUNE_TARGETS.map((t) => t.id));
   // Starts empty: the reason is the operator's own words (the hub rejects an empty one).
   // Confirm connectivity / Rollback now start filled in (speed matters); still editable and required.
   const [reason, setReason] = useState(() => (target.kind === "security" ? (target.prefillReason ?? "") : ""));
   const v = view(target, nodeName);
   const blocked = v.blocked !== null;
-  const canSend = !busy && !blocked && !outcome && !unavailableReason && reason.trim().length > 0;
+  const noTargets = target.kind === "prune" && pruneTargets.length === 0;
+  const canSend = !busy && !blocked && !outcome && !unavailableReason && !noTargets && reason.trim().length > 0;
+  const plan = target.kind === "prune" ? prunePlan(target.docker, pruneTargets) : null;
   const dialogRef = useRef<HTMLDivElement>(null);
   const pressedOnBackdrop = useRef(false);
   const releasedOnBackdrop = useRef(false);
@@ -352,6 +375,48 @@ export function ActionConfirmModal({ nodeName, target, busy, outcome, error = nu
         {target.kind === "security" && target.countdown && !outcome && <ModalCountdown view={target.countdown} />}
         {v.blocked && <div className="prot-note">{v.blocked}</div>}
         {v.extra && !blocked && <div className="modal-note skip-note">{v.extra}</div>}
+        {target.kind === "prune" && plan && (
+          <div className="prune-pick" data-testid="prune-pick">
+            <fieldset className="prune-targets">
+              <legend>Prune targets</legend>
+              {PRUNE_TARGETS.map((t) => (
+                <label key={t.id} className="check-row">
+                  <input
+                    type="checkbox"
+                    checked={pruneTargets.includes(t.id)}
+                    disabled={!!outcome || busy}
+                    onChange={(e) => setPruneTargets((cur) => (e.target.checked ? [...cur, t.id] : cur.filter((x) => x !== t.id)))}
+                  />
+                  <span>{t.label}</span>
+                </label>
+              ))}
+            </fieldset>
+            {noTargets && <div className="prot-note">Pick at least one target.</div>}
+            <div className="prune-lists">
+              <div>
+                <div className="pl-h ok">Will remove</div>
+                <ul aria-label="Will remove" className="pl-list">
+                  {plan.will.map((w) => (
+                    <li key={w}>{w}</li>
+                  ))}
+                </ul>
+              </div>
+              <div>
+                <div className="pl-h keep">Will NOT remove</div>
+                <ul aria-label="Will NOT remove" className="pl-list">
+                  {plan.willNot.map((w) => (
+                    <li key={w}>{w}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+            {plan.notes.map((n) => (
+              <div key={n} className="modal-note skip-note">
+                {n}
+              </div>
+            ))}
+          </div>
+        )}
         {target.kind === "process" && (
           <div className="field">
             <label htmlFor="sigSelect">Signal</label>
@@ -394,6 +459,7 @@ export function ActionConfirmModal({ nodeName, target, busy, outcome, error = nu
               <span className="mono">{outcome.result_message}</span>
               {outcome.report?.kind === "StackRestart" && <StackReport report={outcome.report} />}
               <FirewallReport report={outcome.report} />
+              <DockerPruneReport report={outcome.report} />
               {outcome.status === "failed" && onOpenLogs && (target.kind === "unit" || target.kind === "container") && (
                 <div className="outcome-hint" data-testid="outcome-logs-hint">
                   <span>Open the {target.kind === "unit" ? "unit's" : "container's"} logs for details.</span>
@@ -410,7 +476,7 @@ export function ActionConfirmModal({ nodeName, target, busy, outcome, error = nu
             {outcome ? "Close" : "Cancel"}
           </button>
           {!outcome && (
-            <button type="button" className="btn btn-danger" ref={confirmRef} disabled={!canSend} onClick={() => onConfirm({ request: request(target, signal), reason: reason.trim() })}>
+            <button type="button" className="btn btn-danger" ref={confirmRef} disabled={!canSend} onClick={() => onConfirm({ request: request(target, signal, pruneTargets), reason: reason.trim() })}>
               {busy ? "Dispatching…" : "Confirm & Dispatch"}
             </button>
           )}

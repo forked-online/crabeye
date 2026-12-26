@@ -80,6 +80,9 @@ fn topic_of(msg: &UiServerMessage) -> Option<(&str, StreamTopic)> {
         )),
         UiServerMessage::StreamError { node_id, topic, .. } => Some((node_id, topic.clone())),
         UiServerMessage::SecuritySnapshot { node_id, .. } => Some((node_id, StreamTopic::Security)),
+        UiServerMessage::StorageSnapshot { node_id, .. } | UiServerMessage::DiskIo { node_id, .. } => {
+            Some((node_id, StreamTopic::Storage))
+        }
         _ => None,
     }
 }
@@ -161,9 +164,13 @@ async fn session(st: AppState, socket: WebSocket, actor: String, peer: Option<st
                         }
                         None
                     }
-                    // Phase 4: forwarded to the agent by the hub's storage wiring (P4-M4).
+                    // Only from a socket that holds the node's Storage topic.
                     Ok(UiClientMessage::RefreshSmart { node_id }) => {
-                        tracing::debug!(actor = %actor, node = %node_id, "RefreshSmart not routed yet");
+                        if topics.contains(&(node_id.clone(), StreamTopic::Storage))
+                            && !st.broker.refresh_smart(&node_id, st.opts.refresh_smart_every)
+                        {
+                            tracing::debug!(actor = %actor, node = %node_id, "RefreshSmart not forwarded (agent too old or within the flood guard)");
+                        }
                         None
                     }
                     Err(_) => break,

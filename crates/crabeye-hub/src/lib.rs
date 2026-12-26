@@ -3,6 +3,7 @@
 pub mod api;
 pub mod broker;
 pub mod db;
+pub mod storage;
 
 use std::future::Future;
 use std::sync::Arc;

@@ -54,6 +54,11 @@ pub struct HubOptions {
     /// Firewall apply / confirm / rollback (snapshot + apply + verify, or
     /// a rollback with its retries).
     pub action_timeout_firewall: Duration,
+    /// Phase 4 `DockerPrune` (containers one by one, image and build-cache
+    /// prunes): `DOCKER_PRUNE_WAIT_MS`.
+    pub action_timeout_prune: Duration,
+    /// Phase 4: at most one `RefreshSmart` forwarded per node this often.
+    pub refresh_smart_every: Duration,
     /// The hub's own addresses (its bound address, `--public-ip`): passed
     /// with every security action and never banned or denied.
     pub hub_ips: Vec<std::net::IpAddr>,
@@ -78,6 +83,8 @@ impl Default for HubOptions {
             fleet_push_every: Duration::from_secs(2),
             vitals_retention_ms: 7 * 24 * 60 * 60 * 1000,
             action_timeout_firewall: Duration::from_secs(30),
+            action_timeout_prune: Duration::from_millis(crabeye_proto::DOCKER_PRUNE_WAIT_MS),
+            refresh_smart_every: Duration::from_secs(10),
             hub_ips: Vec::new(),
         }
     }

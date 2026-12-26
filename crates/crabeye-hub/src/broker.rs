@@ -17,7 +17,8 @@ use crabeye_proto::{
 use std::net::IpAddr;
 
 use crabeye_proto::{
-    FirewallChangeResolution, FirewallStatus, PendingFirewallChange, ProtectedIps, SecuritySnapshot,
+    DiskIoSample, FirewallChangeResolution, FirewallStatus, PendingFirewallChange, ProtectedIps,
+    SecuritySnapshot, StorageSnapshot,
 };
 
 /// Lines kept per active log topic for a UI that subscribes late.
@@ -79,6 +80,11 @@ struct Inner {
     next_ui: u64,
     /// Peer address of every open `/ws/ui` socket (active operators).
     ui_peers: HashMap<u64, IpAddr>,
+    /// Phase 4: latest Storage snapshot and disk I/O sample per node (only
+    /// while the topic has subscribers).
+    storage_cache: HashMap<String, StorageSnapshot>,
+    io_cache: HashMap<String, DiskIoSample>,
+    smart_refresh: crate::storage::RefreshGuard,
 }
 
 impl Inner {
@@ -575,6 +581,35 @@ impl Broker {
             node_id: node_id.to_string(),
             resolution,
         });
+    }
+
+    /// Phase 4 `Storage` topic snapshot: cached while someone watches, fanned out.
+    pub fn on_storage(&self, node_id: &str, snapshot: StorageSnapshot) {
+        {
+            let inner = self.lock();
+            let _ = (node_id, snapshot, &inner.storage_cache, &inner.io_cache);
+        }
+        todo!("P4-M4 Broker::on_storage")
+    }
+
+    /// Phase 4 `Storage` topic disk I/O sample: latest kept, fanned out.
+    pub fn on_disk_io(&self, node_id: &str, sample: DiskIoSample) {
+        let _ = (node_id, sample);
+        todo!("P4-M4 Broker::on_disk_io")
+    }
+
+    /// [`Broker::subscribe_topic`] with every cached frame a late joiner
+    /// gets (for `Storage`: the snapshot, then the latest I/O sample).
+    pub fn subscribe_topic_replay(&self, node_id: &str, topic: &StreamTopic) -> Vec<UiServerMessage> {
+        let _ = (node_id, topic);
+        todo!("P4-M4 Broker::subscribe_topic_replay")
+    }
+
+    /// Forward a UI's "Check now" as `RefreshSmart` to a protocol >= 4 agent
+    /// at most once per `every` per node; `true` when it was sent.
+    pub fn refresh_smart(&self, node_id: &str, every: std::time::Duration) -> bool {
+        let _ = (node_id, every, &self.lock().smart_refresh);
+        todo!("P4-M4 Broker::refresh_smart")
     }
 
     /// Send a frame to the node's live connection (acks); `false` if offline.

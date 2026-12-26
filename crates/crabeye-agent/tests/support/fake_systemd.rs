@@ -86,8 +86,11 @@ impl PrivateBus {
             Err(e) => panic!("spawn dbus-daemon: {e}"),
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !socket.exists() {
-            assert!(Instant::now() < deadline, "dbus-daemon never created its socket");
+        // The socket file exists as soon as the daemon binds it, before it
+        // listens: wait until a connect is accepted, or parallel test runs
+        // under load see "Connection refused".
+        while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+            assert!(Instant::now() < deadline, "dbus-daemon never accepted a connection on its socket");
             std::thread::sleep(Duration::from_millis(10));
         }
         Some(Self { dir, socket, child })

@@ -155,7 +155,22 @@ async fn session(st: AppState, socket: WebSocket, actor: String, peer: Option<st
                             None
                         } else {
                             topics.insert(key);
-                            st.broker.subscribe_topic(&node_id, &topic)
+                            // Every cached frame but the last goes out here
+                            // (Storage: the snapshot before the I/O sample).
+                            let mut replay = st.broker.subscribe_topic_replay(&node_id, &topic);
+                            let last = replay.pop();
+                            let mut closed = false;
+                            for msg in replay {
+                                let Some(f) = frame(&msg) else { continue };
+                                if sink.send(f).await.is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            if closed {
+                                break;
+                            }
+                            last
                         }
                     }
                     Ok(UiClientMessage::Unsubscribe { node_id, topic }) => {

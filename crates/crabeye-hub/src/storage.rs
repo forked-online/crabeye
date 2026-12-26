@@ -14,8 +14,13 @@ pub struct RefreshGuard {
 impl RefreshGuard {
     /// `true` (and remembered) when `node` may get a `RefreshSmart` at `now`.
     pub fn allow(&mut self, node: &str, now: Instant, every: Duration) -> bool {
-        let _ = (node, now, every, &mut self.last);
-        todo!("P4-M4 RefreshGuard::allow")
+        if let Some(at) = self.last.get(node) {
+            if now.saturating_duration_since(*at) < every {
+                return false;
+            }
+        }
+        self.last.insert(node.to_string(), now);
+        true
     }
 
     /// Forget a node (its agent went away).

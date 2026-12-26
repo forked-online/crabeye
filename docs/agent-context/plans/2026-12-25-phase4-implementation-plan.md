@@ -441,6 +441,13 @@ module: `failed` "Docker is not available on this agent".
 - `GET /api/nodes/:id/vitals?from=&to=` is unchanged (10 s rollups, ≤ 10 000 rows); the sidebar asks
   for the last 15 minutes.
 
+As built (P4-M4): `Broker::subscribe_topic_replay` gives a late Storage subscriber the cached
+snapshot and then the latest `DiskIo` (both dropped with the topic and when the agent disconnects);
+the flood guard is `crabeye-hub/src/storage.rs::RefreshGuard` (`HubOptions.refresh_smart_every`, 10 s);
+a `RefreshSmart` from a socket that does not hold the node's Storage topic, for an agent below
+protocol 4 or within the guard is dropped silently (debug log); `HubOptions.action_timeout_prune`
+is 120 s.
+
 ## 9. UI (P4-M4)
 
 ### 9.1 Storage & SMART tab (`StorageTab.tsx`, holds the `Storage` topic while visible)
@@ -613,11 +620,11 @@ needs only the contract; the UI needs the hub frames; M5 needs all.
 | E49 | smartctl hangs | S | killed at 15 s → Unavailable | M3 | S done `sec-helper smart::a_hanging_smartctl_is_killed_at_the_deadline` (deadline as a parameter; production 15 s) |
 | E50 | smartctl output > 1 MiB | S | cut → classified as no JSON → Unavailable | M3 | S done `sec-helper smart::output_past_the_cap_is_cut_and_reads_as_no_json` |
 | E51 | SMART cache: second snapshot within 10 min runs no smartctl | A,D | cached result, `calls.log` unchanged | M3/M5 | A done `agent smart::results_are_cached_for_the_ttl_standby_included` |
-| E52 | RefreshSmart twice within 60 s | A,H,D | second does not run smartctl; hub forwards at most 1/10 s | M3/M4/M5 | A done `agent smart::check_now_respects_the_60_second_floor`, `the_topic_reads_smart_and_sends_the_results` |
+| E52 | RefreshSmart twice within 60 s | A,H,D | second does not run smartctl; hub forwards at most 1/10 s | M3/M4/M5 | A done `agent smart::check_now_respects_the_60_second_floor`, `the_topic_reads_smart_and_sends_the_results`; H done `hub phase4::refresh_smart_is_forwarded_once_per_interval_and_only_for_topic_holders`, `the_refresh_guard_allows_one_per_node_per_interval` |
 | E53 | SmartRead while a firewall apply holds the state lock | S | not blocked (no lock) | M3 | S done `sec-helper smart::a_smart_read_never_waits_for_the_state_lock` |
 | E54 | df maps images/containers/volumes/build cache incl. dangling and shared cache | A,D | categories as section 6.1 | M3/M5 | A done `agent reclaim::df_maps_every_category_and_the_candidates` |
 | E55 | df when Docker is Unavailable / Restricted / not configured | A | `docker` Some(state) / None | M3 | A done `agent reclaim::df_without_docker_carries_the_state` |
-| E56 | prune targets: empty, duplicate, `volumes`, `unused_images`, not a list | P,H | 422 / decode refused, no audit row | M1/M4 | P done `hostile_prune_requests_do_not_decode`, `targets_have_stable_wire_names_and_no_volume_target` |
+| E56 | prune targets: empty, duplicate, `volumes`, `unused_images`, not a list | P,H | 422 / decode refused, no audit row | M1/M4 | P done `hostile_prune_requests_do_not_decode`, `targets_have_stable_wire_names_and_no_volume_target`; H done `hub phase4::hostile_prune_bodies_are_422_and_never_audited` |
 | E57 | prune run order whatever the request order | P,A | containers → dangling images → build cache | M1/M3 | P done `target_lists_are_validated_and_ordered`, `docker_prune_label_floor_and_lane`; A done `agent reclaim::the_run_order_is_fixed_whatever_the_request_order` |
 | E58 | stopped `crabeye-*` container | A,D | skipped_protected, still there | M3/M5 | A done `agent reclaim::a_prune_removes_only_unprotected_stopped_containers_and_dangling_images` |
 | E59 | stopped container with `crabeye.protected=true` / `Crabeye.Protected=yes` / `=false` | A,D | kept / kept / removed | M3/M5 | A done (same test: `crabeye.protected=true` and `Crabeye.Protected=yes` kept, `=false` removed) |
@@ -631,10 +638,10 @@ needs only the contract; the UI needs the hub frames; M5 needs all.
 | E67 | source scan: forbidden calls, exactly-once exceptions, option literal, no `force: true` | A | test fails on any violation | M3 | A done `agent docker::only_allowlisted_docker_calls_exist_in_the_agent` (plan 6.4 exactly) |
 | E68 | two prunes at once | A | serialized by the mutex | M3 | A done `agent reclaim::two_prunes_at_once_run_one_after_the_other` |
 | E69 | prune report summary/status/totals (nothing to do, all protected, failures) | P | as documented | M1 | P done `report_summary_names_what_was_removed_and_kept`, `report_totals_saturate`, `report_status_rule` |
-| E70 | DockerPrune is not a security action; floor 4 | P,H | ExecuteAction; protocol-3 agent → failed "agent too old", no dispatch | M1/M4 | P done `docker_prune_label_floor_and_lane` |
-| E71 | audit pending before dispatch; report persisted; 120 s wait | H | pending row first, `result_report_json` set | M4 | |
-| E72 | Storage topic to a protocol-3 agent | P,H | never sent | M1/M4 | P done `storage_topic_shape_and_floor` |
-| E73 | late UI subscriber | H | cached StorageSnapshot + latest DiskIo replayed | M4 | |
+| E70 | DockerPrune is not a security action; floor 4 | P,H | ExecuteAction; protocol-3 agent → failed "agent too old", no dispatch | M1/M4 | P done `docker_prune_label_floor_and_lane`; H done `hub phase4::a_prune_for_a_protocol_3_agent_fails_too_old_without_dispatch`, `docker_prune_is_audited_before_dispatch_with_its_own_wait_and_report` (ExecuteAction) |
+| E71 | audit pending before dispatch; report persisted; 120 s wait | H | pending row first, `result_report_json` set | M4 | H done `hub phase4::docker_prune_is_audited_before_dispatch_with_its_own_wait_and_report` |
+| E72 | Storage topic to a protocol-3 agent | P,H | never sent | M1/M4 | P done `storage_topic_shape_and_floor`; H done `hub phase4::the_storage_topic_and_refresh_never_reach_a_protocol_3_agent` |
+| E73 | late UI subscriber | H | cached StorageSnapshot + latest DiskIo replayed | M4 | H done `hub phase4::storage_frames_are_routed_cached_and_replayed_to_a_late_ui` |
 | E74 | wire shapes / round trips of every new frame, Phase 3 shapes unchanged | P | as section 2.5 | M1 | P done `phase4_wire::*` |
 | E75 | capabilities: old rows without `smart`, phase4 builder | P | `smart` absent = Unavailable, shape kept | M1 | P done `capabilities::*phase4*`, `missing_smart_reads_unavailable_and_old_rows_keep_their_shape` |
 | E76 | test_root: relative, `..`, `/`, not owned, missing marker, whitespace | A | config refused with the key named | M2 | A done `storage::test_root_is_validated` |

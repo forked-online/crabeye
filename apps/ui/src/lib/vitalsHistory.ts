@@ -12,18 +12,20 @@ const ramPct = (used: number, total: number) => (total > 0 ? (used / total) * 10
 
 /**
  * CPU % and RAM % series from the persisted rollups inside the window, with
- * the live `latest_vitals` point appended when it is newer than the last row
- * (between fetches the line keeps moving every 2 s).
+ * the live `latest_vitals` points seen since then appended when newer than
+ * the last row (between fetches the line keeps moving every 2 s).
  */
-export function sparkSeries(rows: VitalsSample[], live: HostVitals | null, now: number): { cpu: number[]; ram: number[] } {
+export function sparkSeries(rows: VitalsSample[], live: HostVitals | HostVitals[] | null, now: number): { cpu: number[]; ram: number[] } {
   const from = now - HISTORY_WINDOW_MS;
   const kept = rows.filter((r) => r.ts_ms >= from);
   const cpu = kept.map((r) => r.cpu_pct);
   const ram = kept.map((r) => ramPct(r.mem_used_bytes, r.mem_total_bytes));
-  const lastTs = kept.length ? kept[kept.length - 1]!.ts_ms : -Infinity;
-  if (live && live.ts_unix_ms > lastTs && live.ts_unix_ms >= from) {
-    cpu.push(live.cpu_pct);
-    ram.push(ramPct(live.mem_used_bytes, live.mem_total_bytes));
+  let lastTs = kept.length ? kept[kept.length - 1]!.ts_ms : -Infinity;
+  for (const l of live === null ? [] : Array.isArray(live) ? live : [live]) {
+    if (l.ts_unix_ms <= lastTs || l.ts_unix_ms < from) continue;
+    cpu.push(l.cpu_pct);
+    ram.push(ramPct(l.mem_used_bytes, l.mem_total_bytes));
+    lastTs = l.ts_unix_ms;
   }
   return { cpu, ram };
 }

@@ -53,16 +53,19 @@ describe("FleetOverview", () => {
     const t = NODES[0]!.latest_vitals!.ts_unix_ms;
     const row = (dt: number, cpu: number) => ({ ts_ms: t - dt, cpu_pct: cpu, load_1m: 0, mem_used_bytes: 4 * 1024 ** 3, mem_total_bytes: 16 * 1024 ** 3, swap_used_bytes: 0, uptime_secs: 1 });
     const history = { "n-1": { rows: [row(20_000, 10), row(10_000, 20)], error: null } };
-    const { rerender } = render(<FleetOverview nodes={NODES} selectedId="n-1" onSelect={() => {}} history={history} now={t} />);
-    const demo = screen.getByTestId("node-card-n-1");
+    let { rerender, unmount } = render(<FleetOverview nodes={NODES} selectedId="n-1" onSelect={() => {}} history={history} now={t} />);
+    let demo = screen.getByTestId("node-card-n-1");
     expect(within(demo).getByRole("img", { name: "local-demo CPU over the last 15 min (3 points), now 31 %" })).toBeInTheDocument();
     expect(within(demo).getByRole("img", { name: "local-demo RAM over the last 15 min (3 points), now 19 %" })).toBeInTheDocument();
     // A newer live point is appended between fetches.
     const moved = [{ ...NODES[0]!, latest_vitals: { ...NODES[0]!.latest_vitals!, ts_unix_ms: t + 2_000, cpu_pct: 55 } }, NODES[1]!];
     rerender(<FleetOverview nodes={moved} selectedId="n-1" onSelect={() => {}} history={history} now={t + 2_000} />);
     expect(within(demo).getByRole("img", { name: "local-demo CPU over the last 15 min (4 points), now 55 %" })).toBeInTheDocument();
-    // Fewer than two points: no sparkline, a note instead; a failed fetch says so.
-    rerender(<FleetOverview nodes={NODES} selectedId="n-1" onSelect={() => {}} history={{ "n-1": { rows: [], error: null } }} now={t} />);
+    // Fewer than two points (a fresh sidebar: no live points kept yet): no sparkline, a note instead; a failed fetch says so.
+    unmount();
+    const fresh = render(<FleetOverview nodes={NODES} selectedId="n-1" onSelect={() => {}} history={{ "n-1": { rows: [], error: null } }} now={t} />);
+    rerender = fresh.rerender;
+    demo = screen.getByTestId("node-card-n-1");
     expect(within(demo).queryAllByRole("img", { name: /over the last 15 min/ })).toHaveLength(0);
     expect(within(demo).getByText("no history yet")).toBeInTheDocument();
     rerender(<FleetOverview nodes={NODES} selectedId="n-1" onSelect={() => {}} history={{ "n-1": { rows: [], error: "503 Service Unavailable" } }} now={t} />);

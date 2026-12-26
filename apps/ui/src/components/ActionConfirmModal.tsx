@@ -392,7 +392,8 @@ export function ActionConfirmModal({ nodeName, target, busy, outcome, error = nu
               ))}
             </fieldset>
             {noTargets && <div className="prot-note">Pick at least one target.</div>}
-            <div className="prune-lists">
+            {/* Once there is a verdict the report below says what happened instead. */}
+            <div className="prune-lists" hidden={!!outcome}>
               <div>
                 <div className="pl-h ok">Will remove</div>
                 <ul aria-label="Will remove" className="pl-list">

@@ -161,6 +161,8 @@ describe("SecurityTab: Fail2ban", () => {
     const ip = screen.getByLabelText("Address to ban");
     fireEvent.change(screen.getByLabelText("Jail"), { target: { value: "recidive" } });
     fireEvent.change(ip, { target: { value: "203.0.113.99" } });
+    fireEvent.click(screen.getByRole("button", { name: "Ban" }));
+    expect(t.onAction).toHaveBeenCalledWith(expect.objectContaining({ request: { kind: "BanIp", jail: "recidive", ip: "203.0.113.99" } }));
     // Banned in another jail only: kept.
     const other = structuredClone(snap);
     other.fail2ban.jails[0]!.banned.push({ ...other.fail2ban.jails[0]!.banned[0]!, ip: "203.0.113.99" });

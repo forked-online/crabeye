@@ -1,6 +1,6 @@
-import { Fragment, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { clockTime, sinceLabel } from "../lib/format";
-import { ipProtectionReason, TAILNET_CIDR, validateCidr, validateIp, whitelistAddRefusal, whitelistRemoveRefusal } from "../lib/security";
+import { canonicalIp, ipProtectionReason, TAILNET_CIDR, validateCidr, validateIp, whitelistAddRefusal, whitelistRemoveRefusal } from "../lib/security";
 import { useNow } from "../lib/useNow";
 import type { BannedIp } from "../types/generated/BannedIp";
 import type { Fail2banSnapshot } from "../types/generated/Fail2banSnapshot";
@@ -45,6 +45,15 @@ export function Fail2banCard({ f2b, receivedAt, disabledReason, onAction }: Prop
   const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
   const [banJail, setBanJail] = useState("");
   const [banIp, setBanIp] = useState("");
+  // G3-L7: the ban asked for here, until a snapshot lists it as banned in
+  // its jail (then the ban went through and the field clears).
+  const [asked, setAsked] = useState<{ jail: string; ip: string } | null>(null);
+  const landed = !!asked && !!f2b.jails.find((j) => j.name === asked.jail)?.banned.some((b) => b.ip === asked.ip);
+  useEffect(() => {
+    if (!landed) return;
+    setAsked(null);
+    setBanIp((cur) => (asked && canonicalIp(cur.trim()) === asked.ip ? "" : cur));
+  }, [landed, asked]);
   const [wlScope, setWlScope] = useState("global");
   const [wlCidr, setWlCidr] = useState("");
   const counting = f2b.jails.some((j) => j.banned.some((b) => !b.permanent && (b.remaining_secs ?? 0) > 0));
@@ -203,7 +212,10 @@ export function Fail2banCard({ f2b, receivedAt, disabledReason, onAction }: Prop
             aria-labelledby="ban-h"
             onSubmit={(e) => {
               e.preventDefault();
-              if (canBan && ipCheck?.ok) onAction(banTarget(jail, ipCheck.ip));
+              if (canBan && ipCheck?.ok) {
+                setAsked({ jail, ip: ipCheck.ip });
+                onAction(banTarget(jail, ipCheck.ip));
+              }
             }}
           >
             <h4 id="ban-h">Ban an address</h4>

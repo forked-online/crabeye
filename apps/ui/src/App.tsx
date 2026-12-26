@@ -9,7 +9,7 @@ import { ServicesTab } from "./components/ServicesTab";
 import { SecurityTab } from "./components/SecurityTab";
 import { FirewallCountdown, FirewallResolvedBanner } from "./components/FirewallCountdown";
 import { confirmChangeTarget, rollbackChangeTarget } from "./components/securityTargets";
-import { countdownLabel } from "./lib/security";
+import { countdownLabel, outcomeText } from "./lib/security";
 import type { PendingView } from "./lib/useNow";
 import type { FirewallChangeResolution } from "./types/generated/FirewallChangeResolution";
 import { FleetOverview } from "./components/FleetOverview";
@@ -448,7 +448,21 @@ function CommandCenter({ api, hubLabel, onSignOut }: { api: HubApi; hubLabel: st
   const nodeNames = Object.fromEntries(nodes.map((n) => [n.id, n.name]));
   const procs = snapshot && snapshot.nodeId === selectedId ? snapshot : null;
   const modalNodeLive = targetNode ? nodes.find((n) => n.id === targetNode.id) : undefined;
-  const modalUnavailable = stale ? hubDownReason : !modalNodeLive ? "Node removed from the fleet" : modalNodeLive.online ? null : "Node offline";
+  // G3-L3: Confirm/Rollback for a change that has already ended.
+  const endedChange = (() => {
+    if (!target || target.kind !== "security" || !targetNode) return null;
+    const req = target.request;
+    if (req.kind !== "ConfirmFirewallChange" && req.kind !== "RollbackFirewallChange") return null;
+    const r = resolutions[targetNode.id];
+    return r && r.change_id === req.change_id ? `This change has already ended (${outcomeText(r.outcome).replace(/\.$/, "")})` : null;
+  })();
+  const modalUnavailable = stale
+    ? hubDownReason
+    : !modalNodeLive
+      ? "Node removed from the fleet"
+      : !modalNodeLive.online
+        ? "Node offline"
+        : endedChange;
 
   async function dispatch(choice: { request: ActionRequest; reason: string }) {
     if (!target || !targetNode) return;

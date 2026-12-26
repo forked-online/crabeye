@@ -397,7 +397,7 @@ pub fn classify_listener(
         let would = if v.level == Level::Internet {
             "would allow it anyway".to_string()
         } else {
-            format!("would not ({})", v.reason)
+            format!("would not allow it ({})", v.reason)
         };
         return entry(
             ExposureClass::DockerBypassesUfw,

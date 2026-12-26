@@ -111,9 +111,10 @@ impl DockerModule {
             Ok(Err(e)) => return fail(ModuleState::Unavailable, format!("{}: {e}", path.display())),
             Ok(Ok(_probe)) => {}
         }
-        let engine = match Engine::connect(path) {
-            Ok(e) => e,
-            Err(e) => return fail(ModuleState::Unavailable, e.to_string()),
+        let engine = match tokio::time::timeout(self.settings.connect_timeout, Engine::connect(path)).await {
+            Err(_) => return fail(ModuleState::Unavailable, "API version negotiation timed out".into()),
+            Ok(Err(e)) => return fail(ModuleState::Unavailable, e.to_string()),
+            Ok(Ok(e)) => e,
         };
         match tokio::time::timeout(self.settings.connect_timeout, engine.ping()).await {
             Err(_) => fail(ModuleState::Unavailable, "/_ping timed out".into()),

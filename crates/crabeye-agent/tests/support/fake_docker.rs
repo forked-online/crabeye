@@ -111,6 +111,10 @@ pub struct DockerState {
     /// State a fresh inspect reports instead of the list's (a container that
     /// started between list and inspect), by name.
     pub inspect_state: HashMap<String, String>,
+    /// Newest API minor version (`1.<n>`) this Engine speaks, like an older
+    /// daemon: `/_ping` and `/version` say so, and a `/v1.<m>/...` request
+    /// with `m > n` gets 400 "client version ... is too new". `None` = any.
+    pub max_api_minor: Option<u32>,
 }
 
 fn pct_decode(s: &str) -> String {
@@ -304,6 +308,21 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
         .expect("lock")
         .seen
         .push(format!("{method} {path}?{query}"));
+    if let (Some(max), Some(asked)) = (
+        app.state.lock().expect("lock").max_api_minor,
+        path.strip_prefix("/v1.")
+            .and_then(|r| r.split_once('/'))
+            .and_then(|(m, _)| m.parse::<u32>().ok()),
+    ) {
+        if asked > max {
+            return (
+                StatusCode::BAD_REQUEST,
+                [("content-type", "application/json")],
+                serde_json::json!({ "message": format!("client version 1.{asked} is too new. Maximum supported API version is 1.{max}") }).to_string(),
+            )
+                .into_response();
+        }
+    }
     // Strip the `/v1.xx` prefix bollard adds.
     let rest = match path.strip_prefix("/v1.") {
         Some(r) => r.split_once('/').map(|(_, p)| format!("/{p}")).unwrap_or_default(),
@@ -311,8 +330,14 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
     };
     let segs: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
     match (&method, segs.as_slice()) {
-        (&Method::GET | &Method::HEAD, ["_ping"]) => (StatusCode::OK, "OK").into_response(),
-        (&Method::GET, ["version"]) => json(serde_json::json!({ "Version": "27.3.1-fake", "ApiVersion": "1.47" })),
+        (&Method::GET | &Method::HEAD, ["_ping"]) => {
+            let max = app.state.lock().expect("lock").max_api_minor.unwrap_or(47);
+            (StatusCode::OK, [("api-version", format!("1.{max}"))], "OK").into_response()
+        }
+        (&Method::GET, ["version"]) => {
+            let max = app.state.lock().expect("lock").max_api_minor.unwrap_or(47);
+            json(serde_json::json!({ "Version": "27.3.1-fake", "ApiVersion": format!("1.{}", max.min(47)), "MinAPIVersion": "1.24" }))
+        }
         (&Method::GET, ["info"]) => {
             let st = app.state.lock().expect("lock");
             let running = st.containers.iter().filter(|c| c.state == "running").count();
@@ -521,11 +546,18 @@ async fn handle(State(app): State<App>, req: Request) -> Response {
 
 impl FakeDocker {
     pub async fn start(containers: Vec<FakeContainer>) -> Self {
+        Self::start_with_max_api(containers, None).await
+    }
+
+    /// An Engine whose newest API is `1.<max_api_minor>` (e.g. 44), like a
+    /// Docker older than the client's default API version.
+    pub async fn start_with_max_api(containers: Vec<FakeContainer>, max_api_minor: Option<u32>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let socket = dir.path().join("docker.sock");
         let listener = tokio::net::UnixListener::bind(&socket).expect("bind fake docker socket");
         let state = Arc::new(Mutex::new(DockerState {
             containers,
+            max_api_minor,
             ..DockerState::default()
         }));
         let (events, _) = broadcast::channel(64);

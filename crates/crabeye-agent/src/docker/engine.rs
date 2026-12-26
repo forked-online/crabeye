@@ -132,14 +132,18 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// A client for the Unix socket at `path` (no request is made yet).
-    pub fn connect(path: &Path) -> Result<Self, EngineError> {
+    /// A client for the Unix socket at `path`, negotiated down to the Engine's
+    /// API version (one unversioned `GET /version`). Without it an Engine older
+    /// than bollard's default API answers every request 400 "client version is
+    /// too new". The caller bounds the wait.
+    pub async fn connect(path: &Path) -> Result<Self, EngineError> {
         let path = path
             .to_str()
             .ok_or_else(|| EngineError::Other("docker_socket is not valid UTF-8".into()))?;
         let docker =
             Docker::connect_with_unix(path, REQUEST_TIMEOUT_SECS, bollard::API_DEFAULT_VERSION)
                 .map_err(err)?;
+        let docker = docker.negotiate_version().await.map_err(err)?;
         Ok(Self { docker })
     }
 
